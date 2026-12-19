@@ -59,6 +59,16 @@ import {
   type MixedResponseStream,
   type SpecChannel,
 } from '../jsonRender/stream';
+import {
+  resetCanonicalSession,
+  sendCanonicalMessage,
+  stopCanonicalTurn,
+  subscribeCanonicalSession,
+  type CanonicalChildUpdate,
+  type CanonicalSessionSnapshot,
+  type CanonicalToolCall,
+  type CanonicalTurn,
+} from '../lib/canonicalSession';
 import type { ConnectState, ExploreReport, ExploreStep } from '../lib/connect';
 import { subscribeExtractEvents, type ExtractProgressEvent, type ExtractSummaryEvent } from '../lib/extract';
 import {
@@ -137,8 +147,19 @@ export interface AlexTurn {
   telemetry?: TurnTelemetry;
   /** Alex's one closing sentence about that cost; arrives after the reply, or never. */
   energyNote?: string | null;
+  /** Live tool calls executed during this turn (synced via canonical session SSE). */
+  toolCalls?: CanonicalToolCall[];
+  /** Live spawned child / subagent updates during this turn. */
+  children?: CanonicalChildUpdate[];
+  /** Correlation ID (`alex-cmd-<seq>`) when backed by the canonical owner session. */
+  canonicalTurnId?: string;
 }
 export type Turn = UserTurn | AlexTurn;
+
+/** Returns true when user input is an explicit `/new` (or `/reset`) session command. */
+export function isResetSessionCommand(text: string): boolean {
+  return /^\/(?:new|reset)(?:\s|$)/i.test(text.trim());
+}
 /** One applied patch, serialized at the moment it was applied. */
 export interface WireLine { n: number; op: string; path: string; value?: string }
 /** ready is calm; thinking waits on the runtime; streaming is Alex answering or drawing. */
@@ -522,6 +543,184 @@ export function useAlex(
   }, [ensureChannel, log, patch]);
 
   const authReady = identityBridge?.authReady ?? true;
+  const allowCanonicalSession = authReady && Boolean(identityBridge?.allowOwnerIdentity);
+  const canonicalStreams = useRef<
+    Map<string, { mixed: MixedResponseStream; channel: SpecChannel; consumed: number; flushed: boolean }>
+  >(new Map());
+
+  const materializeCanonicalTurn = useCallback(
+    (ct: CanonicalTurn, existingLocal?: Turn): Turn => {
+      if (ct.role === 'user') {
+        return {
+          id: ct.id,
+          role: 'user',
+          text: ct.text,
+        };
+      }
+      const key = ct.turn_id || ct.id;
+      let entry = canonicalStreams.current.get(key);
+      if (!entry || ct.text.length < entry.consumed) {
+        const channel = createSpecChannel();
+        entry = {
+          mixed: createMixedResponseStream(channel),
+          channel,
+          consumed: 0,
+          flushed: false,
+        };
+        canonicalStreams.current.set(key, entry);
+      }
+      if (ct.text.length > entry.consumed) {
+        const delta = ct.text.slice(entry.consumed);
+        entry.consumed = ct.text.length;
+        const upd = entry.mixed.push(delta);
+        if (upd.newPatches.length) {
+          channels.current.set(ct.id, entry.channel);
+          log(upd.newPatches);
+        }
+      }
+      const isStreaming = ct.status === 'streaming';
+      const current = !isStreaming && !entry.flushed
+        ? (() => {
+            entry.flushed = true;
+            const settled = entry.mixed.flush();
+            if (settled.newPatches.length) {
+              channels.current.set(ct.id, entry.channel);
+              log(settled.newPatches);
+            }
+            return { prose: settled.prose.trim(), spec: settled.spec, inSpecBlock: false };
+          })()
+        : (() => {
+            const snap = entry.mixed.push('');
+            return { prose: snap.prose, spec: snap.spec, inSpecBlock: snap.inSpecBlock };
+          })();
+
+      const prevAlex = existingLocal?.role === 'alex' ? existingLocal : undefined;
+      const spec = current.spec ?? prevAlex?.spec ?? null;
+      const toolCalls = ct.tool_calls && ct.tool_calls.length > 0 ? ct.tool_calls : undefined;
+      const children = ct.children && ct.children.length > 0 ? ct.children : undefined;
+      const runningTool = toolCalls?.find((t) => t.status === 'running');
+      const wait = !isStreaming || current.prose
+        ? null
+        : runningTool
+          ? `Executando ${runningTool.name}`
+          : ct.reasoning
+            ? 'Pensando na melhor resposta'
+            : 'Alcançando meu motor';
+      const meta: string[] = [];
+      if (ct.model) meta.push(ct.model);
+      if (ct.status === 'stopped') meta.push('Interrompido');
+      else if (ct.status === 'error') meta.push(ct.error || 'Erro no motor');
+
+      return {
+        id: ct.id,
+        role: 'alex',
+        act: prevAlex?.act,
+        wait,
+        prose: current.prose,
+        typing: isStreaming && Boolean(current.prose),
+        spec,
+        drawing: isStreaming && (current.inSpecBlock || Boolean(spec)),
+        meta,
+        telemetry: prevAlex?.telemetry,
+        energyNote: prevAlex?.energyNote,
+        toolCalls,
+        children,
+        canonicalTurnId: ct.turn_id,
+      };
+    },
+    [log],
+  );
+
+  const applyCanonicalSnapshotToUi = useCallback(
+    (snap: CanonicalSessionSnapshot) => {
+      if (snap.turns.length === 0) {
+        counters.current.busy = false;
+        setPresence(READY);
+        return;
+      }
+      setTurns((prev) => {
+        const byId = new Map(prev.map((t) => [t.id, t]));
+        const canonicalIds = new Set(snap.turns.map((ct) => ct.id));
+        const localOnly = prev.filter((t) => {
+          if (canonicalIds.has(t.id)) return false;
+          if (t.role === 'alex' && t.canonicalTurnId) return false;
+          if (t.id.startsWith('user-alex-cmd-') || t.id.startsWith('alex-alex-cmd-')) return false;
+          return true;
+        });
+        const mergedCanonical = snap.turns.map((ct) => materializeCanonicalTurn(ct, byId.get(ct.id)));
+        const next = [...localOnly, ...mergedCanonical];
+        live.current.turns = next;
+        return next;
+      });
+      counters.current.busy = snap.busy;
+      if (snap.busy) {
+        const active = [...snap.turns].reverse().find((t) => t.role === 'alex' && t.status === 'streaming');
+        const runningTool = active?.tool_calls?.find((tc) => tc.status === 'running');
+        if (runningTool) {
+          setPresence({ phase: 'streaming', label: `Executando ${runningTool.name}` });
+        } else if (active?.text) {
+          setPresence({ phase: 'streaming', label: 'Respondendo' });
+        } else if (active?.reasoning) {
+          setPresence({ phase: 'thinking', label: 'Pensando na melhor resposta' });
+        } else {
+          setPresence({ phase: 'thinking', label: 'Alcançando meu motor' });
+        }
+      } else {
+        setPresence(READY);
+      }
+    },
+    [materializeCanonicalTurn],
+  );
+
+  // Subscribe to ONE canonical live owner session via BroadcastChannel tab-leader election
+  // so every open window/TUI/API/Voice shares ONE permanent self over a single SSE socket.
+  useEffect(() => {
+    if (!allowCanonicalSession) return;
+    const handle = subscribeCanonicalSession({
+      onSnapshot: (snap) => {
+        applyCanonicalSnapshotToUi(snap);
+      },
+      onEvent: (ev, nextSnap) => {
+        if (ev.event === 'session.reset') {
+          runner.cancel();
+          for (const note of live.current.notes) note.abort();
+          live.current.notes.clear();
+          channels.current.clear();
+          canonicalStreams.current.clear();
+          counters.current.busy = false;
+          counters.current.turn = 0;
+          counters.current.wire = 0;
+          live.current.turns = [];
+          live.current.purpose = null;
+          live.current.trainer = createInitialTrainerConfig();
+          live.current.trainerTurnId = null;
+          live.current.purposeOffered = false;
+          live.current.originChosen = false;
+          live.current.origin = null;
+          live.current.stepTwo = 'none';
+          live.current.invites.clear();
+          live.current.wizards = [];
+          live.current.activeCards = [];
+          live.current.extractTurns.clear();
+          live.current.onboardingTurnId = null;
+          sessionMeta.current.sessionId = newClientSessionId();
+          sessionMeta.current.rev = 0;
+          sessionMeta.current.lastSavedKey = '';
+          clearCachedSession();
+          setTurns([]);
+          setWire([]);
+          setPurpose(null);
+          setTrainer(createInitialTrainerConfig());
+          setPresence(READY);
+          return;
+        }
+        applyCanonicalSnapshotToUi(nextSnap);
+      },
+    });
+    return () => {
+      handle.dispose();
+    };
+  }, [allowCanonicalSession, applyCanonicalSnapshotToUi, runner]);
 
   // Authoritative single-immutable-session hydration + live zero-PII extraction stream.
   // 1) Reconcile with ~/.alex/live-runtime/ui-session.json first so browser refresh,
@@ -2069,6 +2268,10 @@ export function useAlex(
   const send = (text: string): boolean => {
     const message = text.trim();
     if (!message) return false;
+    if (isResetSessionCommand(message)) {
+      startOver();
+      return true;
+    }
     return sequence(async (run) => {
       const past = history();
       const mentioned = extractMentionedServices(message);
@@ -2079,6 +2282,71 @@ export function useAlex(
         ? parseConversationalIdentityIntent(message, { onboardingActive: live.current.onboarding.active })
         : {};
       const hasIdentityEdits = hasIdentityMutations(identityIntent);
+      const canUseCanonical =
+        (bridge?.authReady ?? true) &&
+        Boolean(bridge?.allowOwnerIdentity) &&
+        (live.current.runtime.state === 'live' || live.current.runtime.state === 'degraded');
+
+      const handlesLocally =
+        (canShapeIdentity && identityIntent.wantsStartOnboarding && !hasIdentityEdits) ||
+        (canShapeIdentity && (hasIdentityEdits || (live.current.onboarding.active && identityIntent.requestedStep))) ||
+        wantsExplore;
+
+      if (!handlesLocally && canUseCanonical) {
+        const state = live.current.connect.current();
+        const onboardingActive = live.current.onboarding.active;
+        const wantsConnect = shouldOfferStepTwoChip(message, live.current.stepTwo, { onboardingActive });
+        const onboardingContext = onboardingActive ? buildOnboardingSystemContext(live.current.onboarding) : '';
+        const trainerActive = live.current.purpose === 'trainer' || live.current.trainer.active;
+        const trainerContext = trainerActive
+          ? buildTrainerSystemContext({ ...live.current.trainer, active: true })
+          : '';
+        const customSoul = live.current.identitySoul;
+        const systemPrompt = customSoul
+          ? `${customSoul}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
+          : wantsConnect || onboardingActive || Boolean(trainerContext)
+            ? `${SYSTEM_NOTE}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
+            : null;
+
+        const res = await sendCanonicalMessage(
+          {
+            message,
+            model: live.current.model,
+            system_context: systemPrompt,
+          },
+          bridge?.csrfToken,
+        );
+        if (res.ok && res.data?.turn_id) {
+          const tid = res.data.turn_id;
+          const userId = `user-${tid}`;
+          const alexId = `alex-${tid}`;
+          setTurns((prev) => {
+            const next = [...prev];
+            if (!next.some((t) => t.id === userId)) {
+              next.push({ id: userId, role: 'user', text: message });
+            }
+            if (!next.some((t) => t.id === alexId)) {
+              next.push({
+                id: alexId,
+                role: 'alex',
+                wait: 'Alcançando meu motor',
+                prose: '',
+                typing: false,
+                spec: null,
+                drawing: false,
+                meta: [],
+                canonicalTurnId: tid,
+              });
+            }
+            live.current.turns = next;
+            return next;
+          });
+          counters.current.busy = true;
+          setPresence({ phase: 'thinking', label: 'Alcançando meu motor' });
+          return;
+        }
+        // Fallback cleanly to local /v1/chat/completions when canonical endpoint is unavailable (404/offline).
+      }
 
       userTurn({ text: message });
 
@@ -2350,7 +2618,9 @@ export function useAlex(
   };
 
   const stop = () => {
-    if (!counters.current.busy) return;
+    const bridge = live.current.identityBridge;
+    const canUseCanonical = (bridge?.authReady ?? true) && Boolean(bridge?.allowOwnerIdentity);
+    if (!counters.current.busy && !canUseCanonical) return;
     runner.cancel();
     counters.current.busy = false;
     setPresence(READY);
@@ -2358,6 +2628,9 @@ export function useAlex(
       if (t.role !== 'alex' || !(t.wait || t.typing || t.drawing)) return t;
       return { ...t, wait: null, typing: false, drawing: false, meta: [...t.meta.filter((m) => m !== 'Interrompido'), 'Interrompido'] };
     }));
+    if (canUseCanonical) {
+      void stopCanonicalTurn(bridge?.csrfToken);
+    }
   };
 
   const stopVoice = (id: string | undefined, spokenPrefix: string) => {
@@ -2374,6 +2647,7 @@ export function useAlex(
     counters.current.reset++;
     dropNotes();
     channels.current.clear();
+    canonicalStreams.current.clear();
     counters.current.busy = false;
     counters.current.turn = 0;
     counters.current.wire = 0;
@@ -2399,6 +2673,9 @@ export function useAlex(
     clearCachedSession();
     if (live.current.identityBridge?.authReady !== false) {
       void resetServerSession(live.current.identityBridge?.csrfToken);
+      if (live.current.identityBridge?.allowOwnerIdentity) {
+        void resetCanonicalSession(live.current.identityBridge?.csrfToken);
+      }
     }
     setTurns([]);
     setWire([]);

@@ -86,6 +86,32 @@ const AlexLine = memo(function AlexLine({
           <span className="bt-typing-label"><span className="bt-shimmer">{turn.wait}…</span></span>
         </div>
       )}
+      {((turn.toolCalls && turn.toolCalls.length > 0) || (turn.children && turn.children.length > 0)) && (
+        <div className="turn-activity-row" aria-label="Atividade do turno">
+          {turn.toolCalls?.map((tc) => (
+            <span
+              key={tc.call_id}
+              className={`turn-tool-pill is-${tc.status}`}
+              title={tc.output_preview ? `${tc.name}(${tc.args_summary}): ${tc.output_preview}` : `${tc.name}(${tc.args_summary})`}
+            >
+              <i className="turn-pill-dot" aria-hidden="true" />
+              <span className="turn-pill-name">{tc.name}</span>
+              {tc.args_summary && <span className="turn-pill-arg">{tc.args_summary}</span>}
+            </span>
+          ))}
+          {turn.children?.map((ch) => (
+            <span
+              key={ch.child_id}
+              className={`turn-child-pill is-${ch.status}`}
+              title={ch.detail || ch.label}
+            >
+              <i className="turn-pill-dot" aria-hidden="true" />
+              <span className="turn-pill-name">{ch.label}</span>
+              <span className="turn-pill-arg">{ch.status}</span>
+            </span>
+          ))}
+        </div>
+      )}
       {turn.prose && (
         <CardProseBlocks
           text={turn.prose}

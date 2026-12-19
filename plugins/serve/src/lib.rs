@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 pub mod anthropic_bridge;
+pub mod canonical_session;
 pub mod cards_repo;
 pub mod codex_rpc;
 pub mod coding_agents;

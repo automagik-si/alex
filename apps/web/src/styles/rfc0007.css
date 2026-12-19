@@ -1720,3 +1720,68 @@
   border-color: var(--accent);
   color: var(--accent-ink);
 }
+
+/* Canonical live session tool & spawned-child inline pills (zero-emoji monochrome hairline) */
+.turn-activity-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+.turn-tool-pill,
+.turn-child-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.12));
+  background: var(--surface-soft, rgba(255, 255, 255, 0.03));
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.turn-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: 0 0 auto;
+  opacity: 0.7;
+}
+
+.turn-tool-pill.is-running .turn-pill-dot,
+.turn-child-pill.is-running .turn-pill-dot,
+.turn-child-pill.is-queued .turn-pill-dot {
+  background: var(--accent, #d9b45a);
+  opacity: 1;
+}
+
+.turn-tool-pill.is-done .turn-pill-dot,
+.turn-child-pill.is-succeeded .turn-pill-dot {
+  background: var(--ok, #6db889);
+  opacity: 1;
+}
+
+.turn-tool-pill.is-error .turn-pill-dot,
+.turn-child-pill.is-failed .turn-pill-dot,
+.turn-child-pill.is-cancelled .turn-pill-dot {
+  background: var(--bad, #d1746a);
+  opacity: 1;
+}
+
+.turn-pill-name {
+  font-family: var(--mono);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.turn-pill-arg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}

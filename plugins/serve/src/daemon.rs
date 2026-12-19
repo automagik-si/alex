@@ -62,6 +62,7 @@ use crate::coding_agents::{
     CodingAgentId, CodingAgentManager, CompleteOAuthRelayRequest, DelegateTaskRequest,
     RegisterOAuthRelayRequest,
 };
+use crate::canonical_session::CanonicalSessionStore;
 use crate::cards_repo::{CardsRepo, MAX_CARD_BYTES, PutCardRequest};
 use crate::diagnose::{
     ApproveJobRequest, DiagnoseManager, DiagnosePolicy, DiagnoseTriggerOutcome,
@@ -348,6 +349,8 @@ struct Daemon {
     diagnose: Arc<DiagnoseManager>,
     supervision: Arc<SupervisionStore>,
     ui_connect: Arc<UiConnectStore>,
+    canonical_session: Arc<CanonicalSessionStore>,
+    shutdown_rx: watch::Receiver<bool>,
     #[cfg(test)]
     pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
     #[cfg(test)]
@@ -922,6 +925,11 @@ impl Daemon {
             }
         }
 
+        if persist {
+            self.canonical_session
+                .begin_turn(&turn_id, &response_id, text, &model, "tui");
+        }
+
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let keep_cancel_alive = if persist {
             *self.cancel_tx.lock().await = Some(cancel_tx);
@@ -1030,6 +1038,12 @@ impl Daemon {
             let _ = prev_tx.send(true);
         }
 
+        let canonical_user_text = if persist_to_session {
+            extract_last_user_text(&messages_override)
+        } else {
+            None
+        };
+
         let (model, thinking, final_messages) = {
             let mut s = self.session.lock().await;
             let chosen_model = model_override
@@ -1085,6 +1099,11 @@ impl Daemon {
             } else {
                 final_messages.push(ChatMessage::user_text(notice));
             }
+        }
+
+        if let Some(ref user_text) = canonical_user_text {
+            self.canonical_session
+                .begin_turn(&turn_id, &response_id, user_text, &model, "api");
         }
 
         let (cancel_tx, cancel_rx) = external_cancel.unwrap_or_else(|| watch::channel(false));
@@ -1166,6 +1185,169 @@ impl Daemon {
             false
         };
         json!({ "cancelled": had })
+    }
+
+    async fn submit_canonical_message(
+        self: &Arc<Self>,
+        message: &str,
+        model_override: Option<&str>,
+        thinking_override: Option<&str>,
+        system_context: Option<&str>,
+        scope: SessionScope,
+    ) -> std::result::Result<(String, String, String), (u16, &'static str)> {
+        let trimmed = message.trim();
+        if trimmed.is_empty() || message.chars().count() > MAX_SUBMIT_CHARS {
+            return Err((400, "body"));
+        }
+        let (api_key, _) = self.resolve_auth();
+        if api_key.is_none() && !self.cfg.allow_unauthenticated && !is_loopback_url(&self.cfg.base_url) {
+            return Err((503, "unauthenticated"));
+        }
+
+        let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+        let cmd_gen = self.command_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn_id = format!("alex-cmd-{seq}");
+        let response_id = format!("{}-r{seq}", self.boot_id);
+        let decision_id = format!("{}-d{seq}", self.boot_id);
+
+        if let Some(prev_tx) = self.cancel_tx.lock().await.take() {
+            let _ = prev_tx.send(true);
+        }
+
+        let (model, thinking, mut final_messages) = {
+            let mut s = self.session.lock().await;
+            let chosen_model = model_override
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| s.model.clone());
+            let chosen_thinking = thinking_override
+                .and_then(|e| ThinkingLevel::parse(e).ok())
+                .map(normalize_thinking)
+                .unwrap_or(s.thinking);
+            s.busy = true;
+            s.active_turn_id = Some(turn_id.clone());
+            s.active_response_id = Some(response_id.clone());
+            s.messages.push(ChatMessage::user_text(message.to_string()));
+            let mut msgs = s.messages.clone();
+            if let Some(ctx) = system_context.map(str::trim).filter(|c| !c.is_empty()) {
+                if let Some(ChatMessage::System(base)) = msgs.first_mut() {
+                    if !base.contains(ctx) {
+                        base.push_str("\n\n");
+                        base.push_str(ctx);
+                    }
+                } else {
+                    msgs.insert(0, ChatMessage::System(ctx.to_string()));
+                }
+            }
+            (chosen_model, chosen_thinking, msgs)
+        };
+
+        if let Some(notice) = self.flight_recorder.take_pending_turn_notice(&scope).await {
+            if let Some(ChatMessage::User { parts }) = final_messages.last_mut() {
+                parts.insert(0, alex_agentd::alex_llm::ContentPart::Text(notice));
+            } else {
+                final_messages.push(ChatMessage::user_text(notice));
+            }
+        }
+
+        self.canonical_session
+            .begin_turn(&turn_id, &response_id, message, &model, "web");
+        let canonical_sid = self.canonical_session.snapshot().session_id;
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *self.cancel_tx.lock().await = Some(cancel_tx);
+
+        let admitted_env = self.stamp_and_publish(
+            Event::CommandAdmitted {
+                command_id: turn_id.clone(),
+                generation: cmd_gen,
+                status: CommandStatus::Admitted,
+                duplicate: false,
+                decision_id: Some(decision_id.clone()),
+                response_id: Some(response_id.clone()),
+                result_text: None,
+                detail: None,
+            },
+            None,
+        );
+        let decision_env = self.stamp_and_publish(
+            Event::Decision {
+                decision_id: decision_id.clone(),
+                episode_id: turn_id.clone(),
+                trigger_event: admitted_env.id.clone(),
+                context_rev: cmd_gen,
+                candidate_schema: "alex.turn/v1".into(),
+                candidates: vec!["respond".into()],
+                selected: "respond".into(),
+                policy: format!("alex-harness:{model}"),
+                latency_ns: 0,
+                training_eligibility: "eligible".into(),
+                utterance_id: None,
+            },
+            Some(admitted_env.id),
+        );
+        self.stamp_and_publish(
+            Event::ResponseStarted {
+                response_id: response_id.clone(),
+                request_id: turn_id.clone(),
+                utterance_id: None,
+            },
+            Some(decision_env.id.clone()),
+        );
+
+        let daemon = Arc::clone(self);
+        let tid = turn_id.clone();
+        let rid = response_id.clone();
+        let m_clone = model.clone();
+        let dec_id = decision_env.id;
+        tokio::spawn(async move {
+            daemon
+                .run_turn_loop(
+                    tid,
+                    rid,
+                    dec_id,
+                    m_clone,
+                    thinking,
+                    api_key,
+                    final_messages,
+                    true,
+                    None,
+                    cancel_rx,
+                    None,
+                    scope,
+                )
+                .await;
+        });
+
+        Ok((canonical_sid, turn_id, response_id))
+    }
+
+    async fn reset_canonical_session(&self) -> crate::canonical_session::CanonicalSessionSnapshot {
+        let _ = self.cancel_active().await;
+        let fresh_sys = resolve_system_prompt(
+            &self.cfg.cwd,
+            None,
+            PromptProfile {
+                enable_tools: self.cfg.enable_tools,
+                enable_subagents: false,
+                visual_qc: false,
+                has_completion_gate: false,
+            },
+        );
+        {
+            let mut s = self.session.lock().await;
+            s.messages.clear();
+            if !fresh_sys.trim().is_empty() {
+                s.messages.push(ChatMessage::System(fresh_sys));
+            }
+            s.busy = false;
+            s.active_turn_id = None;
+            s.active_response_id = None;
+        }
+        *self.cancel_tx.lock().await = None;
+        self.ui_connect.reset_session();
+        self.canonical_session.reset()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1310,12 +1492,17 @@ impl Daemon {
                                 if let Some(tx) = &live_tx {
                                     let _ = tx.send(LiveTurnEvent::ReasoningDelta(delta.to_string()));
                                 }
+                                if persist_messages {
+                                    self.canonical_session
+                                        .append_reasoning(&turn_id, rid, delta);
+                                }
                             }
                             StreamEvent::ContentDelta(delta) if !delta.is_empty() => {
                                 if let Some(tx) = &live_tx {
                                     let _ = tx.send(LiveTurnEvent::ContentDelta(delta.to_string()));
                                 }
                                 if persist_messages {
+                                    self.canonical_session.append_delta(&turn_id, rid, delta);
                                     self.stamp_and_publish(
                                         Event::AgentDelta {
                                             response_id: rid.to_string(),
@@ -1460,13 +1647,23 @@ impl Daemon {
                     cancelled_mid_tools = true;
                     break;
                 }
+                let args_summary = summarize_args(&tc.arguments);
                 self.stamp_and_publish(
                     Event::Log {
                         level: "info".into(),
-                        msg: format!("alex tool start · {} ({})", tc.name, summarize_args(&tc.arguments)),
+                        msg: format!("alex tool start · {} ({args_summary})", tc.name),
                     },
                     Some(decision_env_id.clone()),
                 );
+                if persist_messages {
+                    self.canonical_session.record_tool_started(
+                        &turn_id,
+                        &response_id,
+                        &tc.id,
+                        &tc.name,
+                        &args_summary,
+                    );
+                }
                 if let Some(tx) = &live_tx {
                     let _ = tx.send(LiveTurnEvent::ToolStarted {
                         name: tc.name.clone(),
@@ -1480,6 +1677,16 @@ impl Daemon {
                     cancelled_mid_tools = true;
                     break;
                 };
+                if persist_messages {
+                    self.canonical_session.record_tool_finished(
+                        &turn_id,
+                        &response_id,
+                        &tc.id,
+                        &tc.name,
+                        outcome.ok,
+                        &outcome.output,
+                    );
+                }
                 if let Some(tx) = &live_tx {
                     let _ = tx.send(LiveTurnEvent::ToolFinished {
                         name: tc.name.clone(),
@@ -1628,6 +1835,20 @@ impl Daemon {
             final_status = ResponseStatus::Cancelled;
             final_content.clear();
             final_reasoning.clear();
+        }
+        if persist_messages {
+            if final_status == ResponseStatus::Cancelled {
+                self.canonical_session.finish_turn_stopped(Some(&turn_id));
+            } else {
+                self.canonical_session.finish_turn_done(
+                    &turn_id,
+                    &response_id,
+                    &final_content,
+                    &final_reasoning,
+                    &model,
+                    error_detail.as_deref(),
+                );
+            }
         }
         if let Some(tx) = &live_tx {
             let _ = tx.send(LiveTurnEvent::Finished {
@@ -2088,6 +2309,11 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         UiConnectStore::open(alex_layout.runtime_dir.clone())
             .context("initializing single-origin UI connect store")?,
     );
+    let canonical_session = Arc::new(
+        CanonicalSessionStore::open(alex_layout.runtime_dir.clone())
+            .context("initializing canonical permanent owner session store")?,
+    );
+    initial_messages.extend(canonical_session.replay_chat_messages());
     if let Some(ref url) = cfg.supervision_delivery_url {
         let bridge = crate::supervision::HttpSupervisionDeliveryBridge::new(
             url.clone(),
@@ -2149,6 +2375,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         diagnose,
         supervision: Arc::clone(&supervision),
         ui_connect,
+        canonical_session,
+        shutdown_rx: shutdown_rx.clone(),
         #[cfg(test)]
         pre_nonstream_finish_barrier: Arc::new(Mutex::new(None)),
         #[cfg(test)]
@@ -3895,8 +4123,12 @@ where
                     .unwrap_or(0);
                 tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
             });
+            let mut daemon_shutdown = daemon.shutdown_rx.clone();
             loop {
                 tokio::select! {
+                    _ = wait_cancelled(&mut daemon_shutdown) => {
+                        break;
+                    }
                     _ = async {
                         match expiry_deadline {
                             Some(dl) => tokio::time::sleep_until(dl).await,
@@ -4255,8 +4487,12 @@ where
                     .unwrap_or(0);
                 tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
             });
+            let mut daemon_shutdown = daemon.shutdown_rx.clone();
             loop {
                 tokio::select! {
+                    _ = wait_cancelled(&mut daemon_shutdown) => {
+                        break;
+                    }
                     _ = async {
                         match expiry_deadline {
                             Some(dl) => tokio::time::sleep_until(dl).await,
@@ -4463,8 +4699,12 @@ where
                 tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
             });
             let allow_xray = caller_scope.can_training_xray();
+            let mut daemon_shutdown = daemon.shutdown_rx.clone();
             loop {
                 tokio::select! {
+                    _ = wait_cancelled(&mut daemon_shutdown) => {
+                        break;
+                    }
                     _ = async {
                         match expiry_deadline {
                             Some(dl) => tokio::time::sleep_until(dl).await,
@@ -4889,8 +5129,12 @@ where
                     .unwrap_or(0);
                 tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
             });
+            let mut daemon_shutdown = daemon.shutdown_rx.clone();
             loop {
                 tokio::select! {
+                    _ = wait_cancelled(&mut daemon_shutdown) => {
+                        break;
+                    }
                     _ = async {
                         match expiry_deadline {
                             Some(dl) => tokio::time::sleep_until(dl).await,
@@ -4955,6 +5199,258 @@ where
             }
             let payload = daemon.ui_connect.datasets_payload();
             let _ = write_http_json(&mut stream, 200, &payload).await;
+        }
+        // Canonical permanent owner session SSE + message/stop/reset endpoints.
+        ("GET", "/_alex/session/stream") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: canonical session stream requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let (snap, mut rx) = daemon.canonical_session.subscribe_with_snapshot();
+            let mut last_seq = snap.seq;
+            let snap_json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nevent: session.snapshot\ndata: {snap_json}\n\n"
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            let mut daemon_shutdown = daemon.shutdown_rx.clone();
+            loop {
+                tokio::select! {
+                    _ = wait_cancelled(&mut daemon_shutdown) => {
+                        break;
+                    }
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if let Some(ref d) = bound_cookie_digest
+                            && !daemon.sessions.is_digest_active(d).await
+                        {
+                            break;
+                        }
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(sess_ev) => {
+                                if sess_ev.seq <= last_seq {
+                                    continue;
+                                }
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                last_seq = sess_ev.seq;
+                                if let Ok(data) = serde_json::to_string(&sess_ev) {
+                                    let frame = format!("event: {}\ndata: {data}\n\n", sess_ev.event);
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                let fresh = daemon.canonical_session.snapshot();
+                                last_seq = fresh.seq;
+                                if let Ok(data) = serde_json::to_string(&fresh) {
+                                    let frame = format!("event: session.snapshot\ndata: {data}\n\n");
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            let _ = stream.shutdown().await;
+        }
+        ("POST", "/_alex/session/message") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: canonical session message requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            if let Some(ref info) = verified_cookie {
+                let csrf_ok = req
+                    .x_alex_csrf
+                    .as_deref()
+                    .is_some_and(|got| constant_time_eq(got.as_bytes(), info.csrf_token.as_bytes()));
+                if !csrf_ok {
+                    let _ = write_http_json(
+                        &mut stream,
+                        403,
+                        &json!({ "refused": "csrf", "error": { "message": "Missing or invalid X-Alex-Csrf header" } }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid json body" })).await;
+                return;
+            };
+            let Some(message) = body.get("message").and_then(Value::as_str) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "`message` string is required" })).await;
+                return;
+            };
+            let model_override = body.get("model").and_then(Value::as_str);
+            let thinking_override = body.get("thinking").and_then(Value::as_str);
+            let system_context = body.get("system_context").and_then(Value::as_str);
+            match daemon
+                .submit_canonical_message(
+                    message,
+                    model_override,
+                    thinking_override,
+                    system_context,
+                    caller_scope,
+                )
+                .await
+            {
+                Ok((session_id, turn_id, response_id)) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        202,
+                        &json!({
+                            "ok": true,
+                            "session_id": session_id,
+                            "turn_id": turn_id,
+                            "response_id": response_id,
+                        }),
+                    )
+                    .await;
+                }
+                Err((code, reason)) => {
+                    let _ = write_http_json(&mut stream, code, &json!({ "ok": false, "error": reason })).await;
+                }
+            }
+        }
+        ("POST", "/_alex/session/stop") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: canonical session stop requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            if let Some(ref info) = verified_cookie {
+                let csrf_ok = req
+                    .x_alex_csrf
+                    .as_deref()
+                    .is_some_and(|got| constant_time_eq(got.as_bytes(), info.csrf_token.as_bytes()));
+                if !csrf_ok {
+                    let _ = write_http_json(
+                        &mut stream,
+                        403,
+                        &json!({ "refused": "csrf", "error": { "message": "Missing or invalid X-Alex-Csrf header" } }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let cancel_res = daemon.cancel_active().await;
+            let stopped_tid = daemon.canonical_session.finish_turn_stopped(None);
+            let stopped = cancel_res["cancelled"].as_bool().unwrap_or(false) || stopped_tid.is_some();
+            let _ = write_http_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "stopped": stopped,
+                    "turn_id": stopped_tid,
+                }),
+            )
+            .await;
+        }
+        ("POST", "/_alex/session/reset") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: canonical session reset requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            if let Some(ref info) = verified_cookie {
+                let csrf_ok = req
+                    .x_alex_csrf
+                    .as_deref()
+                    .is_some_and(|got| constant_time_eq(got.as_bytes(), info.csrf_token.as_bytes()));
+                if !csrf_ok {
+                    let _ = write_http_json(
+                        &mut stream,
+                        403,
+                        &json!({ "refused": "csrf", "error": { "message": "Missing or invalid X-Alex-Csrf header" } }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let snap = daemon.reset_canonical_session().await;
+            let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "session": snap })).await;
         }
         ("GET", "/health") => {
             let _ = write_http_json(
@@ -7027,6 +7523,28 @@ impl Daemon {
         }
         bundle
     }
+}
+
+fn extract_last_user_text(messages: &[ChatMessage]) -> Option<String> {
+    messages.iter().rev().find_map(|m| match m {
+        ChatMessage::User { parts } => {
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    alex_agentd::alex_llm::ContentPart::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -10653,6 +11171,358 @@ mod tests {
 
         let _ = stx.send(true);
         h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn canonical_session_multi_subscriber_live_sync_restart_reset_and_logout_e2e() {
+        let tmp = short_test_tmp("canon-e2e");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        let alex_dir = tmp.join("alex");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(ws.join("note.txt"), "canonical-live-note").unwrap();
+
+        // Mock OpenAI-compatible SSE server:
+        // - Request 1: emits a tool call (`read_file` on `note.txt`) so we prove live tool_started/tool_finished!
+        // - Request 2+: emits reasoning + token deltas ("Hello " + "world!").
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rc_srv = Arc::clone(&req_counter);
+        let mock_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = mock_listener.accept().await else {
+                    break;
+                };
+                let n = rc_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = s.read(&mut buf).await;
+                    let body = if n == 0 {
+                        concat!(
+                            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_read_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    } else if n == 1 {
+                        concat!(
+                            "data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"checking note\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world!\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    } else {
+                        concat!(
+                            "data: {\"id\":\"cmpl-3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"From API!\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+
+        async fn read_sse_until(
+            stream: &mut tokio::net::TcpStream,
+            acc: &mut String,
+            needle: &str,
+        ) {
+            let mut buf = vec![0u8; 4096];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            while !acc.contains(needle) {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for `{needle}` in SSE:\n{acc}");
+                let n = tokio::time::timeout(remaining, stream.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout waiting for `{needle}` in SSE:\n{acc}"))
+                    .unwrap();
+                assert!(n > 0, "unexpected SSE EOF waiting for `{needle}`:\n{acc}");
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        }
+
+        // Boot daemon #1.
+        let (stx1, srx1) = watch::channel(false);
+        let mut cfg1 = DaemonConfig::from_defaults(rt.clone(), ws.clone());
+        cfg1.base_url = format!("http://{mock_addr}");
+        cfg1.data_dir = rt.clone();
+        cfg1.alex_dir = alex_dir.clone();
+        cfg1.token_file = rt.join("daemon.tok");
+        cfg1.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg1.enable_journal = false;
+        cfg1.enable_tools = true;
+        let h1 = start_daemon(cfg1, srx1).await.unwrap();
+        let addr1 = h1.listen_addr.unwrap();
+        let secret1 = h1.token.clone();
+
+        // 1. Unauthenticated requests rejected with 401; non-Owner rejected with 403.
+        for (method, path) in [
+            ("GET", "/_alex/session/stream"),
+            ("POST", "/_alex/session/message"),
+            ("POST", "/_alex/session/stop"),
+            ("POST", "/_alex/session/reset"),
+        ] {
+            let (st, _) = tcp_http_raw(addr1, method, path, "wrong-token", None).await;
+            assert_eq!(st, 401, "unauth {method} {path} must be 401");
+            let bearer_hdr = format!("Bearer {secret1}");
+            let (st_cur, _, _) = tcp_http_custom(
+                addr1,
+                method,
+                path,
+                &[
+                    ("Authorization", bearer_hdr.as_str()),
+                    ("X-Alex-Caller-Role", "curator"),
+                ],
+                Some(b"{}"),
+            )
+            .await;
+            assert_eq!(st_cur, 403, "curator {method} {path} must be 403");
+        }
+
+        // 2. Owner cookie login.
+        let login_body = json!({ "token": secret1 }).to_string();
+        let (c_login, login_hdrs, login_resp) = tcp_http_custom(
+            addr1,
+            "POST",
+            "/_alex/auth/login",
+            &[("Origin", &format!("http://127.0.0.1:{}", addr1.port()))],
+            Some(login_body.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_login, 200, "login failed: {login_resp}");
+        let login_json: Value = serde_json::from_str(&login_resp).unwrap();
+        let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
+        let cookie_pair = login_hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("set-cookie")
+                    .then(|| v.trim().split(';').next().unwrap_or("").to_string())
+            })
+            .expect("Set-Cookie");
+        let origin = format!("http://127.0.0.1:{}", addr1.port());
+
+        // Cookie POST without X-Alex-Csrf MUST be refused with 403.
+        let (c_nocsrf, _, _) = tcp_http_custom(
+            addr1,
+            "POST",
+            "/_alex/session/message",
+            &[("Origin", origin.as_str()), ("Cookie", cookie_pair.as_str())],
+            Some(br#"{"message":"no csrf"}"#),
+        )
+        .await;
+        assert_eq!(c_nocsrf, 403, "cookie POST /_alex/session/message without X-Alex-Csrf must be 403");
+
+        // 3. Open 2 concurrent SSE subscribers on GET /_alex/session/stream (sub1 cookie, sub2 bearer).
+        let mut sub1 = tokio::net::TcpStream::connect(addr1).await.unwrap();
+        sub1.write_all(
+            format!(
+                "GET /_alex/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nCookie: {cookie_pair}\r\n\r\n",
+                addr1.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut sub2 = tokio::net::TcpStream::connect(addr1).await.unwrap();
+        sub2.write_all(
+            format!(
+                "GET /_alex/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {secret1}\r\n\r\n",
+                addr1.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let mut s1_buf = String::new();
+        let mut s2_buf = String::new();
+        read_sse_until(&mut sub1, &mut s1_buf, "event: session.snapshot").await;
+        read_sse_until(&mut sub2, &mut s2_buf, "event: session.snapshot").await;
+        assert!(s1_buf.contains("alex.canonical_session.v1"));
+        assert!(s2_buf.contains("alex.canonical_session.v1"));
+
+        // 4. POST /_alex/session/message -> 202 Accepted, BOTH subscribers receive live events!
+        let msg_body = json!({ "message": "read note.txt and greet me" }).to_string();
+        let (c_msg, _, b_msg) = tcp_http_custom(
+            addr1,
+            "POST",
+            "/_alex/session/message",
+            &[
+                ("Origin", origin.as_str()),
+                ("Cookie", cookie_pair.as_str()),
+                ("X-Alex-Csrf", csrf.as_str()),
+            ],
+            Some(msg_body.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_msg, 202, "POST /_alex/session/message failed: {b_msg}");
+        let msg_json: Value = serde_json::from_str(&b_msg).unwrap();
+        assert_eq!(msg_json["ok"], json!(true));
+        let orig_session_id = msg_json["session_id"].as_str().unwrap().to_string();
+        assert!(msg_json["turn_id"].as_str().is_some());
+        assert!(msg_json["response_id"].as_str().is_some());
+
+        read_sse_until(&mut sub1, &mut s1_buf, "event: turn.done").await;
+        read_sse_until(&mut sub2, &mut s2_buf, "event: turn.done").await;
+        for (label, buf) in [("sub1", &s1_buf), ("sub2", &s2_buf)] {
+            assert!(buf.contains("event: turn.user"), "{label} missing turn.user:\n{buf}");
+            assert!(buf.contains("event: turn.tool_started"), "{label} missing turn.tool_started:\n{buf}");
+            assert!(buf.contains("read_file"), "{label} missing tool name:\n{buf}");
+            assert!(buf.contains("event: turn.tool_finished"), "{label} missing turn.tool_finished:\n{buf}");
+            assert!(buf.contains("event: turn.reasoning"), "{label} missing turn.reasoning:\n{buf}");
+            assert!(buf.contains("event: turn.delta"), "{label} missing turn.delta:\n{buf}");
+            assert!(buf.contains("Hello "), "{label} missing delta text:\n{buf}");
+            assert!(buf.contains("world!"), "{label} missing second delta text:\n{buf}");
+            assert!(buf.contains("event: turn.done"), "{label} missing turn.done:\n{buf}");
+        }
+
+        // 5. Persistent /v1/chat/completions turn also broadcasts onto the SAME canonical stream!
+        let api_body = json!({
+            "model": "test-model",
+            "session": "default",
+            "messages": [{ "role": "user", "content": "ping from api" }],
+            "stream": false
+        });
+        let (c_api, b_api) =
+            tcp_http_raw(addr1, "POST", "/v1/chat/completions", &secret1, Some(api_body)).await;
+        assert_eq!(c_api, 200, "API chat completions failed: {b_api}");
+        read_sse_until(&mut sub1, &mut s1_buf, "From API!").await;
+        read_sse_until(&mut sub2, &mut s2_buf, "From API!").await;
+
+        // Verify persisted file mode 0600 on Unix.
+        let canon_file = alex_dir.join("runtime/session/canonical.json");
+        assert!(canon_file.exists(), "canonical.json must be persisted");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&canon_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "canonical.json must be 0600, got {mode:04o}");
+        }
+
+        // Shutdown daemon #1 and restart daemon #2 against the SAME alex_dir.
+        drop(sub1);
+        drop(sub2);
+        let _ = stx1.send(true);
+        h1.wait().await;
+
+        let (stx2, srx2) = watch::channel(false);
+        let mut cfg2 = DaemonConfig::from_defaults(rt.clone(), ws.clone());
+        cfg2.base_url = format!("http://{mock_addr}");
+        cfg2.data_dir = rt.clone();
+        cfg2.alex_dir = alex_dir.clone();
+        cfg2.token_file = rt.join("daemon.tok");
+        cfg2.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg2.enable_journal = false;
+        let h2 = start_daemon(cfg2, srx2).await.unwrap();
+        let addr2 = h2.listen_addr.unwrap();
+        let secret2 = h2.token.clone();
+
+        // Login on daemon #2.
+        let origin2 = format!("http://127.0.0.1:{}", addr2.port());
+        let login2_body = json!({ "token": secret2 }).to_string();
+        let (c_l2, l2_hdrs, l2_resp) = tcp_http_custom(
+            addr2,
+            "POST",
+            "/_alex/auth/login",
+            &[("Origin", origin2.as_str())],
+            Some(login2_body.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_l2, 200, "login2 failed: {l2_resp}");
+        let csrf2 = serde_json::from_str::<Value>(&l2_resp).unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cookie2 = l2_hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("set-cookie")
+                    .then(|| v.trim().split(';').next().unwrap_or("").to_string())
+            })
+            .expect("Set-Cookie 2");
+
+        // 6. Open 2 subscribers after restart -> snapshot preserves continuous session_id & turns!
+        let mut rsub1 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        rsub1
+            .write_all(
+                format!(
+                    "GET /_alex/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin2}\r\nCookie: {cookie2}\r\n\r\n",
+                    addr2.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut rsub2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        rsub2
+            .write_all(
+                format!(
+                    "GET /_alex/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {secret2}\r\n\r\n",
+                    addr2.port()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r1_buf = String::new();
+        let mut r2_buf = String::new();
+        read_sse_until(&mut rsub1, &mut r1_buf, "Hello world!").await;
+        read_sse_until(&mut rsub2, &mut r2_buf, "Hello world!").await;
+        assert!(r1_buf.contains(&orig_session_id), "restart must preserve session_id: {r1_buf}");
+        assert!(r1_buf.contains("From API!"), "restart must preserve API turn: {r1_buf}");
+
+        // 7. POST /_alex/session/reset clears BOTH subscribers with event: session.reset!
+        let (c_rst, _, b_rst) = tcp_http_custom(
+            addr2,
+            "POST",
+            "/_alex/session/reset",
+            &[
+                ("Origin", origin2.as_str()),
+                ("Cookie", cookie2.as_str()),
+                ("X-Alex-Csrf", csrf2.as_str()),
+            ],
+            Some(b"{}"),
+        )
+        .await;
+        assert_eq!(c_rst, 200, "reset failed: {b_rst}");
+        read_sse_until(&mut rsub1, &mut r1_buf, "event: session.reset").await;
+        read_sse_until(&mut rsub2, &mut r2_buf, "event: session.reset").await;
+
+        // 8. Logout revokes cookie SSE stream (rsub1) immediately!
+        let (c_out, _, _) = tcp_http_custom(
+            addr2,
+            "POST",
+            "/_alex/auth/logout",
+            &[
+                ("Origin", origin2.as_str()),
+                ("Cookie", cookie2.as_str()),
+                ("X-Alex-Csrf", csrf2.as_str()),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_out, 200);
+        let mut tail = Vec::new();
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), rsub1.read_to_end(&mut tail)).await;
+        assert!(eof_res.is_ok(), "canonical session SSE must terminate immediately on logout");
+
+        drop(rsub2);
+        mock_task.abort();
+        let _ = stx2.send(true);
+        h2.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
