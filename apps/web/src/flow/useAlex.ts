@@ -3,6 +3,7 @@ import type { JsonPatch, Spec } from '@json-render/core';
 import type { WizardOutcome } from '../components/ConnectWizard';
 import { formatExtractSpokenStatus, formatExtractSummaryHeadline } from '../components/ExtractProgressCard';
 import type { MarkId } from '../components/Mark';
+import type { LiveToolCallRecord, SpawnedChildRecord } from '../components/TurnActivityPanel';
 import { planPluginsForSelection, planSealPlugins, planSshBootstrapPlugins, type PluginPlan } from '../data/plugins';
 import { getPurpose, isWired, PURPOSE_IDS, type PurposeId } from '../data/purposes';
 import { asSourceId, connectOpener, listPhrase, originName, SOURCES, type SourceId } from '../data/sources';
@@ -34,6 +35,8 @@ import {
   originPickerPatches,
   purposeChoicesPatches,
   receiptOpenPatches,
+  settingControlPatches,
+  settingsOverviewPatches,
   sshStartFoldPatches,
   sshStartPatches,
   stepThreePatches,
@@ -83,7 +86,7 @@ import {
   type OnboardingStepId,
 } from '../lib/identityOnboarding';
 import { CANCELLED, createRunner, reduceMotion, type Run } from '../lib/motion';
-import { DEFAULT_MODEL, fetchEnergyNote, isModelId, RuntimeError, streamChat, type ChatMessage, type ModelId, type RuntimeStatus } from '../lib/runtime';
+import { DEFAULT_MODEL, fetchEnergyNote, isModelId, RuntimeError, streamChat, type ChatMessage, type LiveToolEvent, type ModelId, type RuntimeStatus } from '../lib/runtime';
 import {
   clearCachedSession,
   fetchServerSession,
@@ -95,6 +98,16 @@ import {
   writeCachedSession,
   type PersistedUiSession,
 } from '../lib/session';
+import {
+  buildSettingsSystemContext,
+  getSettingEntry,
+  getSettingsStoreState,
+  isShortSingleIntentCommand,
+  parseConversationalSettingsIntent,
+  revertSettingLive,
+  updateSettingLive,
+} from '../lib/settingsRuntime';
+import { StreamPacer } from '../lib/streamPacer';
 import { readStoredRoom, writeStoredRoom, type RoomId } from '../lib/studio';
 import type { TurnTelemetry } from '../lib/telemetry';
 import {
@@ -137,6 +150,10 @@ export interface AlexTurn {
   telemetry?: TurnTelemetry;
   /** Alex's one closing sentence about that cost; arrives after the reply, or never. */
   energyNote?: string | null;
+  /** Live tool calls executed during this turn (clickable when `observability.tool-calls` is visible). */
+  toolCalls?: LiveToolCallRecord[];
+  /** Live spawned children / Meeseeks / desktop slots created during this turn. */
+  spawnedChildren?: SpawnedChildRecord[];
 }
 export type Turn = UserTurn | AlexTurn;
 /** One applied patch, serialized at the moment it was applied. */
@@ -151,6 +168,195 @@ type Tally = ReturnType<typeof connectTally>;
 const READY: Presence = { phase: 'ready', label: '' };
 const WIRE_LIMIT = 260;
 const HISTORY_LIMIT = 12;
+
+/** Pure reducer applying a live SSE tool_started / tool_finished event to turn observability lists. */
+export function applyLiveToolEvent(
+  prevCalls: LiveToolCallRecord[],
+  prevChildren: SpawnedChildRecord[],
+  ev: LiveToolEvent,
+): { toolCalls: LiveToolCallRecord[]; spawnedChildren: SpawnedChildRecord[] } {
+  const nextCalls = prevCalls.map((c) => ({ ...c }));
+  const nextChildren = prevChildren.map((ch) => ({
+    ...ch,
+    calls: ch.calls.map((c) => ({ ...c })),
+  }));
+
+  const ensureChild = (
+    childId: string,
+    defaults?: Partial<SpawnedChildRecord>,
+  ): SpawnedChildRecord => {
+    let ch = nextChildren.find((item) => item.childId === childId);
+    if (!ch) {
+      ch = {
+        childId,
+        label: defaults?.label || childId,
+        kind: defaults?.kind || 'subagent',
+        slot: defaults?.slot,
+        taskPreview: defaults?.taskPreview,
+        taskPrompt: defaults?.taskPrompt,
+        transcript: defaults?.transcript ?? '',
+        reasoning: defaults?.reasoning ?? '',
+        summary: defaults?.summary,
+        durationMs: defaults?.durationMs,
+        statusDetail: defaults?.statusDetail,
+        status: defaults?.status ?? 'working',
+        calls: [],
+      };
+      nextChildren.push(ch);
+    }
+    return ch;
+  };
+
+  if (ev.type === 'child_started') {
+    const ch = ensureChild(ev.child_id, {
+      label: ev.label,
+      kind: ev.kind,
+      slot: ev.slot_id || undefined,
+      taskPrompt: ev.task,
+      taskPreview: ev.task.length > 140 ? `${ev.task.slice(0, 139)}…` : ev.task,
+      status: 'working',
+    });
+    if (ev.label) ch.label = ev.label;
+    if (ev.kind) ch.kind = ev.kind;
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    if (ev.task) {
+      ch.taskPrompt = ev.task;
+      ch.taskPreview = ev.task.length > 140 ? `${ev.task.slice(0, 139)}…` : ev.task;
+    }
+    ch.status = 'working';
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_delta') {
+    const ch = ensureChild(ev.child_id, { status: 'working' });
+    if (ev.text_delta) ch.transcript = `${ch.transcript ?? ''}${ev.text_delta}`;
+    if (ev.reasoning_delta) ch.reasoning = `${ch.reasoning ?? ''}${ev.reasoning_delta}`;
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_tool_started') {
+    const ch = ensureChild(ev.child_id, { status: 'working', slot: ev.slot_id || undefined });
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    const callRec: LiveToolCallRecord = {
+      callId: ev.call_id,
+      tool: ev.tool,
+      status: 'running',
+      argsPreview: ev.args_preview || '',
+      child: {
+        child_id: ch.childId,
+        label: ch.label,
+        kind: ch.kind,
+        slot: ch.slot,
+        task_preview: ch.taskPreview,
+      },
+    };
+    const idx = ch.calls.findIndex((c) => c.callId === ev.call_id);
+    if (idx >= 0) ch.calls[idx] = callRec;
+    else ch.calls.push(callRec);
+    ch.status = 'working';
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_tool_finished') {
+    const ch = ensureChild(ev.child_id, { status: 'working', slot: ev.slot_id || undefined });
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    const idx = ch.calls.findIndex((c) => c.callId === ev.call_id);
+    const prev = idx >= 0 ? ch.calls[idx] : null;
+    const callRec: LiveToolCallRecord = {
+      callId: ev.call_id,
+      tool: ev.tool,
+      status: ev.ok ? 'done' : 'error',
+      argsPreview: prev?.argsPreview ?? '',
+      outputPreview: ev.output_preview || '',
+      durationMs: ev.duration_ms,
+      child: {
+        child_id: ch.childId,
+        label: ch.label,
+        kind: ch.kind,
+        slot: ch.slot,
+        task_preview: ch.taskPreview,
+      },
+    };
+    if (idx >= 0) ch.calls[idx] = callRec;
+    else ch.calls.push(callRec);
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_finished') {
+    const ch = ensureChild(ev.child_id);
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    ch.status = ev.ok ? 'done' : 'error';
+    ch.statusDetail = ev.status;
+    ch.summary = ev.summary || undefined;
+    ch.durationMs = ev.duration_ms;
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  const existingIdx = nextCalls.findIndex((c) => c.callId === ev.call_id);
+  let updatedCall: LiveToolCallRecord;
+
+  if (ev.type === 'tool_started') {
+    updatedCall = {
+      callId: ev.call_id,
+      tool: ev.tool,
+      status: 'running',
+      argsPreview: ev.args_preview || '',
+      child: ev.child ?? null,
+    };
+    if (existingIdx >= 0) nextCalls[existingIdx] = updatedCall;
+    else nextCalls.push(updatedCall);
+  } else {
+    const base = existingIdx >= 0 ? nextCalls[existingIdx] : null;
+    updatedCall = {
+      callId: ev.call_id,
+      tool: ev.tool,
+      status: ev.ok ? 'done' : 'error',
+      argsPreview: base?.argsPreview ?? '',
+      outputPreview: ev.output_preview || '',
+      durationMs: ev.duration_ms,
+      child: ev.child ?? base?.child ?? null,
+    };
+    if (existingIdx >= 0) nextCalls[existingIdx] = updatedCall;
+    else nextCalls.push(updatedCall);
+  }
+
+  const meta = updatedCall.child;
+  if (meta) {
+    const ch = ensureChild(meta.child_id, {
+      label: meta.label,
+      kind: meta.kind,
+      slot: meta.slot,
+      taskPreview: meta.task_preview,
+      taskPrompt: meta.task_preview,
+    });
+    if (meta.label) ch.label = meta.label;
+    if (meta.slot) ch.slot = meta.slot;
+    if (meta.task_preview) {
+      ch.taskPreview = meta.task_preview;
+      if (!ch.taskPrompt) ch.taskPrompt = meta.task_preview;
+    }
+    const callIdx = ch.calls.findIndex((c) => c.callId === updatedCall.callId);
+    if (callIdx >= 0) ch.calls[callIdx] = updatedCall;
+    else ch.calls.push(updatedCall);
+
+    if (ch.calls.some((c) => c.status === 'running')) {
+      ch.status = 'working';
+    } else if (ch.calls.some((c) => c.status === 'error')) {
+      ch.status = 'error';
+    } else {
+      ch.status = 'done';
+    }
+  }
+
+  return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+}
+
+function isEffectiveReducedMotion(): boolean {
+  const pref = getSettingsStoreState().derived.motion;
+  if (pref === 'reduced') return true;
+  if (pref === 'full') return false;
+  return reduceMotion();
+}
 
 const SYSTEM_NOTE =
   'Você é o Alex, dentro do aplicativo Alexandria: uma conversa calma e atenta com a pessoa que está configurando você. ' +
@@ -204,6 +410,20 @@ function extractMentionedServices(text: string): SourceId[] {
     if (re.test(text) && !out.includes(id)) out.push(id);
   }
   return out;
+}
+
+/**
+ * Only short, single-sentence explicit explore commands may short-circuit into the Step II
+ * SSH Explore card; multi-sentence prompts mentioning "inspect"/"discover"/"investigate"
+ * MUST reach the LLM untouched.
+ */
+export function shouldTriggerExploreIntent(message: string): boolean {
+  if (!isShortSingleIntentCommand(message)) return false;
+  const mentioned = extractMentionedServices(message);
+  return (
+    EXPLORE_INTENT.test(message) ||
+    (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message))
+  );
 }
 
 function hasConnectedSsh(state: ConnectState | null): boolean {
@@ -483,15 +703,30 @@ export function useAlex(
 
   const say = async (run: Run, id: string, text: string) => {
     setPresence({ phase: 'streaming', label: 'Respondendo' });
-    if (reduceMotion()) { patch(id, { wait: null, prose: text }); return; }
-    patch(id, { wait: null, typing: true });
-    let shown = '';
-    for (const word of text.match(/\S+\s*|\s+/g) ?? []) {
-      shown += word;
-      patch(id, { prose: shown });
-      await run.sleep(20);
+    if (isEffectiveReducedMotion() || getSettingsStoreState().derived.streamAnimation.mode === 'instant') {
+      patch(id, { wait: null, prose: text, typing: false });
+      return;
     }
-    patch(id, { typing: false });
+    patch(id, { wait: null, typing: true });
+    const pacer = new StreamPacer({
+      getConfig: () => getSettingsStoreState().derived.streamAnimation,
+      isReducedMotion: isEffectiveReducedMotion,
+      onEmit: (visible) => {
+        if (!run.alive()) return;
+        patch(id, { wait: null, prose: visible, typing: true });
+      },
+    });
+    const onAbort = () => pacer.cancel();
+    run.signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      pacer.pushFullText(text);
+      await pacer.finish(text);
+    } finally {
+      run.signal.removeEventListener('abort', onAbort);
+      pacer.cancel();
+    }
+    if (!run.alive()) throw CANCELLED;
+    patch(id, { wait: null, prose: text, typing: false });
   };
 
   const ensureChannel = useCallback((id: string): SpecChannel => {
@@ -730,25 +965,29 @@ export function useAlex(
 
       sessionMeta.current.hydrated = true;
 
-      unsubExtract = subscribeExtractEvents({
-        onSnapshot: (jobs) => {
-          for (const j of jobs) {
-            upsertJob(j.progress, j.label, j.summary);
-          }
-        },
-        onProgress: (progress, meta) => {
-          upsertJob(progress, meta.label, null);
-        },
-        onSummary: (jobId, summary) => {
-          const existing = live.current.extractTurns.get(jobId);
-          if (!existing) return;
-          amend(existing.turnId, extractSummaryPatches(summary));
-          patch(existing.turnId, {
-            prose: formatExtractSummaryHeadline(summary),
-            meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
-          });
-        },
-      });
+      // Lazy-gate `/_alex/connect/extract/events` SSE: only connect when Step II is settled
+      // or an extraction job is already tracked, preventing HTTP/1.1 6-socket starvation on boot.
+      if (live.current.stepTwo === 'done' || live.current.extractTurns.size > 0) {
+        unsubExtract = subscribeExtractEvents({
+          onSnapshot: (jobs) => {
+            for (const j of jobs) {
+              upsertJob(j.progress, j.label, j.summary);
+            }
+          },
+          onProgress: (progress, meta) => {
+            upsertJob(progress, meta.label, null);
+          },
+          onSummary: (jobId, summary) => {
+            const existing = live.current.extractTurns.get(jobId);
+            if (!existing) return;
+            amend(existing.turnId, extractSummaryPatches(summary));
+            patch(existing.turnId, {
+              prose: formatExtractSummaryHeadline(summary),
+              meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
+            });
+          },
+        });
+      }
     })();
 
     return () => {
@@ -924,6 +1163,8 @@ export function useAlex(
     let consumed = 0;
     let specChannel: SpecChannel | null = null;
     let mixed: MixedResponseStream | null = null;
+    let turnTools: LiveToolCallRecord[] = [];
+    let turnChildren: SpawnedChildRecord[] = [];
     const getMixed = (): MixedResponseStream => {
       if (!mixed) {
         specChannel = createSpecChannel();
@@ -936,6 +1177,16 @@ export function useAlex(
         channels.current.set(reply, specChannel);
       }
     };
+    const pacer = new StreamPacer({
+      getConfig: () => getSettingsStoreState().derived.streamAnimation,
+      isReducedMotion: isEffectiveReducedMotion,
+      onEmit: (visibleProse) => {
+        if (!run.alive()) return;
+        patch(reply, { wait: null, prose: visibleProse, typing: true });
+      },
+    });
+    const onAbort = () => pacer.cancel();
+    run.signal.addEventListener('abort', onAbort, { once: true });
     dropNotes();
     try {
       const result = await streamChat({
@@ -946,6 +1197,26 @@ export function useAlex(
           if (!run.alive() || streaming) return;
           patch(reply, { wait: 'Pensando na melhor resposta' });
           setPresence({ phase: 'thinking', label: 'Pensando na melhor resposta' });
+        },
+        onToolEvent: (ev) => {
+          if (!run.alive()) return;
+          const next = applyLiveToolEvent(turnTools, turnChildren, ev);
+          turnTools = next.toolCalls;
+          turnChildren = next.spawnedChildren;
+          if (ev.type === 'tool_started') {
+            const label = ev.child ? `${ev.child.label} em ação` : `Executando ${ev.tool}`;
+            setPresence({ phase: 'streaming', label });
+            patch(reply, {
+              wait: streaming ? null : label,
+              toolCalls: turnTools,
+              spawnedChildren: turnChildren,
+            });
+          } else {
+            patch(reply, {
+              toolCalls: turnTools,
+              spawnedChildren: turnChildren,
+            });
+          }
         },
         onText: (soFar) => {
           if (!run.alive()) return;
@@ -964,12 +1235,14 @@ export function useAlex(
             log(update.newPatches);
             setPresence({ phase: 'streaming', label: 'Desenhando' });
           }
-          patch(reply, {
-            wait: null,
-            prose: update.prose,
-            typing: true,
-            ...(update.spec ? { spec: update.spec, drawing: true } : update.inSpecBlock ? { drawing: true } : {}),
-          });
+          pacer.pushFullText(update.prose);
+          if (update.spec || update.inSpecBlock) {
+            patch(reply, {
+              wait: null,
+              typing: true,
+              ...(update.spec ? { spec: update.spec, drawing: true } : { drawing: true }),
+            });
+          }
         },
       });
       if (!run.alive()) throw CANCELLED;
@@ -986,24 +1259,33 @@ export function useAlex(
         registerSpecChannel();
         log(settled.newPatches);
       }
+      const finalProse = settled.prose.trim();
+      await pacer.finish(finalProse);
+      if (!run.alive()) throw CANCELLED;
       patch(reply, {
         wait: null,
-        prose: settled.prose.trim(),
+        prose: finalProse,
         typing: false,
         drawing: false,
         ...(settled.spec ? { spec: settled.spec } : {}),
+        ...(turnTools.length ? { toolCalls: turnTools } : {}),
+        ...(turnChildren.length ? { spawnedChildren: turnChildren } : {}),
         telemetry: result.telemetry,
         meta: [runtimeMeta(), result.model],
       });
       reflect(reply, result.telemetry);
       return { hasSpec: Boolean(settled.spec) };
     } catch (err) {
+      pacer.cancel();
       if (err === CANCELLED || !run.alive()) throw CANCELLED;
       patch(reply, { prose: '', typing: false, drawing: false });
       const { purpose: p, originChosen, stepTwo } = live.current;
       await say(run, reply, fallbackText ?? guidance(err, p, originChosen, stepTwo));
       patch(reply, { meta: ['Orientação local', err instanceof Error ? err.message : 'motor indisponível'] });
       return { hasSpec: false };
+    } finally {
+      run.signal.removeEventListener('abort', onAbort);
+      pacer.cancel();
     }
   };
 
@@ -2066,21 +2348,125 @@ export function useAlex(
     live.current.identityBridge?.onOpenAdvancedEditor(opts?.beat ?? 1);
   };
 
+  // --- Dynamic Settings Ontology (conversational + Cmd/Ctrl+, inline cards) ---
+  const openSettingsOverview = (): boolean =>
+    sequence(async (run) => {
+      retireInvites();
+      await foldOpenWizards(run);
+      userTurn({ text: 'Configurações', seed: true });
+      const turn = alexTurn('Abrindo configurações');
+      await say(
+        run,
+        turn,
+        'Aqui estão suas configurações dinâmicas — toque em qualquer uma para ajustar ao vivo, ou me peça uma configuração nova que eu crio para você.',
+      );
+      await draw(run, turn, settingsOverviewPatches(turn));
+      patch(turn, { meta: ['Configurações', 'Ontologia ao vivo'] });
+    });
+
+  const openSettingControl = (settingId: string): boolean =>
+    sequence(async (run) => {
+      const entry = getSettingEntry(settingId);
+      const label = entry?.definition.label ?? settingId;
+      userTurn({ text: `Ajustar ${label}`, seed: true });
+      const turn = alexTurn(`Abrindo ${label}`);
+      await say(
+        run,
+        turn,
+        entry
+          ? `Ajuste ${entry.definition.label} abaixo — cada mudança entra em vigor imediatamente em toda a interface.`
+          : `A configuração "${settingId}" ainda não existe no repositório. Me diga o que você quer controlar e eu crio para você.`,
+      );
+      await draw(run, turn, settingControlPatches(turn, settingId));
+      patch(turn, { meta: ['Configuração', settingId] });
+    });
+
+  const updateSettingValue = (settingId: string, value: unknown) => {
+    const csrf = live.current.identityBridge?.csrfToken;
+    if (settingId === 'runtime.model' && typeof value === 'string' && isModelId(value)) {
+      setModel(value);
+    }
+    void updateSettingLive(settingId, value, csrf);
+    setShimmer((n) => n + 1);
+  };
+
+  const revertSettingValue = (settingId: string) => {
+    const csrf = live.current.identityBridge?.csrfToken;
+    void revertSettingLive(settingId, csrf);
+    setShimmer((n) => n + 1);
+  };
+
+  const requestForgeSetting = () => {
+    send('Quero criar uma nova configuração dinâmica para personalizar a interface.');
+  };
+
   const send = (text: string): boolean => {
     const message = text.trim();
     if (!message) return false;
     return sequence(async (run) => {
       const past = history();
+      const shortCommand = isShortSingleIntentCommand(message);
       const mentioned = extractMentionedServices(message);
-      const wantsExplore = EXPLORE_INTENT.test(message) || (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message));
+      const wantsExplore = shortCommand && shouldTriggerExploreIntent(message);
       const bridge = live.current.identityBridge;
-      const canShapeIdentity = Boolean(bridge?.allowOwnerIdentity);
+      const canShapeIdentity = Boolean(bridge?.allowOwnerIdentity) && shortCommand;
       const identityIntent = canShapeIdentity
         ? parseConversationalIdentityIntent(message, { onboardingActive: live.current.onboarding.active })
         : {};
       const hasIdentityEdits = hasIdentityMutations(identityIntent);
 
       userTurn({ text: message });
+
+      // Conversational Dynamic Settings Ontology (strictly gated to short single-intent commands!)
+      const settingsSnap = getSettingsStoreState().snapshot;
+      const settingsIntent = shortCommand
+        ? parseConversationalSettingsIntent(message, settingsSnap)
+        : null;
+      if (settingsIntent && !settingsIntent.wantsForge) {
+        if (settingsIntent.openOverview) {
+          const reply = alexTurn('Carregando configurações');
+          await say(
+            run,
+            reply,
+            'Aqui estão todas as suas configurações vivas — toque em qualquer uma para ajustar agora ou peça uma nova que eu crio para você.',
+          );
+          await draw(run, reply, settingsOverviewPatches(reply));
+          patch(reply, { meta: ['Configurações', 'Ontologia ao vivo'] });
+          return;
+        }
+        if (settingsIntent.patch) {
+          const { id, value, summary } = settingsIntent.patch;
+          if (id === 'runtime.model' && typeof value === 'string' && isModelId(value)) {
+            setModel(value);
+          }
+          const res = await updateSettingLive(id, value, bridge?.csrfToken, `settings: ${summary}`);
+          if (!run.alive()) throw CANCELLED;
+          setShimmer((n) => n + 1);
+          const reply = alexTurn('Aplicando ao vivo');
+          const msgCopy =
+            !res.ok && res.status >= 400
+              ? `Não foi possível aplicar agora: ${res.error ?? 'verifique permissões ou contraste WCAG 2.2 AA'}.`
+              : `Feito — ${summary}. Você pode refinar ou desfazer abaixo a qualquer momento.`;
+          await say(run, reply, msgCopy);
+          await draw(run, reply, settingControlPatches(reply, id));
+          patch(reply, { meta: ['Configuração ao vivo', id] });
+          return;
+        }
+        if (settingsIntent.focusSettingId) {
+          const entry = getSettingEntry(settingsIntent.focusSettingId);
+          const reply = alexTurn('Abrindo ajuste');
+          await say(
+            run,
+            reply,
+            entry
+              ? `Aqui está ${entry.definition.label} — qualquer alteração abaixo é aplicada imediatamente ao vivo.`
+              : `Abri o painel de ${settingsIntent.focusSettingId} abaixo.`,
+          );
+          await draw(run, reply, settingControlPatches(reply, settingsIntent.focusSettingId));
+          patch(reply, { meta: ['Configuração', settingsIntent.focusSettingId] });
+          return;
+        }
+      }
 
       // Explicit request to open conversational identity onboarding without inline edits
       if (canShapeIdentity && identityIntent.wantsStartOnboarding && !hasIdentityEdits) {
@@ -2305,13 +2691,12 @@ export function useAlex(
       const trainerContext = trainerActive
         ? buildTrainerSystemContext({ ...live.current.trainer, active: true })
         : '';
+      const settingsContext = buildSettingsSystemContext(getSettingsStoreState().snapshot);
       const reply = alexTurn('Alcançando meu motor');
       const customSoul = live.current.identitySoul;
       const systemPrompt = customSoul
-        ? `${customSoul}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
-        : wantsConnect || onboardingActive || Boolean(trainerContext)
-          ? `${SYSTEM_NOTE}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
-          : null;
+        ? `${customSoul}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${settingsContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
+        : `${SYSTEM_NOTE}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${settingsContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`;
       const chatMessages: ChatMessage[] = systemPrompt
         ? [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]
         : [...past, { role: 'user', content: message }];
@@ -2435,6 +2820,11 @@ export function useAlex(
     updateTrainerDraft,
     confirmTrainerSetup,
     reopenTrainerSetup,
+    openSettingsOverview,
+    openSettingControl,
+    updateSettingValue,
+    revertSettingValue,
+    requestForgeSetting,
   });
   latest.current = {
     choosePurpose,
@@ -2464,6 +2854,11 @@ export function useAlex(
     updateTrainerDraft,
     confirmTrainerSetup,
     reopenTrainerSetup,
+    openSettingsOverview,
+    openSettingControl,
+    updateSettingValue,
+    revertSettingValue,
+    requestForgeSetting,
   };
 
   const actions = useMemo<AlexActions>(() => ({
@@ -2506,6 +2901,11 @@ export function useAlex(
       latest.current.confirmTrainerSetup(turn, pluginSlug, loopMode);
     },
     reopenTrainerSetup: () => { latest.current.reopenTrainerSetup(); },
+    openSettingsOverview: () => { latest.current.openSettingsOverview(); },
+    openSettingControl: ({ settingId }) => { latest.current.openSettingControl(settingId); },
+    updateSettingValue: ({ settingId, value }) => { latest.current.updateSettingValue(settingId, value); },
+    revertSettingValue: ({ settingId }) => { latest.current.revertSettingValue(settingId); },
+    requestForgeSetting: () => { latest.current.requestForgeSetting(); },
   }), []);
 
   const openStepTwo = useCallback(() => latest.current.openConnect(), []);
@@ -2513,6 +2913,7 @@ export function useAlex(
     (step?: OnboardingStepId) => latest.current.startIdentityOnboarding(step),
     [],
   );
+  const openSettings = useCallback(() => latest.current.openSettingsOverview(), []);
 
   const recordVoiceUser = useCallback((text: string): string => {
     const trimmed = text.trim();
@@ -2682,6 +3083,7 @@ export function useAlex(
     choosePurpose,
     openConnect: openStepTwo,
     startIdentityOnboarding: launchIdentityOnboarding,
+    openSettingsOverview: openSettings,
     send,
     stop,
     stopVoice,

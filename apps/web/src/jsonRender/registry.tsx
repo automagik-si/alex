@@ -23,6 +23,7 @@ import {
   OnboardingChecklistCardView,
 } from '../components/IdentityOnboardingCards';
 import { Mark } from '../components/Mark';
+import { SettingControlCardView, SettingsOverviewCardView } from '../components/SettingsCards';
 import { SshStartCardView } from '../components/SshStartCard';
 import { ToolCallCardView } from '../components/ToolCallCard';
 import { TrainerSetupCardView } from '../components/TrainerSetupCard';
@@ -69,6 +70,12 @@ export interface AlexActions {
   updateTrainerDraft: (params: { turn: string; pluginSlug: string; loopMode: TrainerLoopMode }) => void;
   confirmTrainerSetup: (params: { turn: string; pluginSlug: string; loopMode: TrainerLoopMode }) => void;
   reopenTrainerSetup: () => void;
+  /** Dynamic Settings Ontology inline actions. */
+  openSettingsOverview: () => void;
+  openSettingControl: (params: { settingId: string }) => void;
+  updateSettingValue: (params: { settingId: string; value: unknown }) => void;
+  revertSettingValue: (params: { settingId: string }) => void;
+  requestForgeSetting: () => void;
 }
 
 const Tick = () => (
@@ -397,6 +404,31 @@ export function createAlexRegistry(actions: AlexActions) {
           />
         );
       },
+
+      SettingControlCard: ({ props }) => {
+        const parsed = catalog.data.components.SettingControlCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <SettingControlCardView
+            {...parsed.data}
+            onChangeValue={(settingId, value) => actions.updateSettingValue({ settingId, value })}
+            onRevert={(settingId) => actions.revertSettingValue({ settingId })}
+            onOpenOverview={() => actions.openSettingsOverview()}
+          />
+        );
+      },
+
+      SettingsOverviewCard: ({ props }) => {
+        const parsed = catalog.data.components.SettingsOverviewCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <SettingsOverviewCardView
+            {...parsed.data}
+            onSelectSetting={(settingId) => actions.openSettingControl({ settingId })}
+            onRequestForge={() => actions.requestForgeSetting()}
+          />
+        );
+      },
     },
     actions: {
       choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },
@@ -406,6 +438,7 @@ export function createAlexRegistry(actions: AlexActions) {
       runExplore: async () => { actions.runExplore({ depth: 'standard' }); },
       openAdvancedIdentity: async (params) => { actions.openAdvancedIdentity(params ?? {}); },
       reopenTrainerSetup: async () => { actions.reopenTrainerSetup(); },
+      openSettingsOverview: async () => { actions.openSettingsOverview(); },
     },
   });
 }

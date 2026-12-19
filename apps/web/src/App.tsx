@@ -37,7 +37,12 @@ import {
 } from './lib/identityApi';
 import { fetchOntologyState } from './lib/ontologyApi';
 import { createPersonalStateCoordinator, type PersonalAuthState } from './lib/personalState';
-import { useRuntime } from './lib/runtime';
+import { isModelId, useRuntime } from './lib/runtime';
+import {
+  startSettingsLiveSync,
+  updateSettingLive,
+  useSettingsStore,
+} from './lib/settingsRuntime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
 import type { Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
@@ -307,6 +312,27 @@ export function App() {
   );
 
   const alex = useAlex(runtime, connect, identitySnap?.soul, identityBridge);
+  const settingsStore = useSettingsStore();
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    return startSettingsLiveSync();
+  }, [authState]);
+
+  // Keep reactive runtime state synced from the Dynamic Settings Ontology SSE stream.
+  useEffect(() => {
+    const d = settingsStore.derived;
+    setTheme(d.theme);
+    if (allowTechnicalChrome) {
+      setStreamOpen(d.streamOpen);
+    }
+    if (allowTrainingXray) {
+      setTrainingXrayOn(d.trainingXray);
+    }
+    if (isModelId(d.model) && d.model !== alex.model) {
+      alex.setModel(d.model);
+    }
+  }, [settingsStore.derived, allowTechnicalChrome, allowTrainingXray, alex.model, alex.setModel]);
 
   useEffect(() => {
     if (authState !== 'ready') {
@@ -315,15 +341,6 @@ export function App() {
     }
     void fetchCardsSnapshot();
   }, [authState]);
-
-  useEffect(() => {
-    if (authState !== 'ready' || !allowTechnicalChrome) return;
-    return subscribeJobEvents({
-      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
-      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
-      onStatus: setSseConnected,
-    });
-  }, [authState, allowTechnicalChrome, personalCoord]);
 
   const revokeSupervisionSession = useCallback(() => {
     supEpochRef.current += 1;
@@ -617,6 +634,20 @@ export function App() {
     [jobs],
   );
 
+  // Lazy-gate `/_alex/jobs/events` SSE: only open when Jobs drawer is open or a job is active,
+  // preventing Chrome HTTP/1.1 6-socket per-origin exhaustion on idle tabs.
+  useEffect(() => {
+    if (authState !== 'ready' || !allowTechnicalChrome || (!jobsOpen && activeJobsCount === 0)) {
+      setSseConnected(false);
+      return;
+    }
+    return subscribeJobEvents({
+      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
+      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
+      onStatus: setSseConnected,
+    });
+  }, [authState, allowTechnicalChrome, jobsOpen, activeJobsCount, personalCoord]);
+
   useEffect(() => {
     if (activeIdentity) {
       applyIdentityToDocument(activeIdentity, theme);
@@ -738,22 +769,24 @@ export function App() {
   }, [theme, route.frozen]);
 
   const toggleStream = useCallback(() => {
-    setStreamOpen((v) => {
-      const next = !v;
-      try { localStorage.setItem(STREAM_KEY, next ? '1' : '0'); } catch { /* ignore */ }
-      return next;
-    });
-  }, []);
+    const next = !streamOpen;
+    setStreamOpen(next);
+    try { localStorage.setItem(STREAM_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+    void updateSettingLive('dev.json-stream', next, csrfToken);
+  }, [streamOpen, csrfToken]);
   const toggleMenu = useCallback(() => setMenuOpen((v) => !v), []);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
-  const toggleTheme = useCallback(() => setTheme((t) => (t === 'day' ? 'night' : 'day')), []);
+  const toggleTheme = useCallback(() => {
+    const next: Theme = theme === 'day' ? 'night' : 'day';
+    setTheme(next);
+    void updateSettingLive('appearance.theme', next, csrfToken);
+  }, [theme, csrfToken]);
   const voiceInstructions = useMemo(() => {
     const base = identitySnap?.soul?.trim() ?? '';
     const trainerCtx = alex.trainer.active ? buildTrainerSystemContext(alex.trainer).trim() : '';
     const combined = [base, trainerCtx].filter(Boolean).join('\n\n');
     return combined || null;
   }, [identitySnap?.soul, alex.trainer]);
-
   const inlineVoice = useInlineVoice({
     instructions: voiceInstructions,
     level,
@@ -784,6 +817,11 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        if (inConversation) alex.openSettingsOverview();
+        return;
+      }
       if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyV') { e.preventDefault(); openVoice(); return; }
       const el = e.target;
       const typing = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
@@ -792,7 +830,7 @@ export function App() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [allowTechnicalChrome, inConversation, toggleStream, openVoice]);
+  }, [allowTechnicalChrome, inConversation, toggleStream, openVoice, alex]);
 
   const orbState: OrbState = inlineVoice.open ? VOICE_ORB[inlineVoice.phase]
     : voiceOpen ? VOICE_ORB[voicePhase]
