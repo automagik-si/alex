@@ -411,7 +411,7 @@ export function SettingControlCardView({
 
             <footer className="id-onb-foot">
               <span className="id-onb-commit-note">
-                Salvo em .alex/settings · hot reload via SSE
+                Salvo em .alex/settings · sincronizado ao vivo
               </span>
               <div className="id-onb-foot-links">
                 <button

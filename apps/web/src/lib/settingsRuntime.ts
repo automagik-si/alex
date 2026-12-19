@@ -1,10 +1,9 @@
 /**
  * Dynamic Settings Ontology Live Runtime Store (`apps/web`).
  *
- * Subscribes to `/_alex/settings/events` (zero-rebuild SSE hot reload), applies
- * declarative `css_var` / `dom_attr` / `runtime_knob` / `prompt_context` bindings
- * live to the DOM & reactive store, and parses natural-language PT-BR/EN requests
- * so every UI setting is 100% switchable conversationally with zero settings chrome.
+ * Loads once via `GET /_alex/settings`, updates live directly from `PUT`/`PATCH`/`DELETE`
+ * responses, and synchronizes across same-origin tabs via `BroadcastChannel("alex.settings.v1")`
+ * (ZERO persistent SSE sockets, preventing HTTP/1.1 6-socket origin starvation).
  */
 
 import { useSyncExternalStore } from 'react';
@@ -15,7 +14,6 @@ import {
   deleteSettingDefinition,
   fetchSettingsSnapshot,
   patchSettingValue,
-  subscribeSettingsEvents,
   upsertSettingDefinition,
   type SettingDefinition,
   type SettingEntry,
@@ -541,7 +539,10 @@ interface StoreState {
   previousValues: Map<string, unknown>;
 }
 
+const SETTINGS_BROADCAST_CHANNEL = 'alex.settings.v1';
+
 const listeners = new Set<() => void>();
+let broadcastChannel: BroadcastChannel | null = null;
 let state: StoreState = (() => {
   const snap = createFallbackSettingsSnapshot();
   return {
@@ -556,11 +557,26 @@ function emit() {
   for (const fn of listeners) fn();
 }
 
+function broadcastSnapshot(snap: SettingsSnapshot) {
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    if (broadcastChannel) {
+      broadcastChannel.postMessage({ type: 'snapshot', snapshot: snap });
+    } else {
+      const ch = new BroadcastChannel(SETTINGS_BROADCAST_CHANNEL);
+      ch.postMessage({ type: 'snapshot', snapshot: snap });
+      ch.close();
+    }
+  } catch {
+    // ignore cross-context BroadcastChannel errors
+  }
+}
+
 export function getSettingsStoreState(): StoreState {
   return state;
 }
 
-export function setSettingsSnapshot(next: SettingsSnapshot): void {
+export function setSettingsSnapshot(next: SettingsSnapshot, opts?: { broadcast?: boolean }): void {
   state = {
     ...state,
     snapshot: next,
@@ -568,13 +584,16 @@ export function setSettingsSnapshot(next: SettingsSnapshot): void {
   };
   applySettingsToDocument(next);
   emit();
+  if (opts?.broadcast) {
+    broadcastSnapshot(next);
+  }
 }
 
 export function getSettingEntry(id: string): SettingEntry | undefined {
   return state.snapshot.settings.find((e) => e.definition.id === id);
 }
 
-/** Optimistically update a setting locally and persist via `PATCH /_alex/settings/<id>/value`. */
+/** Optimistically update a setting locally, persist via `PATCH /_alex/settings/<id>/value`, and sync tabs via BroadcastChannel. */
 export async function updateSettingLive(
   id: string,
   value: unknown,
@@ -594,7 +613,7 @@ export async function updateSettingLive(
   }
   const res = await patchSettingValue(id, value, csrfToken, commitMessage);
   if (res.ok && res.data) {
-    setSettingsSnapshot(res.data);
+    setSettingsSnapshot(res.data, { broadcast: true });
   } else if (!res.ok && res.status >= 400 && existing) {
     // Roll back on server Inner Ring rejection (e.g. WCAG contrast fail or 403)
     const rolled: SettingsSnapshot = {
@@ -614,7 +633,7 @@ export async function forgeSettingLive(
 ): Promise<SettingsApiResult<SettingsSnapshot>> {
   const res = await upsertSettingDefinition(definition.id, definition, opts);
   if (res.ok && res.data) {
-    setSettingsSnapshot(res.data);
+    setSettingsSnapshot(res.data, { broadcast: true });
   }
   return res;
 }
@@ -631,7 +650,7 @@ export async function revertSettingLive(
   const existing = getSettingEntry(id);
   if (existing?.source === 'repo' && !existing.overrides_builtin) {
     const res = await deleteSettingDefinition(id, csrfToken);
-    if (res.ok && res.data) setSettingsSnapshot(res.data);
+    if (res.ok && res.data) setSettingsSnapshot(res.data, { broadcast: true });
     return res;
   }
   if (existing) {
@@ -640,27 +659,44 @@ export async function revertSettingLive(
   return { ok: false, status: 404, error: `Unknown setting ${id}` };
 }
 
+/**
+ * Boot-time settings sync using ZERO persistent SSE sockets:
+ * 1) Single `GET /_alex/settings` fetch on boot.
+ * 2) Instant same-origin multi-tab sync via `BroadcastChannel("alex.settings.v1")`.
+ * 3) Live updates from `PUT`/`PATCH`/`DELETE` responses.
+ */
 export function startSettingsLiveSync(): () => void {
   let cancelled = false;
   void fetchSettingsSnapshot().then((res) => {
     if (!cancelled && res.ok && res.data) {
+      state = { ...state, connected: true };
       setSettingsSnapshot(res.data);
     }
   });
-  const unsub = subscribeSettingsEvents({
-    onSnapshot: (snap) => {
-      if (!cancelled) setSettingsSnapshot(snap);
-    },
-    onStatus: (connected) => {
-      if (!cancelled) {
-        state = { ...state, connected };
-        emit();
-      }
-    },
-  });
+
+  let ch: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      ch = new BroadcastChannel(SETTINGS_BROADCAST_CHANNEL);
+      broadcastChannel = ch;
+      ch.onmessage = (event: MessageEvent) => {
+        if (cancelled) return;
+        const payload = event.data as { type?: string; snapshot?: SettingsSnapshot } | null;
+        if (payload?.type === 'snapshot' && payload.snapshot && Array.isArray(payload.snapshot.settings)) {
+          setSettingsSnapshot(payload.snapshot);
+        }
+      };
+    } catch {
+      ch = null;
+    }
+  }
+
   return () => {
     cancelled = true;
-    unsub();
+    if (ch) {
+      if (broadcastChannel === ch) broadcastChannel = null;
+      ch.close();
+    }
   };
 }
 
@@ -686,18 +722,38 @@ export interface ConversationalSettingsIntent {
   wantsForge?: { description: string };
 }
 
+export const MAX_CLIENT_INTENT_CHARS = 140;
+
+/**
+ * Strict client-side command gate: only short, single-line, single-sentence explicit
+ * commands (<= 140 chars) may be intercepted locally. Normal multi-sentence coaching,
+ * coding, or task prompts MUST ALWAYS reach the LLM untouched.
+ */
+export function isShortSingleIntentCommand(raw: string): boolean {
+  const msg = raw.trim();
+  if (!msg || msg.length > MAX_CLIENT_INTENT_CHARS) return false;
+  if (msg.includes('\n')) return false;
+  if (/[.!?]\s+\S/.test(msg)) return false;
+  if (msg.includes('```') || msg.includes('{') || msg.includes('}')) return false;
+  return true;
+}
+
 const OVERVIEW_RE =
-  /\b(?:(?:mostrar?|abrir?|ver|listar?|show|open|list)\s+(?:minhas\s+|as\s+|all\s+|my\s+)?(?:configuraç(?:ões|oes)|settings|preferências|preferencias)|^\/settings$|^configuraç(?:ões|oes)$|^settings$)\b/i;
+  /^(?:(?:mostrar?|abrir?|ver|listar?|show|open|list)\s+(?:minhas\s+|as\s+|all\s+|my\s+)?(?:configuraç(?:ões|oes)|settings|preferências|preferencias)|\/settings|configuraç(?:ões|oes)|settings)[.!?]?$/i;
 
 const FORGE_RE =
   /\b(?:cria(?:r)?|adiciona(?:r)?|faz(?:er)?|inventa(?:r)?|create|make|add|forge|build)\s+(?:uma?\s+|a\s+|new\s+)?(?:nova\s+)?(?:configuraç(?:ão|ao)|setting|preferência|preferencia|toggle|knob)\b/i;
+
+const EXPLICIT_QUESTION_RE =
+  /^(?:como|por\s+que|o\s+que|qual|quais|explica|explique|how|why|what|explain|can\s+you\s+explain|tell\s+me\s+about)\b/i;
 
 export function parseConversationalSettingsIntent(
   raw: string,
   snapshot: SettingsSnapshot,
 ): ConversationalSettingsIntent | null {
   const msg = raw.trim();
-  if (!msg) return null;
+  if (!isShortSingleIntentCommand(msg)) return null;
+  if (EXPLICIT_QUESTION_RE.test(msg)) return null;
   const lower = msg.toLowerCase();
 
   if (OVERVIEW_RE.test(msg)) {
@@ -800,16 +856,16 @@ export function parseConversationalSettingsIntent(
         },
       };
     }
-    if (/\b(?:stream(?:ing)?\s+anim|animaç(?:ão|ao)\s+de\s+stream)\b/i.test(msg)) {
+    if (/^(?:abrir?|ajustar?|configurar?|mudar?|trocar?|open|change|set|configure)\s+.*(?:stream(?:ing)?\s+anim|animaç(?:ão|ao)\s+de\s+stream)/i.test(msg)) {
       return { focusSettingId: 'experience.stream-animation' };
     }
   }
 
-  // 3. Observability: Tool Calls
+  // 3. Observability: Tool Calls (require explicit toggle/open verb — never hijack task mentions!)
   if (/\b(?:tool[\s_-]?calls?|ferramentas?\s+chamadas?|chamadas?\s+de\s+ferramentas?)\b/i.test(msg)) {
     const cur = derived.toolCalls;
     const hide = /\b(?:esconder?|ocultar?|desativar?|desligar?|hide|disable|turn\s+off)\b/i.test(msg);
-    const show = /\b(?:mostrar?|exibir?|ativar?|ligar?|ver|show|enable|turn\s+on|visible)\b/i.test(msg);
+    const show = /\b(?:mostrar?|exibir?|ativar?|ligar?|show|enable|turn\s+on)\b/i.test(msg);
     if (hide || show) {
       const visible = show && !hide;
       return {
@@ -826,14 +882,16 @@ export function parseConversationalSettingsIntent(
         },
       };
     }
-    return { focusSettingId: 'observability.tool-calls' };
+    if (/^(?:abrir?|ajustar?|configurar?|open|configure)\s+.*(?:tool[\s_-]?calls?|chamadas?\s+de\s+ferramentas?)/i.test(msg)) {
+      return { focusSettingId: 'observability.tool-calls' };
+    }
   }
 
-  // 4. Observability: Spawned Children / Meeseeks
+  // 4. Observability: Spawned Children / Meeseeks (require explicit toggle/open verb)
   if (/\b(?:meeseeks|filhos?\s+paralelos?|subagentes?|spawned[\s_-]?children|sub-?alex)\b/i.test(msg)) {
     const cur = derived.spawnedChildren;
     const hide = /\b(?:esconder?|ocultar?|desativar?|desligar?|hide|disable|turn\s+off)\b/i.test(msg);
-    const show = /\b(?:mostrar?|exibir?|ativar?|ligar?|ver|show|enable|turn\s+on|visible)\b/i.test(msg);
+    const show = /\b(?:mostrar?|exibir?|ativar?|ligar?|show|enable|turn\s+on)\b/i.test(msg);
     if (hide || show) {
       const visible = show && !hide;
       return {
@@ -849,7 +907,9 @@ export function parseConversationalSettingsIntent(
         },
       };
     }
-    return { focusSettingId: 'observability.spawned-children' };
+    if (/^(?:abrir?|ajustar?|configurar?|open|configure)\s+.*(?:meeseeks|filhos?\s+paralelos?|spawned[\s_-]?children)/i.test(msg)) {
+      return { focusSettingId: 'observability.spawned-children' };
+    }
   }
 
   // 5. JSON Stream drawer toggle
@@ -896,13 +956,13 @@ export function parseConversationalSettingsIntent(
   }
 
   // 8. Custom colors card summon
-  if (/\b(?:mudar?\s+(?:as\s+)?cores?|custom\s+colors?|trocar\s+cor|cor\s+de\s+destaque)\b/i.test(lower)) {
+  if (/^(?:mudar?|trocar?|alterar?|ajustar?|abrir?|change|set|open|custom)\s+.*(?:cores?|colors?|cor\s+de\s+destaque)/i.test(lower)) {
     return { focusSettingId: 'appearance.colors' };
   }
 
-  // 9. Exact match on any custom/repo setting ID or label
+  // 9. Exact match when user directly types a setting ID (e.g. `experience.stream-animation`)
   for (const entry of snapshot.settings) {
-    if (lower.includes(entry.definition.id.toLowerCase())) {
+    if (lower === entry.definition.id.toLowerCase()) {
       return { focusSettingId: entry.definition.id };
     }
   }

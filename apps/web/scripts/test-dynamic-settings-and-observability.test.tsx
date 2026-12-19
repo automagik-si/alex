@@ -13,10 +13,16 @@ import { catalog } from '../src/jsonRender/catalog';
 import { settingControlPatches, settingsOverviewPatches } from '../src/jsonRender/specs';
 import { createSpecChannel } from '../src/jsonRender/stream';
 import {
+  hasIdentityMutations,
+  parseConversationalIdentityIntent,
+} from '../src/lib/identityOnboarding';
+import {
   buildSettingsSystemContext,
   createFallbackSettingsSnapshot,
   deriveSettingsState,
+  isShortSingleIntentCommand,
   parseConversationalSettingsIntent,
+  startSettingsLiveSync,
 } from '../src/lib/settingsRuntime';
 import {
   StreamPacer,
@@ -332,5 +338,50 @@ describe('Dynamic Settings Ontology, Stream Animation & Clickable Tool/Child Obs
       />,
     );
     expect(hiddenHtml).toBe('');
+  });
+
+  test('Pitstop #5 regressions: zero boot EventSource sockets in settings sync & zero intent-parser hijack on task prompts', () => {
+    // 1. startSettingsLiveSync MUST NOT open an EventSource socket (uses GET once + BroadcastChannel)
+    let eventSourceCalls = 0;
+    const origES = globalThis.EventSource;
+    const origFetch = globalThis.fetch;
+    try {
+      (globalThis as Record<string, unknown>).EventSource = class MockES {
+        constructor() {
+          eventSourceCalls += 1;
+        }
+        close() {}
+      };
+      (globalThis as Record<string, unknown>).fetch = async () =>
+        new Response(JSON.stringify(createFallbackSettingsSnapshot()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      const stop = startSettingsLiveSync();
+      expect(eventSourceCalls).toBe(0);
+      stop();
+    } finally {
+      (globalThis as Record<string, unknown>).EventSource = origES;
+      (globalThis as Record<string, unknown>).fetch = origFetch;
+    }
+
+    // 2. Multi-sentence coaching prompt mentioning "clickable tool calls" MUST reach the LLM (never hijacked)
+    const snap = createFallbackSettingsSnapshot();
+    const coachingPrompt =
+      'Let us test the new Pitstop #5 build thoroughly. First check that clickable tool calls render cleanly when you inspect files. Then verify spawned children show up for desktop slots. Also switch your approach if a task stalls. Report back with evidence.';
+    expect(isShortSingleIntentCommand(coachingPrompt)).toBe(false);
+    expect(parseConversationalSettingsIntent(coachingPrompt, snap)).toBeNull();
+    expect(hasIdentityMutations(parseConversationalIdentityIntent(coachingPrompt, { onboardingActive: false }))).toBe(false);
+
+    // 3. Questions about tool calls or prompts mentioning "name: alex-desktop" MUST NOT hijack or rename Alex
+    expect(parseConversationalSettingsIntent('How do clickable tool calls work?', snap)).toBeNull();
+    expect(parseConversationalSettingsIntent('Check clickable tool calls on this turn', snap)).toBeNull();
+
+    const mcpPromptShort = 'Verify MCP server name: alex-desktop';
+    expect(hasIdentityMutations(parseConversationalIdentityIntent(mcpPromptShort, { onboardingActive: false }))).toBe(false);
+
+    const mcpPromptLong = 'Use the alex-desktop MCP server (name: alex-desktop) to list tasks.\nThen run slot 1.';
+    expect(hasIdentityMutations(parseConversationalIdentityIntent(mcpPromptLong, { onboardingActive: false }))).toBe(false);
+    expect(hasIdentityMutations(parseConversationalIdentityIntent(mcpPromptLong, { onboardingActive: true }))).toBe(false);
   });
 });

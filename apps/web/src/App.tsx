@@ -342,15 +342,6 @@ export function App() {
     void fetchCardsSnapshot();
   }, [authState]);
 
-  useEffect(() => {
-    if (authState !== 'ready' || !allowTechnicalChrome) return;
-    return subscribeJobEvents({
-      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
-      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
-      onStatus: setSseConnected,
-    });
-  }, [authState, allowTechnicalChrome, personalCoord]);
-
   const revokeSupervisionSession = useCallback(() => {
     supEpochRef.current += 1;
     historyFetchEpochRef.current += 1;
@@ -642,6 +633,20 @@ export function App() {
     () => jobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
     [jobs],
   );
+
+  // Lazy-gate `/_alex/jobs/events` SSE: only open when Jobs drawer is open or a job is active,
+  // preventing Chrome HTTP/1.1 6-socket per-origin exhaustion on idle tabs.
+  useEffect(() => {
+    if (authState !== 'ready' || !allowTechnicalChrome || (!jobsOpen && activeJobsCount === 0)) {
+      setSseConnected(false);
+      return;
+    }
+    return subscribeJobEvents({
+      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
+      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
+      onStatus: setSseConnected,
+    });
+  }, [authState, allowTechnicalChrome, jobsOpen, activeJobsCount, personalCoord]);
 
   useEffect(() => {
     if (activeIdentity) {

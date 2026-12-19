@@ -102,6 +102,7 @@ import {
   buildSettingsSystemContext,
   getSettingEntry,
   getSettingsStoreState,
+  isShortSingleIntentCommand,
   parseConversationalSettingsIntent,
   revertSettingLive,
   updateSettingLive,
@@ -842,25 +843,29 @@ export function useAlex(
 
       sessionMeta.current.hydrated = true;
 
-      unsubExtract = subscribeExtractEvents({
-        onSnapshot: (jobs) => {
-          for (const j of jobs) {
-            upsertJob(j.progress, j.label, j.summary);
-          }
-        },
-        onProgress: (progress, meta) => {
-          upsertJob(progress, meta.label, null);
-        },
-        onSummary: (jobId, summary) => {
-          const existing = live.current.extractTurns.get(jobId);
-          if (!existing) return;
-          amend(existing.turnId, extractSummaryPatches(summary));
-          patch(existing.turnId, {
-            prose: formatExtractSummaryHeadline(summary),
-            meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
-          });
-        },
-      });
+      // Lazy-gate `/_alex/connect/extract/events` SSE: only connect when Step II is settled
+      // or an extraction job is already tracked, preventing HTTP/1.1 6-socket starvation on boot.
+      if (live.current.stepTwo === 'done' || live.current.extractTurns.size > 0) {
+        unsubExtract = subscribeExtractEvents({
+          onSnapshot: (jobs) => {
+            for (const j of jobs) {
+              upsertJob(j.progress, j.label, j.summary);
+            }
+          },
+          onProgress: (progress, meta) => {
+            upsertJob(progress, meta.label, null);
+          },
+          onSummary: (jobId, summary) => {
+            const existing = live.current.extractTurns.get(jobId);
+            if (!existing) return;
+            amend(existing.turnId, extractSummaryPatches(summary));
+            patch(existing.turnId, {
+              prose: formatExtractSummaryHeadline(summary),
+              meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
+            });
+          },
+        });
+      }
     })();
 
     return () => {
@@ -2281,7 +2286,8 @@ export function useAlex(
       const mentioned = extractMentionedServices(message);
       const wantsExplore = EXPLORE_INTENT.test(message) || (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message));
       const bridge = live.current.identityBridge;
-      const canShapeIdentity = Boolean(bridge?.allowOwnerIdentity);
+      const shortCommand = isShortSingleIntentCommand(message);
+      const canShapeIdentity = Boolean(bridge?.allowOwnerIdentity) && shortCommand;
       const identityIntent = canShapeIdentity
         ? parseConversationalIdentityIntent(message, { onboardingActive: live.current.onboarding.active })
         : {};
@@ -2289,9 +2295,11 @@ export function useAlex(
 
       userTurn({ text: message });
 
-      // Conversational Dynamic Settings Ontology (zero permanent settings chrome!)
+      // Conversational Dynamic Settings Ontology (strictly gated to short single-intent commands!)
       const settingsSnap = getSettingsStoreState().snapshot;
-      const settingsIntent = parseConversationalSettingsIntent(message, settingsSnap);
+      const settingsIntent = shortCommand
+        ? parseConversationalSettingsIntent(message, settingsSnap)
+        : null;
       if (settingsIntent && !settingsIntent.wantsForge) {
         if (settingsIntent.openOverview) {
           const reply = alexTurn('Carregando configurações');

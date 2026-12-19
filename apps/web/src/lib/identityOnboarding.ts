@@ -328,10 +328,12 @@ function cleanExtractedPhrase(raw: string, maxLen: number): string {
     .slice(0, maxLen);
 }
 
+import { isShortSingleIntentCommand } from './settingsRuntime';
+
 /**
- * Extract structured identity customizations from natural PT-BR or EN chat messages.
- * Works both for single instructions ("paleta Aegean Night") and combined turns
- * ("chame-se Alex Hands, paleta Aegean Night, pet Copper Fox").
+ * Extract structured identity customizations from short, explicit PT-BR or EN commands.
+ * Strictly gated so multi-sentence prompts or technical instructions mentioning "name:"
+ * or tool names (e.g. "alex-desktop") NEVER hijack the turn or silently rename Alex.
  */
 export function parseConversationalIdentityIntent(
   text: string,
@@ -339,18 +341,26 @@ export function parseConversationalIdentityIntent(
 ): ConversationalIdentityPatch {
   const message = text.trim();
   const patch: ConversationalIdentityPatch = {};
-  if (!message) return patch;
+  if (!isShortSingleIntentCommand(message)) return patch;
 
   if (START_ONBOARDING_RE.test(message)) {
     patch.wantsStartOnboarding = true;
   }
 
-  // Name extraction: "chame-se Alex Hands", "seu nome é Alex Hands", "mude o nome para Alex Hands", "call yourself Alex Hands"
+  // Name extraction: require explicit self-naming verb when onboarding is inactive
+  // (never let "name: alex-desktop" inside a technical prompt silently rename Alex!).
   const namePatterns = [
     /(?:chame-se|cham[ea]-se|se\s+chame|pode\s+se\s+chamar|te\s+chamar\s+de)\s+["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|com\s+(?:paleta|tagline|lema|pet|voz)|paleta\b|tagline\b|lema\b|pet\b|voz\b|e\s+(?:paleta|tagline|lema|pet|voz)\b)|$))/i,
     /(?:mude|alterar|trocar|definir|defina|coloque|colocar)\s+(?:o\s+|seu\s+)?nome\s+(?:para|como)\s+["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|com\s+(?:paleta|tagline|lema|pet|voz)|paleta\b|tagline\b|lema\b|pet\b|voz\b|e\s+(?:paleta|tagline|lema|pet|voz)\b)|$))/i,
-    /(?:seu\s+nome\s+(?:é|sera|será|vai\s+ser)|nome\s*[:=])\s*["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|paleta\b|tagline\b|lema\b|pet\b|voz\b|e\s+(?:paleta|tagline|lema|pet|voz)\b)|$))/i,
-    /(?:call\s+yourself|your\s+name\s+is|rename\s+(?:yourself\s+)?to|name\s*[:=])\s*["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|palette\b|tagline\b|pet\b|voice\b|and\s+(?:palette|tagline|pet|voice)\b)|$))/i,
+    /(?:call\s+yourself|your\s+name\s+is|rename\s+(?:yourself\s+)?to)\s+["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|palette\b|tagline\b|pet\b|voice\b|and\s+(?:palette|tagline|pet|voice)\b)|$))/i,
+    ...(opts.onboardingActive
+      ? [
+          /(?:seu\s+nome\s+(?:é|sera|será|vai\s+ser)|nome\s*[:=])\s*["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|paleta\b|tagline\b|lema\b|pet\b|voz\b|e\s+(?:paleta|tagline|lema|pet|voz)\b)|$))/i,
+          /(?:name\s*[:=])\s*["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|palette\b|tagline\b|pet\b|voice\b|and\s+(?:palette|tagline|pet|voice)\b)|$))/i,
+        ]
+      : [
+          /(?:seu\s+nome\s+(?:é|sera|será|vai\s+ser))\s+["'“]?([^,.;!?\n]+?)(?=["'”]?(?:\s*(?:,|;|paleta\b|tagline\b|lema\b|pet\b|voz\b|e\s+(?:paleta|tagline|lema|pet|voz)\b)|$))/i,
+        ]),
   ];
   for (const re of namePatterns) {
     const m = re.exec(message);
@@ -363,10 +373,14 @@ export function parseConversationalIdentityIntent(
     }
   }
 
-  // Tagline extraction: "tagline: ...", "lema: ...", "subtítulo: ..."
-  const taglinePatterns = [
-    /(?:tagline|lema|subt[íi]tulo|descri[çc][ãa]o|prop[óo]sito)\s*(?::|=|para|como)\s*["'“]?([^;\n]+?)(?=["'”]?(?:\s*(?:;|paleta\b|pet\b|voz\b)|$))/i,
-  ];
+  // Tagline extraction: require explicit `tagline:`/`lema:` unless onboarding is active
+  const taglinePatterns = opts.onboardingActive
+    ? [
+        /(?:tagline|lema|subt[íi]tulo|descri[çc][ãa]o|prop[óo]sito)\s*(?::|=|para|como)\s*["'“]?([^;\n]+?)(?=["'”]?(?:\s*(?:;|paleta\b|pet\b|voz\b)|$))/i,
+      ]
+    : [
+        /(?:tagline|lema)\s*(?::|=)\s*["'“]?([^;\n]+?)(?=["'”]?(?:\s*(?:;|paleta\b|pet\b|voz\b)|$))/i,
+      ];
   for (const re of taglinePatterns) {
     const m = re.exec(message);
     if (m?.[1]) {
