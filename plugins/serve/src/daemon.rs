@@ -76,6 +76,7 @@ use crate::flight_recorder::{
     SpanProvenance, WorkflowTriggerExecutor, self_diagnose_tool_def,
 };
 use crate::supervision::{AuthMeResponse, SupervisionStore};
+use crate::ui_connect::{SaveUiSessionOutcome, UiConnectStore};
 use crate::live_voice::{
     LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, VoiceTelemetrySink,
     serve_live_voice_websocket_with_brain_and_recorder,
@@ -346,6 +347,7 @@ struct Daemon {
     flight_recorder: Arc<FlightRecorder>,
     diagnose: Arc<DiagnoseManager>,
     supervision: Arc<SupervisionStore>,
+    ui_connect: Arc<UiConnectStore>,
     #[cfg(test)]
     pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
     #[cfg(test)]
@@ -2082,6 +2084,10 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         )
         .context("initializing RFC 0009 supervision store")?,
     );
+    let ui_connect = Arc::new(
+        UiConnectStore::open(alex_layout.runtime_dir.clone())
+            .context("initializing single-origin UI connect store")?,
+    );
     if let Some(ref url) = cfg.supervision_delivery_url {
         let bridge = crate::supervision::HttpSupervisionDeliveryBridge::new(
             url.clone(),
@@ -2142,6 +2148,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         flight_recorder,
         diagnose,
         supervision: Arc::clone(&supervision),
+        ui_connect,
         #[cfg(test)]
         pre_nonstream_finish_barrier: Arc::new(Mutex::new(None)),
         #[cfg(test)]
@@ -4768,6 +4775,186 @@ where
                 .curation_impact(&caller_scope.principal_id)
                 .await;
             let _ = write_http_json(&mut stream, 200, &json!(impact)).await;
+        }
+        ("GET", "/_alex/connect/session") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: UI session requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let session = daemon.ui_connect.get_session();
+            let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "session": session })).await;
+        }
+        ("PUT" | "POST", "/_alex/connect/session") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: UI session mutation requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            match daemon.ui_connect.save_session(&req.body) {
+                SaveUiSessionOutcome::Saved(session) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "session": session })).await;
+                }
+                SaveUiSessionOutcome::Conflict { current, error } => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": false,
+                            "conflict": true,
+                            "error": error,
+                            "session": current,
+                        }),
+                    )
+                    .await;
+                }
+                SaveUiSessionOutcome::TooLarge => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        413,
+                        &json!({ "error": "session snapshot exceeds 4 MiB safety limit" }),
+                    )
+                    .await;
+                }
+                SaveUiSessionOutcome::InvalidJson => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid session json" })).await;
+                }
+                SaveUiSessionOutcome::InvalidSchema => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        422,
+                        &json!({
+                            "ok": false,
+                            "conflict": false,
+                            "error": "invalid session payload",
+                            "session": serde_json::Value::Null,
+                        }),
+                    )
+                    .await;
+                }
+                SaveUiSessionOutcome::IoError(msg) => {
+                    let _ = write_http_json(&mut stream, 500, &json!({ "ok": false, "error": msg })).await;
+                }
+            }
+        }
+        ("DELETE", "/_alex/connect/session") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: UI session reset requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            daemon.ui_connect.reset_session();
+            let _ = write_http_json(&mut stream, 200, &json!({ "ok": true })).await;
+        }
+        ("GET", "/_alex/connect/extract/events") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: extract SSE requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nevent: snapshot\ndata: {\"jobs\":[]}\n\n";
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            loop {
+                tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if let Some(ref d) = bound_cookie_digest
+                            && !daemon.sessions.is_digest_active(d).await
+                        {
+                            break;
+                        }
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                }
+            }
+            let _ = stream.shutdown().await;
+        }
+        ("GET", "/_alex/connect/ontology/state") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: ontology state requires Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let payload = daemon.ui_connect.ontology_state_payload();
+            let _ = write_http_json(&mut stream, 200, &payload).await;
+        }
+        ("GET", "/_alex/connect/datasets") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: datasets catalog requires Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let payload = daemon.ui_connect.datasets_payload();
+            let _ = write_http_json(&mut stream, 200, &payload).await;
         }
         ("GET", "/health") => {
             let _ = write_http_json(
@@ -10289,6 +10476,180 @@ mod tests {
                 .all(|c| c["template"]["id"] != "deploy-gate")
         );
         assert!(!tmp.join("alex/repo/.alex/cards/deploy-gate.json").exists());
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn single_origin_ui_connect_endpoints_and_extract_sse_revocation_e2e() {
+        let tmp = short_test_tmp("ui-connect");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        let alex_dir = tmp.join("alex");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        let token_file = rt.join("daemon.tok");
+
+        let (stx, srx) = watch::channel(false);
+        let mut cfg = DaemonConfig::from_defaults(rt.clone(), ws.clone());
+        cfg.base_url = "http://127.0.0.1:1".into();
+        cfg.data_dir = rt.clone();
+        cfg.alex_dir = alex_dir.clone();
+        cfg.token_file = token_file;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.enable_journal = false;
+
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+        let secret = h.token.as_str();
+
+        // 1. Unauthenticated requests to all 4 endpoints return 401 (never 404).
+        for path in [
+            "/_alex/connect/session",
+            "/_alex/connect/extract/events",
+            "/_alex/connect/ontology/state",
+            "/_alex/connect/datasets",
+        ] {
+            let (st, _) = tcp_http_raw(addr, "GET", path, "wrong-token", None).await;
+            assert_eq!(st, 401, "unauthenticated GET {path} must return 401");
+        }
+
+        // 2. Owner cookie login -> verify all 4 endpoints return 200 OK with valid contracts.
+        let login_body = json!({ "token": secret }).to_string();
+        let login_raw = format!(
+            "POST /_alex/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+            login_body.len()
+        );
+        let mut ls = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ls.write_all(login_raw.as_bytes()).await.unwrap();
+        let mut lresp = Vec::new();
+        ls.read_to_end(&mut lresp).await.unwrap();
+        let lstr = String::from_utf8_lossy(&lresp);
+        assert!(lstr.starts_with("HTTP/1.1 200 "), "owner login failed: {lstr}");
+        let cookie_pair = lstr
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .starts_with("set-cookie:")
+                    .then(|| l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string()))
+                    .flatten()
+            })
+            .expect("Set-Cookie alex_session");
+        let lbody: Value = serde_json::from_str(lstr.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let csrf = lbody["csrf_token"].as_str().unwrap().to_string();
+
+        // GET /_alex/connect/session -> 200 { ok: true, session: null }
+        let (st, body) = tcp_http_raw(addr, "GET", "/_alex/connect/session", secret, None).await;
+        assert_eq!(st, 200, "GET /_alex/connect/session failed: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert!(v["session"].is_null());
+
+        // PUT /_alex/connect/session with cookie + CSRF persists session and strips secrets.
+        let sess_payload = json!({
+            "schema": "alex.ui.session.v1",
+            "sessionId": "sess-0123456789abcdef01234567",
+            "rev": 1,
+            "purpose": "trainer",
+            "trainer": { "active": true, "targetPlugin": "alex-sales" },
+            "origin": null,
+            "originChosen": false,
+            "stepTwo": "none",
+            "room": "conversation",
+            "model": "alex",
+            "sshPluginShown": false,
+            "activeCards": [],
+            "wizards": [],
+            "extractTurns": [],
+            "counters": { "turn": 1, "wire": 0 },
+            "turns": [{ "id": "u-1", "role": "user", "text": "hi", "password": "secret" }],
+            "wire": []
+        })
+        .to_string();
+        let put_raw = format!(
+            "PUT /_alex/connect/session HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Alex-Csrf: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sess_payload}",
+            sess_payload.len()
+        );
+        let mut ps = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ps.write_all(put_raw.as_bytes()).await.unwrap();
+        let mut presp = Vec::new();
+        ps.read_to_end(&mut presp).await.unwrap();
+        let pstr = String::from_utf8_lossy(&presp);
+        assert!(pstr.starts_with("HTTP/1.1 200 "), "PUT /_alex/connect/session failed: {pstr}");
+        let pbody: Value = serde_json::from_str(pstr.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(pbody["ok"], json!(true));
+        assert_eq!(pbody["session"]["purpose"], json!("trainer"));
+        assert!(pbody["session"]["turns"][0].get("password").is_none());
+
+        // GET /_alex/connect/session returns persisted session.
+        let (st, body) = tcp_http_raw(addr, "GET", "/_alex/connect/session", secret, None).await;
+        assert_eq!(st, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["session"]["sessionId"], json!("sess-0123456789abcdef01234567"));
+
+        // DELETE /_alex/connect/session resets persisted session.
+        let del_raw = format!(
+            "DELETE /_alex/connect/session HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Alex-Csrf: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let mut ds = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ds.write_all(del_raw.as_bytes()).await.unwrap();
+        let mut dresp = Vec::new();
+        ds.read_to_end(&mut dresp).await.unwrap();
+        assert!(String::from_utf8_lossy(&dresp).starts_with("HTTP/1.1 200 "));
+        let (st, body) = tcp_http_raw(addr, "GET", "/_alex/connect/session", secret, None).await;
+        assert_eq!(st, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(v["session"].is_null());
+
+        // GET /_alex/connect/ontology/state -> 200 OK with valid OntologyState.
+        let (st, body) = tcp_http_raw(addr, "GET", "/_alex/connect/ontology/state", secret, None).await;
+        assert_eq!(st, 200, "GET /_alex/connect/ontology/state failed: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert!(v["cards"].is_array());
+
+        // GET /_alex/connect/datasets -> 200 OK with built-in folders and datasets array.
+        let (st, body) = tcp_http_raw(addr, "GET", "/_alex/connect/datasets", secret, None).await;
+        assert_eq!(st, 200, "GET /_alex/connect/datasets failed: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert!(v["datasets"].is_array());
+        assert_eq!(v["folders"].as_array().unwrap().len(), 3);
+
+        // GET /_alex/connect/extract/events -> 200 SSE with snapshot, terminates immediately on logout!
+        let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sse_req = format!(
+            "GET /_alex/connect/extract/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\n\r\n"
+        );
+        sse.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut first_buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut first_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let first_chunk = String::from_utf8_lossy(&first_buf[..n]);
+        assert!(
+            first_chunk.contains("200 OK")
+                && first_chunk.contains("text/event-stream")
+                && first_chunk.contains("event: snapshot")
+                && first_chunk.contains("{\"jobs\":[]}"),
+            "extract SSE init failed: {first_chunk}"
+        );
+
+        let logout_raw = format!(
+            "POST /_alex/auth/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Alex-Csrf: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let mut out_s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        out_s.write_all(logout_raw.as_bytes()).await.unwrap();
+        let mut out_resp = Vec::new();
+        out_s.read_to_end(&mut out_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&out_resp).starts_with("HTTP/1.1 200 "));
+
+        let mut tail = Vec::new();
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
+        assert!(eof_res.is_ok(), "extract SSE stream must terminate immediately on logout");
 
         let _ = stx.send(true);
         h.wait().await;

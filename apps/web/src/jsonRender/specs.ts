@@ -12,6 +12,7 @@ import {
   type IdentityOnboardingState,
   type OnboardingStepId,
 } from '../lib/identityOnboarding';
+import type { TrainerSessionConfig } from '../lib/trainerPurpose';
 
 /**
  * Slice 1's scripted "runtime": each function returns the RFC 6902 patches a
@@ -336,7 +337,11 @@ export function purposeChoicesPatches(): JsonPatch[] {
   ];
 }
 
-const WIRED_LABEL: Record<string, string> = { cx: 'Explorar o ambiente CX', coding: 'Testar o caminho de código' };
+const WIRED_LABEL: Record<string, string> = {
+  cx: 'Explorar o ambiente CX',
+  coding: 'Testar o caminho de código',
+  trainer: 'Abrir o modo Trainer',
+};
 
 /** Under a conversation about any other purpose: the paths wired end to end stay a tap away. */
 export function explorePathsPatches(): JsonPatch[] {
@@ -539,5 +544,58 @@ export function onboardingStepSavingPatches(step: OnboardingStepId, saving: bool
     replace('/elements/id-checklist/props/saving', saving),
     replace(`/elements/${key}/props/saving`, saving),
     replace(`/elements/${key}/props/error`, error),
+  ];
+}
+
+// --- Trainer Purpose (Her-style inline setup card + receipt fold) ---
+
+export function trainerSetupPatches(turn: string, config: TrainerSessionConfig): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount(
+      'root',
+      'trainer-setup',
+      el('TrainerSetupCard', {
+        turn,
+        pluginSlug: config.pluginSlug,
+        customPluginSlug: config.isCustomPlugin ? config.pluginSlug : '',
+        loopMode: config.loopMode,
+        settled: 'open',
+        folded: false,
+      }),
+    ),
+  ];
+}
+
+export function trainerSetupDraftPatches(config: TrainerSessionConfig): JsonPatch[] {
+  return [
+    replace('/elements/trainer-setup/props/pluginSlug', config.pluginSlug),
+    replace('/elements/trainer-setup/props/customPluginSlug', config.isCustomPlugin ? config.pluginSlug : ''),
+    replace('/elements/trainer-setup/props/loopMode', config.loopMode),
+  ];
+}
+
+export function trainerSetupConfirmPatches(label: string, value: string): JsonPatch[] {
+  return [
+    replace('/elements/trainer-setup/props/settled', 'confirmed'),
+    replace('/elements/trainer-setup/props/folded', true),
+    ...mount('root', 'receipt', el('RuntimeReceipt', { label, value, mark: null, open: false })),
+  ];
+}
+
+export const trainerSetupFoldPatches = (): JsonPatch[] => [
+  replace('/elements/trainer-setup/props/folded', true),
+];
+
+export function trainerActiveActionsPatches(): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount('root', 'actions', el('ActionRow')),
+    ...mount(
+      'actions',
+      'reopen-trainer',
+      el('LinkAction', { label: 'Ajustar treino' }, { press: { action: 'reopenTrainerSetup', params: {} } }),
+    ),
+    ...restart(),
   ];
 }

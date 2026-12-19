@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { PURPOSE_IDS } from '../data/purposes';
 import { SOURCE_IDS } from '../data/sources';
 import { ONBOARDING_STEPS } from '../lib/identityOnboarding';
+import { TRAINER_LOOP_MODE_IDS } from '../lib/trainerPurpose';
 
 const paletteSeedSchema = z.object({
   bg: z.string(),
@@ -570,7 +571,6 @@ export const catalog = defineCatalog(schema, {
       }),
       description: 'Tactile Alexandria structured info, status, and checklist summary card.',
     },
-
     // Declarative repo-backed Generative UI Cards (`alex.card.v1`)
     DynamicCard: {
       props: z.object({
@@ -582,6 +582,18 @@ export const catalog = defineCatalog(schema, {
       }),
       description:
         'Declarative repo-backed Generative UI card (`alex.card.v1`) rendered from built-in defaults or `.alex/cards/<id>.json`.',
+    },
+
+    TrainerSetupCard: {
+      props: z.object({
+        turn: z.string(),
+        pluginSlug: z.string(),
+        customPluginSlug: z.string(),
+        loopMode: z.enum(TRAINER_LOOP_MODE_IDS),
+        settled: z.enum(['open', 'confirmed']),
+        folded: z.boolean(),
+      }),
+      description: 'Her-style conversational Trainer setup card for selecting target plugin/specialist and training loop mode.',
     },
   },
   actions: {
@@ -608,6 +620,10 @@ export const catalog = defineCatalog(schema, {
     openAdvancedIdentity: {
       params: z.object({ beat: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional() }),
       description: 'Open MetamorphosisModal as the secondary advanced identity editor.',
+    },
+    reopenTrainerSetup: {
+      params: z.object({}),
+      description: 'Open the Trainer setup card to adjust target plugin or training loop mode.',
     },
   },
 });

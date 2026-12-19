@@ -2,6 +2,7 @@ import type { Spec } from '@json-render/core';
 import type { PurposeId } from '../data/purposes';
 import type { ModelId } from './runtime';
 import type { RoomId } from './studio';
+import type { TrainerSessionConfig } from './trainerPurpose';
 import type { Turn, WireLine } from '../flow/useAlex';
 
 export type StepTwoState = 'none' | 'open' | 'done' | 'later';
@@ -12,6 +13,7 @@ export interface PersistedUiSession {
   rev: number;
   updatedAt: string;
   purpose: PurposeId | null;
+  trainer?: TrainerSessionConfig;
   origin: string | null;
   originChosen: boolean;
   stepTwo: StepTwoState;
@@ -130,7 +132,10 @@ export function clearCachedSession(): void {
 
 export async function fetchServerSession(): Promise<{ ok: boolean; session: PersistedUiSession | null }> {
   try {
-    const res = await fetch('/_alex/connect/session', { cache: 'no-store' });
+    const res = await fetch('/_alex/connect/session', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
     if (!res.ok) return { ok: false, session: null };
     const data = (await res.json()) as { ok?: boolean; session?: PersistedUiSession | null };
     return { ok: true, session: data.session ?? null };
@@ -147,12 +152,15 @@ export interface SaveSessionResult {
 
 export async function saveServerSession(
   session: PersistedUiSession,
-  opts?: { keepalive?: boolean },
+  opts?: { keepalive?: boolean; csrfToken?: string },
 ): Promise<SaveSessionResult> {
   try {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (opts?.csrfToken) headers['X-Alex-Csrf'] = opts.csrfToken;
     const res = await fetch('/_alex/connect/session', {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      headers,
       body: JSON.stringify(session),
       keepalive: opts?.keepalive,
     });
@@ -171,9 +179,16 @@ export async function saveServerSession(
   }
 }
 
-export async function resetServerSession(): Promise<void> {
+export async function resetServerSession(csrfToken?: string): Promise<void> {
   try {
-    await fetch('/_alex/connect/session', { method: 'DELETE', keepalive: true });
+    const headers: Record<string, string> = {};
+    if (csrfToken) headers['X-Alex-Csrf'] = csrfToken;
+    await fetch('/_alex/connect/session', {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers,
+      keepalive: true,
+    });
   } catch {
     // ignore offline reset error
   }
