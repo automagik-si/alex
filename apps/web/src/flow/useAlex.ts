@@ -304,6 +304,20 @@ function extractMentionedServices(text: string): SourceId[] {
   return out;
 }
 
+/**
+ * Only short, single-sentence explicit explore commands may short-circuit into the Step II
+ * SSH Explore card; multi-sentence prompts mentioning "inspect"/"discover"/"investigate"
+ * MUST reach the LLM untouched.
+ */
+export function shouldTriggerExploreIntent(message: string): boolean {
+  if (!isShortSingleIntentCommand(message)) return false;
+  const mentioned = extractMentionedServices(message);
+  return (
+    EXPLORE_INTENT.test(message) ||
+    (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message))
+  );
+}
+
 function hasConnectedSsh(state: ConnectState | null): boolean {
   if (!state) return false;
   return Boolean(state.host.sshTarget || (state.host.connectedSources ?? []).some((s) => s.id === 'ssh'));
@@ -2283,10 +2297,10 @@ export function useAlex(
     if (!message) return false;
     return sequence(async (run) => {
       const past = history();
-      const mentioned = extractMentionedServices(message);
-      const wantsExplore = EXPLORE_INTENT.test(message) || (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message));
-      const bridge = live.current.identityBridge;
       const shortCommand = isShortSingleIntentCommand(message);
+      const mentioned = extractMentionedServices(message);
+      const wantsExplore = shortCommand && shouldTriggerExploreIntent(message);
+      const bridge = live.current.identityBridge;
       const canShapeIdentity = Boolean(bridge?.allowOwnerIdentity) && shortCommand;
       const identityIntent = canShapeIdentity
         ? parseConversationalIdentityIntent(message, { onboardingActive: live.current.onboarding.active })

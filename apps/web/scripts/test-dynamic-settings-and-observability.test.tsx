@@ -8,7 +8,7 @@ import {
   type LiveToolCallRecord,
   type SpawnedChildRecord,
 } from '../src/components/TurnActivityPanel';
-import { applyLiveToolEvent } from '../src/flow/useAlex';
+import { applyLiveToolEvent, shouldTriggerExploreIntent } from '../src/flow/useAlex';
 import { catalog } from '../src/jsonRender/catalog';
 import { settingControlPatches, settingsOverviewPatches } from '../src/jsonRender/specs';
 import { createSpecChannel } from '../src/jsonRender/stream';
@@ -383,5 +383,15 @@ describe('Dynamic Settings Ontology, Stream Animation & Clickable Tool/Child Obs
     const mcpPromptLong = 'Use the alex-desktop MCP server (name: alex-desktop) to list tasks.\nThen run slot 1.';
     expect(hasIdentityMutations(parseConversationalIdentityIntent(mcpPromptLong, { onboardingActive: false }))).toBe(false);
     expect(hasIdentityMutations(parseConversationalIdentityIntent(mcpPromptLong, { onboardingActive: true }))).toBe(false);
+
+    // 4. Pitstop #5b: long/multi-sentence prompts containing "inspect", "discover", or "investigate"
+    //    MUST NOT be hijacked into the Step II SSH Explore card!
+    expect(shouldTriggerExploreIntent(coachingPrompt)).toBe(false);
+    expect(
+      shouldTriggerExploreIntent(
+        'Please investigate the OSWorld failure logs and discover why the slot timed out. Then inspect the screenshot and summarize what happened.',
+      ),
+    ).toBe(false);
+    expect(shouldTriggerExploreIntent('inspect the server')).toBe(true);
   });
 });
