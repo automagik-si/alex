@@ -611,7 +611,7 @@ pub struct ResourceSnapshot {
 }
 
 /// 5) Dual Doctor bundle (`/data/state/doctor/last-state.json` & `GET /_alex/doctor/bundle`,
-/// `alex.doctor.bundle.v1`, strictly `<= 256 KiB`, `redacted == true`, zero PII/secrets).
+///    `alex.doctor.bundle.v1`, strictly `<= 256 KiB`, `redacted == true`, zero PII/secrets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorBundle {
     pub schema: String,

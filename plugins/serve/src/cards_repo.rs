@@ -1017,7 +1017,7 @@ impl CardsRepo {
     pub async fn snapshot(&self) -> Result<CardsSnapshot, CardsError> {
         let guard = self.identity_repo.lock_repo().await;
         let (head_sha, commit_count) = self.identity_repo.head_info_locked(&guard);
-        let repo_cards = load_repo_cards_confined(&self.identity_repo.layout().repo_dir)?;
+        let repo_cards = self.load_repo_cards_from_head_locked(&guard)?;
         Ok(merge_cards_snapshot(repo_cards, head_sha, commit_count))
     }
 
@@ -1049,8 +1049,8 @@ impl CardsRepo {
         );
 
         let guard = self.identity_repo.lock_repo().await;
-        // Enforce MAX_REPO_CARDS cap before adding a brand-new repo card.
-        let existing = load_repo_cards_confined(&self.identity_repo.layout().repo_dir)?;
+        // Enforce MAX_REPO_CARDS cap against committed HEAD before adding a brand-new repo card.
+        let existing = self.load_repo_cards_from_head_locked(&guard)?;
         if !existing.contains_key(path_id) && existing.len() >= MAX_REPO_CARDS {
             return Err(CardsError::InvalidInput(format!(
                 "repository card limit ({MAX_REPO_CARDS}) reached"
@@ -1065,14 +1065,14 @@ impl CardsRepo {
             CARDS_COMMIT_TRAILER,
         )?;
         let (head_sha, commit_count) = self.identity_repo.head_info_locked(&guard);
-        let updated = load_repo_cards_confined(&self.identity_repo.layout().repo_dir)?;
+        let updated = self.load_repo_cards_from_head_locked(&guard)?;
         Ok(merge_cards_snapshot(updated, head_sha, commit_count))
     }
 
     pub async fn delete_card(&self, path_id: &str) -> Result<CardsSnapshot, CardsError> {
         validate_card_id(path_id)?;
         let guard = self.identity_repo.lock_repo().await;
-        let existing = load_repo_cards_confined(&self.identity_repo.layout().repo_dir)?;
+        let existing = self.load_repo_cards_from_head_locked(&guard)?;
         if !existing.contains_key(path_id) {
             if is_builtin_card_id(path_id) {
                 return Err(CardsError::Conflict(format!(
@@ -1094,8 +1094,55 @@ impl CardsRepo {
             CARDS_COMMIT_TRAILER,
         )?;
         let (head_sha, commit_count) = self.identity_repo.head_info_locked(&guard);
-        let updated = load_repo_cards_confined(&self.identity_repo.layout().repo_dir)?;
+        let updated = self.load_repo_cards_from_head_locked(&guard)?;
         Ok(merge_cards_snapshot(updated, head_sha, commit_count))
+    }
+
+    /// Read and validate all `.alex/cards/<id>.json` blobs strictly from committed `HEAD`
+    /// (matching `IdentityRepo::snapshot` — never serving uncommitted working-tree edits or
+    /// following symlinks).
+    fn load_repo_cards_from_head_locked(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<BTreeMap<String, CardTemplate>, CardsError> {
+        let entries = self
+            .identity_repo
+            .read_committed_prefix_locked(guard, ".alex/cards")?;
+        let mut out = BTreeMap::new();
+        for (rel_path, bytes) in entries {
+            let Some(file_name) = rel_path.strip_prefix(".alex/cards/") else {
+                continue;
+            };
+            if file_name.contains('/') || file_name.starts_with('.') {
+                continue;
+            }
+            let Some(stem) = file_name.strip_suffix(".json") else {
+                continue;
+            };
+            validate_card_id(stem)?;
+            if bytes.len() > MAX_CARD_BYTES {
+                return Err(CardsError::InvalidInput(format!(
+                    "card `{rel_path}` exceeds {MAX_CARD_BYTES} byte limit"
+                )));
+            }
+            let template: CardTemplate = serde_json::from_slice(&bytes).map_err(|e| {
+                CardsError::InvalidInput(format!("invalid card JSON in `{rel_path}`: {e}"))
+            })?;
+            template.validate()?;
+            if template.id != stem {
+                return Err(CardsError::InvalidInput(format!(
+                    "card filename `{rel_path}` does not match template.id `{}`",
+                    template.id
+                )));
+            }
+            if out.len() >= MAX_REPO_CARDS {
+                return Err(CardsError::InvalidInput(format!(
+                    "repository exceeds maximum of {MAX_REPO_CARDS} custom cards"
+                )));
+            }
+            out.insert(template.id.clone(), template);
+        }
+        Ok(out)
     }
 }
 
@@ -1359,6 +1406,7 @@ fn read_regular_file_at_fd_bounded(
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let st = fstat_fd(owned.as_raw_fd())
         .map_err(|e| CardsError::Internal(format!("fstat `.alex/cards/{file_name}`: {e:#}")))?;
+    #[allow(clippy::unnecessary_cast)]
     if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
         return Err(CardsError::Internal(format!(
             "refusing non-regular file `.alex/cards/{file_name}`"
@@ -1633,6 +1681,50 @@ mod tests {
         assert!(!id_repo.layout().cards_dir().join("release-gate.json").exists());
     }
 
+    #[tokio::test]
+    async fn cards_snapshot_reads_strictly_from_committed_head_and_tracks_reverts() {
+        let (_tmp, id_repo, cards) = open_test_cards_repo();
+        let snap0 = cards.snapshot().await.expect("initial snapshot");
+        let rev0 = snap0.head_sha.clone().expect("head0");
+
+        // 1. Uncommitted working-tree card file is NEVER served by snapshot().
+        let cards_dir = id_repo.layout().cards_dir();
+        std::fs::create_dir_all(&cards_dir).expect("mkdir cards");
+        let draft = sample_custom_card("uncommitted-draft");
+        std::fs::write(
+            cards_dir.join("uncommitted-draft.json"),
+            draft.to_pretty_json_bytes().unwrap(),
+        )
+        .unwrap();
+        let snap_ignored = cards.snapshot().await.expect("snapshot ignores uncommitted");
+        assert!(
+            snap_ignored
+                .cards
+                .iter()
+                .all(|c| c.template.id != "uncommitted-draft"),
+            "uncommitted working-tree card must not leak into snapshot"
+        );
+
+        // 2. Committed card IS served even if working-tree file is tampered with.
+        let committed = sample_custom_card("committed-card");
+        let snap1 = cards
+            .put_card("committed-card", PutCardRequest::Direct(committed))
+            .await
+            .expect("commit card");
+        assert!(snap1.cards.iter().any(|c| c.template.id == "committed-card"));
+        std::fs::write(cards_dir.join("committed-card.json"), b"{corrupt working tree").unwrap();
+        let snap_still_clean = cards.snapshot().await.expect("snapshot reads committed HEAD");
+        assert!(snap_still_clean.cards.iter().any(|c| c.template.id == "committed-card"));
+
+        // 3. Reverting via IdentityRepo::revert_to_rev(rev0) removes committed-card from snapshot().
+        id_repo
+            .revert_to_rev(&rev0, crate::identity_repo::RepoCommitMeta::default())
+            .await
+            .expect("revert to rev0");
+        let snap_reverted = cards.snapshot().await.expect("snapshot after revert");
+        assert!(snap_reverted.cards.iter().all(|c| c.template.id != "committed-card"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn symlink_file_and_symlink_dir_are_strictly_rejected() {
@@ -1645,15 +1737,13 @@ mod tests {
             .expect("serialize");
         std::fs::write(&outside, &valid_json).expect("write outside");
 
-        // 1. Symlinked card file inside .alex/cards/
+        // 1. Symlinked card file in working tree is rejected by load_repo_cards_confined & put_card.
         let cards_dir = id_repo.layout().cards_dir();
         std::fs::create_dir_all(&cards_dir).expect("mkdir");
         symlink(&outside, cards_dir.join("evil-link.json")).expect("symlink card");
 
-        let read_err = cards
-            .snapshot()
-            .await
-            .expect_err("symlinked card file must be rejected");
+        let read_err = load_repo_cards_confined(&id_repo.layout().repo_dir)
+            .expect_err("working-tree symlinked card file must be rejected");
         assert!(
             read_err.to_string().contains("O_NOFOLLOW"),
             "unexpected error: {read_err}"
@@ -1668,16 +1758,57 @@ mod tests {
             .expect_err("PUT over symlinked card file must be rejected");
         assert_eq!(put_err.http_status(), 500);
 
-        // Clean up file symlink and test symlinked .alex/cards directory
+        // 2. A symlink (mode 120000) committed in Git HEAD is strictly rejected fail-closed by snapshot()!
+        let add_sym = Command::new("git")
+            .arg("-C")
+            .arg(&id_repo.layout().repo_dir)
+            .args([
+                "-c",
+                "user.name=Alex",
+                "-c",
+                "user.email=alex@local",
+                "-c",
+                "commit.gpgsign=false",
+                "add",
+                ".alex/cards/evil-link.json",
+            ])
+            .output()
+            .expect("git add symlink");
+        assert!(add_sym.status.success());
+        let commit_sym = Command::new("git")
+            .arg("-C")
+            .arg(&id_repo.layout().repo_dir)
+            .args([
+                "-c",
+                "user.name=Alex",
+                "-c",
+                "user.email=alex@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "commit symlink card",
+            ])
+            .output()
+            .expect("git commit symlink");
+        assert!(commit_sym.status.success());
+        let head_sym_err = cards
+            .snapshot()
+            .await
+            .expect_err("committed 120000 symlink in HEAD must be rejected");
+        assert!(
+            head_sym_err.to_string().contains("non-regular file mode"),
+            "unexpected head symlink error: {head_sym_err}"
+        );
+
+        // Clean up file symlink and test symlinked .alex/cards directory in load_repo_cards_confined.
         std::fs::remove_file(cards_dir.join("evil-link.json")).unwrap();
         std::fs::remove_dir(&cards_dir).unwrap();
         let outside_dir = tmp.path().join("outside-cards-dir");
         std::fs::create_dir_all(&outside_dir).unwrap();
         symlink(&outside_dir, &cards_dir).expect("symlink dir");
 
-        let dir_err = cards
-            .snapshot()
-            .await
+        let dir_err = load_repo_cards_confined(&id_repo.layout().repo_dir)
             .expect_err("symlinked .alex/cards directory must be rejected");
         assert!(
             dir_err.to_string().contains(".alex/cards"),

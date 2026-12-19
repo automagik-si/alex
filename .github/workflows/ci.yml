@@ -25,7 +25,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@v2
 
@@ -49,8 +49,10 @@ jobs:
       - name: Cargo test (workspace)
         run: cargo test --workspace
 
-      - name: Cargo test (alex-serve --features mounts)
-        run: cargo test -p alex-serve --features mounts --test mount_e2e
+      - name: Cargo test (alex-serve --features mounts,live-tsx)
+        run: |
+          cargo test -p alex-serve --features mounts --test mount_e2e
+          cargo test -p alex-serve --features mounts,live-tsx --test escape_velocity_e2e
 
       - name: Verify TB4 receipt v2.0 parity & Lab session extractor tests
         run: |
@@ -66,7 +68,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@v2
 

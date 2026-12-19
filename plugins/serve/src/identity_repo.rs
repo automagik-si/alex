@@ -1,10 +1,10 @@
 //! RFC 0007 `/alex` persistent volume layout & Git-versioned Alex Identity Repo (`alex.identity.v1`).
 //!
 //! Strictly separates:
-//! - `/alex/repo/`    — portable, user-owned Git identity boundary (`identity.json`, `SOUL.md`,
-//!                      `pet/`, `voice/voice.json`, `workflows/`, `memory/`)
-//! - `/alex/runtime/` — strictly non-Git private runtime state (`tools/`, `auth/`, `jobs/`,
-//!                      `traces/`, `voice-raw/`, `pet-drafts/`, `daemon/`) that survives OCI upgrades.
+//! - `$ALEX_DIR/repo/` — portable, user-owned Git identity boundary (`identity.json`, `SOUL.md`,
+//!   `pet/`, `voice/voice.json`, `workflows/`, `memory/`, `plugins/`, `pages/`, `tools/`, `tasks/`, `skills/`).
+//! - `$ALEX_DIR/runtime/` — strictly non-Git private runtime state (`state.db`, `cycles/`,
+//!   `retained/`, `sandboxes/`, `tools/`, `auth/`, `jobs/`, `traces/`, `daemon/`, `trash/`).
 //!
 //! Zero bloat added to `crates/alex-harness` or `crates/alex-agentd`.
 
@@ -32,8 +32,74 @@ pub const MAX_HANDLE_CHARS: usize = 64;
 pub const WCAG_AA_TEXT_RATIO: f64 = 4.5;
 pub const WCAG_AA_CONTROL_RATIO: f64 = 3.0;
 
-const MANAGED_IDENTITY_PATHS: &[&str] = &[".gitignore", "identity.json", "SOUL.md", "voice/voice.json"];
 const MANAGED_COMMIT_TRAILER: &str = "Alex-Managed-Identity: v1";
+pub const REPO_COMMIT_TRAILER: &str = "Alex-Managed-Repo: v1";
+pub const GOOD_REF: &str = "refs/alex/good";
+const MANAGED_TRAILER_KEYS: &[&str] = &[
+    "Alex-Managed-Identity",
+    "Alex-Managed-Repo",
+    "Alex-Managed-Cards",
+    "Alex-Managed-Settings",
+];
+
+/// Resolve the canonical Alex home directory (`$ALEX_DIR`) uniformly across laptop and Arca:
+/// 1. `$ALEX_DIR` (if non-empty, tilde-expanded)
+/// 2. Legacy `$ALEX_HOME` (if non-empty, tilde-expanded)
+/// 3. `/alex` when running inside Arca / container where `/alex` exists
+/// 4. `$HOME/.alex` (or `$USERPROFILE/.alex`) on workstations
+/// 5. `/alex` fallback if no home directory is available
+pub fn resolve_alex_dir() -> PathBuf {
+    let alex_dir_env = std::env::var("ALEX_DIR").ok();
+    let alex_home_env = std::env::var("ALEX_HOME").ok();
+    let home_env = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
+    let in_arca = std::env::var_os("ARCA_SANDBOX").is_some()
+        || std::env::var_os("ARCA_SANDBOX_ID").is_some()
+        || Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists();
+    let arca_root_exists = in_arca && Path::new("/alex").is_dir();
+    resolve_alex_dir_from(
+        alex_dir_env.as_deref(),
+        alex_home_env.as_deref(),
+        home_env.as_deref(),
+        arca_root_exists,
+    )
+}
+
+/// Pure, testable `$ALEX_DIR` root resolver (`~/.alex` on laptop === `/alex` in Arca).
+pub fn resolve_alex_dir_from(
+    alex_dir_env: Option<&str>,
+    alex_home_env: Option<&str>,
+    home_env: Option<&str>,
+    arca_root_exists: bool,
+) -> PathBuf {
+    if let Some(raw) = alex_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde_with_home(raw, home_env);
+    }
+    if let Some(raw) = alex_home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde_with_home(raw, home_env);
+    }
+    if arca_root_exists {
+        return PathBuf::from("/alex");
+    }
+    if let Some(home) = home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home).join(".alex");
+    }
+    PathBuf::from("/alex")
+}
+
+fn expand_tilde_with_home(raw: &str, home_env: Option<&str>) -> PathBuf {
+    if let Some(home) = home_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
 
 /// Typed error for `/_alex/identity*` operations so HTTP handlers return exact status codes.
 #[derive(Debug, Clone)]
@@ -136,6 +202,10 @@ pub struct AlexVolumeLayout {
 }
 
 impl AlexVolumeLayout {
+    pub fn from_env() -> Self {
+        Self::new(resolve_alex_dir())
+    }
+
     pub fn new(root: PathBuf) -> Self {
         let repo_dir = root.join("repo");
         let runtime_dir = root.join("runtime");
@@ -202,8 +272,60 @@ impl AlexVolumeLayout {
         self.repo_dir.join(".alex").join("settings")
     }
 
-    /// Ensure the complete `/alex/{repo,runtime}/*` directory hierarchy exists with strict permissions
-    /// and symlink confinement.
+    pub fn settings_json_path(&self) -> PathBuf {
+        self.repo_dir.join("settings.json")
+    }
+
+    pub fn profile_toml_path(&self) -> PathBuf {
+        self.repo_dir.join("profile.toml")
+    }
+
+    pub fn ontology_schema_path(&self) -> PathBuf {
+        self.repo_dir.join("ontology").join("schema.toml")
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.repo_dir.join("plugins")
+    }
+
+    pub fn pages_dir(&self) -> PathBuf {
+        self.repo_dir.join("pages")
+    }
+
+    pub fn repo_tools_dir(&self) -> PathBuf {
+        self.repo_dir.join("tools")
+    }
+
+    pub fn tasks_dir(&self) -> PathBuf {
+        self.repo_dir.join("tasks")
+    }
+
+    pub fn skills_dir(&self) -> PathBuf {
+        self.repo_dir.join("skills")
+    }
+
+    pub fn state_db_path(&self) -> PathBuf {
+        self.runtime_dir.join("state.db")
+    }
+
+    pub fn cycles_dir(&self) -> PathBuf {
+        self.runtime_dir.join("cycles")
+    }
+
+    pub fn retained_dir(&self) -> PathBuf {
+        self.runtime_dir.join("retained")
+    }
+
+    pub fn sandboxes_dir(&self) -> PathBuf {
+        self.runtime_dir.join("sandboxes")
+    }
+
+    pub fn trash_dir(&self) -> PathBuf {
+        self.runtime_dir.join("trash")
+    }
+
+    /// Ensure the complete `$ALEX_DIR/{repo,runtime}/*` directory hierarchy exists with strict
+    /// permissions and symlink confinement.
     pub fn ensure_dirs(&self) -> Result<()> {
         ensure_dir_nofollow(&self.root, None)?;
         ensure_confined_dir(&self.root, &["repo"], None)?;
@@ -213,7 +335,19 @@ impl AlexVolumeLayout {
         ensure_confined_dir(&self.root, &["repo", "memory"], None)?;
         ensure_confined_dir(&self.root, &["runtime"], None)?;
         ensure_confined_dir(&self.root, &["runtime", "tools"], None)?;
-        for private in ["auth", "jobs", "traces", "voice-raw", "pet-drafts", "daemon", "incidents"] {
+        for private in [
+            "auth",
+            "jobs",
+            "traces",
+            "voice-raw",
+            "pet-drafts",
+            "daemon",
+            "incidents",
+            "cycles",
+            "retained",
+            "sandboxes",
+            "trash",
+        ] {
             ensure_confined_dir(&self.root, &["runtime", private], Some(0o700))?;
         }
         Ok(())
@@ -410,6 +544,67 @@ pub struct IdentitySnapshot {
     pub has_custom_pet: bool,
 }
 
+/// Optional structured trailers attached to transactional `repo/` commits.
+#[derive(Debug, Clone, Default)]
+pub struct RepoCommitMeta {
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub trailer: Option<String>,
+}
+
+impl RepoCommitMeta {
+    pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_task(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    pub fn with_trailer(mut self, trailer: impl Into<String>) -> Self {
+        self.trailer = Some(trailer.into());
+        self
+    }
+
+    fn format_trailer_block(&self, default_trailer: &str) -> String {
+        let mut lines = Vec::new();
+        let primary = self
+            .trailer
+            .as_deref()
+            .map(sanitize_trailer_value)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_trailer.to_string());
+        lines.push(primary);
+        if let Some(sid) = self
+            .session_id
+            .as_deref()
+            .map(sanitize_trailer_value)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("Alex-Session: {sid}"));
+        }
+        if let Some(tid) = self
+            .task_id
+            .as_deref()
+            .map(sanitize_trailer_value)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("Alex-Task: {tid}"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Outcome of a serialized transactional `repo/` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoCommitResult {
+    pub committed: bool,
+    pub head_sha: String,
+    pub commit_count: u64,
+}
+
 /// Application-managed Git identity repository manager with serialized commit locking.
 pub struct IdentityRepo {
     layout: AlexVolumeLayout,
@@ -533,7 +728,236 @@ impl IdentityRepo {
                 )
                 .map_err(|e| anyhow!("{e}"))?;
         }
+        // Initialize `refs/alex/good` to the validated initial HEAD if not yet set.
+        if self.good_rev_sync()?.is_none()
+            && let Some(cur_head) = self.head_sha_sync()
+        {
+            self.read_snapshot_at_rev_sync(&cur_head)
+                .map_err(|e| anyhow!("{e}"))?;
+            self.update_good_ref_sync(&cur_head, "initialize refs/alex/good")?;
+        }
         Ok(())
+    }
+
+    /// Transactionally commit arbitrary paths inside `$ALEX_DIR/repo/` through the single
+    /// serialized writer with optional `Alex-Session` / `Alex-Task` trailers.
+    pub async fn commit_changes(
+        &self,
+        changes: &[(String, Option<Vec<u8>>)],
+        message: &str,
+        meta: RepoCommitMeta,
+    ) -> Result<RepoCommitResult, IdentityError> {
+        validate_repo_changes(changes)?;
+        let commit_msg = sanitize_commit_message(message);
+        let trailer_block = meta.format_trailer_block(REPO_COMMIT_TRAILER);
+        let refs: Vec<(&str, Option<Vec<u8>>)> = changes
+            .iter()
+            .map(|(p, data)| (p.as_str(), data.clone()))
+            .collect();
+
+        let _guard = self.git_lock.lock().await;
+        let old_head = self
+            .head_sha_checked_sync()
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let committed = self.commit_managed_transaction_with_trailer(
+            old_head.as_deref(),
+            &refs,
+            &commit_msg,
+            &trailer_block,
+        )?;
+        let head_sha = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Internal("repository has no HEAD commit".into()))?;
+        Ok(RepoCommitResult {
+            committed,
+            head_sha,
+            commit_count: self.commit_count_sync(),
+        })
+    }
+
+    /// Scan `$ALEX_DIR/repo/` working tree for all non-ignored modified, untracked, or deleted
+    /// regular files and commit them atomically in a single serialized transaction with trailers.
+    pub async fn commit_working_tree(
+        &self,
+        message: &str,
+        meta: RepoCommitMeta,
+    ) -> Result<RepoCommitResult, IdentityError> {
+        let commit_msg = sanitize_commit_message(message);
+        let trailer_block = meta.format_trailer_block(REPO_COMMIT_TRAILER);
+
+        let _guard = self.git_lock.lock().await;
+        let old_head = self
+            .head_sha_checked_sync()
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let status_out = run_git(
+            &self.layout.repo_dir,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )
+        .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if !status_out.status.success() {
+            return Err(IdentityError::Internal(format!(
+                "git status failed: {}",
+                String::from_utf8_lossy(&status_out.stderr).trim()
+            )));
+        }
+
+        let mut changes: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let mut records = status_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+        while let Some(rec) = records.next() {
+            if rec.len() < 4 {
+                continue;
+            }
+            let x = rec[0] as char;
+            let y = rec[1] as char;
+            let path_bytes = &rec[3..];
+            let rel_path = std::str::from_utf8(path_bytes)
+                .map_err(|e| IdentityError::InvalidInput(format!("non-UTF-8 path in repo: {e}")))?
+                .to_string();
+            // For renames/copies in porcelain -z, consume the second (original) path record.
+            if (matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C'))
+                && let Some(orig_bytes) = records.next()
+                && let Ok(orig_path) = std::str::from_utf8(orig_bytes)
+                && orig_path != rel_path
+            {
+                changes.push((orig_path.to_string(), None));
+            }
+            validate_repo_rel_path(&rel_path)?;
+            let wt_opt = read_existing_regular_optional(&self.layout.repo_dir, &rel_path)
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+            changes.push((rel_path, wt_opt));
+        }
+
+        if changes.is_empty() {
+            let head_sha = old_head
+                .ok_or_else(|| IdentityError::Internal("repository has no HEAD commit".into()))?;
+            return Ok(RepoCommitResult {
+                committed: false,
+                head_sha,
+                commit_count: self.commit_count_sync(),
+            });
+        }
+
+        validate_repo_changes(&changes)?;
+        let refs: Vec<(&str, Option<Vec<u8>>)> = changes
+            .iter()
+            .map(|(p, data)| (p.as_str(), data.clone()))
+            .collect();
+        let committed = self.commit_managed_transaction_with_trailer(
+            old_head.as_deref(),
+            &refs,
+            &commit_msg,
+            &trailer_block,
+        )?;
+        let head_sha = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Internal("repository has no HEAD commit".into()))?;
+        Ok(RepoCommitResult {
+            committed,
+            head_sha,
+            commit_count: self.commit_count_sync(),
+        })
+    }
+
+    /// Return the commit SHA currently pointed to by `refs/alex/good`, if set.
+    pub async fn good_rev(&self) -> Result<Option<String>, IdentityError> {
+        let _guard = self.git_lock.lock().await;
+        self.good_rev_sync()
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))
+    }
+
+    /// Validate `rev` (defaulting to `HEAD`) fail-closed and atomically advance `refs/alex/good`.
+    pub async fn mark_good(&self, rev: Option<&str>) -> Result<String, IdentityError> {
+        let target = rev.unwrap_or("HEAD").trim();
+        validate_rev_spec(target)?;
+        let _guard = self.git_lock.lock().await;
+        let sha = self.resolve_commit_sha_sync(target)?;
+        // Fail closed: never mark a revision good if core identity/soul/voice invariants fail.
+        self.read_snapshot_at_rev_sync(&sha)?;
+        self.update_good_ref_sync(&sha, &format!("mark refs/alex/good -> {}", &sha[..sha.len().min(8)]))
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        Ok(sha)
+    }
+
+    /// Roll back all paths inside `$ALEX_DIR/repo/` to `refs/alex/good` via a forward revert commit.
+    pub async fn rollback_to_good(&self, meta: RepoCommitMeta) -> Result<IdentitySnapshot, IdentityError> {
+        let _guard = self.git_lock.lock().await;
+        let good_sha = self
+            .good_rev_sync()
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?
+            .ok_or_else(|| IdentityError::Conflict(format!("{GOOD_REF} is not set")))?;
+        self.revert_to_rev_locked(&good_sha, meta)
+    }
+
+    /// Generalized transactional revert: validate target revision `rev` across ALL paths inside
+    /// `$ALEX_DIR/repo/` and create a forward revert commit restoring `HEAD` to match `rev`'s tree.
+    pub async fn revert_to_rev(
+        &self,
+        rev: &str,
+        meta: RepoCommitMeta,
+    ) -> Result<IdentitySnapshot, IdentityError> {
+        let trimmed = rev.trim();
+        validate_rev_spec(trimmed)?;
+        let _guard = self.git_lock.lock().await;
+        let target_sha = self.resolve_commit_sha_sync(trimmed)?;
+        self.revert_to_rev_locked(&target_sha, meta)
+    }
+
+    /// Read all regular files under `prefix` strictly from committed `HEAD` (matching `snapshot()`).
+    /// Rejects non-regular Git entries (e.g. `120000` symlinks) fail-closed.
+    pub(crate) fn read_committed_prefix_locked(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        prefix: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, IdentityError> {
+        validate_repo_rel_path(prefix)?;
+        let head = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Internal("repository has no HEAD commit".into()))?;
+        let entries = self
+            .read_prefix_tree_entries_sync(&head, prefix)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let mut paths: Vec<String> = entries.keys().cloned().collect();
+        paths.sort();
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let entry = &entries[&path];
+            if !entry.is_regular_file() {
+                return Err(IdentityError::Internal(format!(
+                    "refusing non-regular file mode `{}` for `{path}` in committed HEAD",
+                    entry.mode
+                )));
+            }
+            let bytes = self
+                .read_blob_sync(&entry.oid)
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+            out.push((path, bytes));
+        }
+        Ok(out)
+    }
+
+    /// Read a single file strictly from committed `HEAD` (never following working-tree symlinks).
+    pub async fn read_committed_file(&self, rel_path: &str) -> Result<Option<Vec<u8>>, IdentityError> {
+        validate_repo_rel_path(rel_path)?;
+        let _guard = self.git_lock.lock().await;
+        let head = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Internal("repository has no HEAD commit".into()))?;
+        let entries = self
+            .read_prefix_tree_entries_sync(&head, rel_path)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let Some(entry) = entries.get(rel_path) else {
+            return Ok(None);
+        };
+        if !entry.is_regular_file() {
+            return Err(IdentityError::Internal(format!(
+                "refusing non-regular file mode `{}` for `{rel_path}` in committed HEAD",
+                entry.mode
+            )));
+        }
+        let bytes = self
+            .read_blob_sync(&entry.oid)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        Ok(Some(bytes))
     }
 
     pub async fn snapshot(&self) -> Result<IdentitySnapshot, IdentityError> {
@@ -603,15 +1027,14 @@ impl IdentityRepo {
         }
         let parent_sha = &parents[0];
 
-        // Verify HEAD is an application-managed identity commit (canonical Git trailer at end of
-        // message + application author/committer + managed paths only) so an owner commit editing
-        // SOUL.md or mentioning the trailer string in body prose is never undone automatically.
+        // Verify HEAD is an application-managed commit (canonical Git trailer at end of message +
+        // application author/committer) so an owner's manual commit is never undone automatically.
         if !self
             .is_application_managed_commit_sync(&head)
             .map_err(|e| IdentityError::Internal(format!("{e:#}")))?
         {
             return Err(IdentityError::Conflict(
-                "HEAD is not an application-managed identity commit; refusing automatic revert".into(),
+                "HEAD is not an application-managed commit; refusing automatic revert".into(),
             ));
         }
         let touched = self
@@ -622,20 +1045,14 @@ impl IdentityRepo {
                 "HEAD commit modified no files; nothing to revert".into(),
             ));
         }
-        for p in &touched {
-            if !MANAGED_IDENTITY_PATHS.contains(&p.as_str()) {
-                return Err(IdentityError::Conflict(format!(
-                    "HEAD commit modified non-identity path `{p}`; refusing automatic revert"
-                )));
-            }
-        }
 
         let parent_tree = self
-            .read_tree_entries_sync(parent_sha)
+            .read_full_tree_entries_sync(parent_sha)
             .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
 
         let mut owned_changes: Vec<(String, Option<Vec<u8>>)> = Vec::new();
         for p in &touched {
+            validate_repo_rel_path(p)?;
             match parent_tree.get(p) {
                 Some(entry) => {
                     if !entry.is_regular_file() {
@@ -647,22 +1064,7 @@ impl IdentityRepo {
                     let bytes = self
                         .read_blob_sync(&entry.oid)
                         .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
-                    if p == "identity.json" {
-                        let parsed: IdentityManifest = serde_json::from_slice(&bytes)
-                            .map_err(|e| IdentityError::Internal(format!("invalid parent identity.json: {e}")))?;
-                        parsed
-                            .validate()
-                            .map_err(|e| IdentityError::Internal(format!("invalid parent identity.json: {e:#}")))?;
-                    } else if p == "SOUL.md" {
-                        validate_soul_bytes(&bytes)
-                            .map_err(|e| IdentityError::Internal(format!("invalid parent SOUL.md: {e:#}")))?;
-                    } else if p == "voice/voice.json" {
-                        let parsed: VoiceConfig = serde_json::from_slice(&bytes)
-                            .map_err(|e| IdentityError::Internal(format!("invalid parent voice/voice.json: {e}")))?;
-                        parsed
-                            .validate()
-                            .map_err(|e| IdentityError::Internal(format!("invalid parent voice/voice.json: {e:#}")))?;
-                    }
+                    validate_known_repo_file(p, &bytes, "parent")?;
                     owned_changes.push((p.clone(), Some(bytes)));
                 }
                 None => {
@@ -677,19 +1079,85 @@ impl IdentityRepo {
         }
 
         let refs: Vec<(&str, Option<Vec<u8>>)> = owned_changes
-            .into_iter()
-            .map(|(p, data)| {
-                let static_path = MANAGED_IDENTITY_PATHS
-                    .iter()
-                    .copied()
-                    .find(|m| *m == p.as_str())
-                    .expect("verified managed path");
-                (static_path, data)
-            })
+            .iter()
+            .map(|(p, data)| (p.as_str(), data.clone()))
             .collect();
         let short_head = &head[..head.len().min(8)];
-        let msg = format!("revert(identity): revert {short_head}");
+        let msg = format!("revert(repo): revert {short_head}");
         self.commit_managed_transaction(Some(&head), &refs, &msg)?;
+        self.read_snapshot_sync()
+    }
+
+    fn revert_to_rev_locked(
+        &self,
+        target_sha: &str,
+        meta: RepoCommitMeta,
+    ) -> Result<IdentitySnapshot, IdentityError> {
+        let head = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Conflict("repository has no commits".into()))?;
+        let head_tree = self
+            .read_full_tree_entries_sync(&head)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let target_tree = self
+            .read_full_tree_entries_sync(target_sha)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+
+        if !target_tree.contains_key("identity.json") {
+            return Err(IdentityError::Conflict(
+                "cannot revert to a revision without identity.json".into(),
+            ));
+        }
+
+        // Validate every entry in target_tree before mutating anything.
+        let mut owned_changes: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let mut target_paths: Vec<&String> = target_tree.keys().collect();
+        target_paths.sort();
+        for path in target_paths {
+            validate_repo_rel_path(path)?;
+            let target_entry = &target_tree[path];
+            if !target_entry.is_regular_file() {
+                return Err(IdentityError::Internal(format!(
+                    "target revision has non-regular file mode `{}` for `{path}`",
+                    target_entry.mode
+                )));
+            }
+            let same_as_head = head_tree
+                .get(path)
+                .is_some_and(|h| h.oid == target_entry.oid && h.mode == target_entry.mode);
+            let is_core = matches!(path.as_str(), "identity.json" | "SOUL.md" | "voice/voice.json");
+            if !same_as_head || is_core {
+                let bytes = self
+                    .read_blob_sync(&target_entry.oid)
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                validate_known_repo_file(path, &bytes, "target")?;
+                if !same_as_head {
+                    owned_changes.push((path.clone(), Some(bytes)));
+                }
+            }
+        }
+
+        let mut head_paths: Vec<&String> = head_tree.keys().collect();
+        head_paths.sort();
+        for path in head_paths {
+            if !target_tree.contains_key(path) {
+                validate_repo_rel_path(path)?;
+                owned_changes.push((path.clone(), None));
+            }
+        }
+
+        if owned_changes.is_empty() {
+            return self.read_snapshot_sync();
+        }
+
+        let refs: Vec<(&str, Option<Vec<u8>>)> = owned_changes
+            .iter()
+            .map(|(p, data)| (p.as_str(), data.clone()))
+            .collect();
+        let short_target = &target_sha[..target_sha.len().min(8)];
+        let msg = format!("revert(repo): restore {short_target}");
+        let trailer_block = meta.format_trailer_block(REPO_COMMIT_TRAILER);
+        self.commit_managed_transaction_with_trailer(Some(&head), &refs, &msg, &trailer_block)?;
         self.read_snapshot_sync()
     }
 
@@ -699,8 +1167,12 @@ impl IdentityRepo {
         let head = self
             .head_sha_sync()
             .ok_or_else(|| IdentityError::Internal("identity repository has no HEAD commit".into()))?;
+        self.read_snapshot_at_rev_sync(&head)
+    }
+
+    fn read_snapshot_at_rev_sync(&self, rev: &str) -> Result<IdentitySnapshot, IdentityError> {
         let entries = self
-            .read_tree_entries_sync(&head)
+            .read_tree_entries_sync(rev)
             .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
 
         let id_entry = entries
@@ -776,7 +1248,7 @@ impl IdentityRepo {
             identity,
             soul,
             voice,
-            head_sha: Some(head),
+            head_sha: Some(rev.to_string()),
             commit_count: self.commit_count_sync(),
             has_custom_pet,
         })
@@ -1167,7 +1639,7 @@ impl IdentityRepo {
             &[
                 "show",
                 "-s",
-                "--format=%an\x1f%ae\x1f%cn\x1f%ce\x1f%(trailers:key=Alex-Managed-Identity,valueonly,separator=%x1e)",
+                "--format=%an\x1f%ae\x1f%cn\x1f%ce\x1f%(trailers:separator=%x1e)",
                 rev,
             ],
         )?;
@@ -1184,12 +1656,57 @@ impl IdentityRepo {
         }
         let author_ok = fields[0] == "Alex" && fields[1] == "alex@local";
         let committer_ok = fields[2] == "Alex" && fields[3] == "alex@local";
-        let trailer_vals: Vec<&str> = fields[4]
-            .split('\x1e')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        Ok(author_ok && committer_ok && trailer_vals.as_slice() == ["v1"])
+        let has_managed_trailer = fields[4].split('\x1e').any(|line| {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once(':') {
+                MANAGED_TRAILER_KEYS.contains(&k.trim()) && v.trim() == "v1"
+            } else {
+                false
+            }
+        });
+        Ok(author_ok && committer_ok && has_managed_trailer)
+    }
+
+    fn good_rev_sync(&self) -> Result<Option<String>> {
+        let out = run_git(&self.layout.repo_dir, &["rev-parse", "--verify", "--quiet", GOOD_REF])?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok((!s.is_empty()).then_some(s));
+        }
+        Ok(None)
+    }
+
+    fn update_good_ref_sync(&self, sha: &str, reason: &str) -> Result<()> {
+        let out = run_git(
+            &self.layout.repo_dir,
+            &["update-ref", "-m", reason, GOOD_REF, sha],
+        )?;
+        if !out.status.success() {
+            bail!(
+                "git update-ref {GOOD_REF} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve_commit_sha_sync(&self, rev: &str) -> Result<String, IdentityError> {
+        let spec = format!("{rev}^{{commit}}");
+        let out = run_git(&self.layout.repo_dir, &["rev-parse", "--verify", &spec])
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if !out.status.success() {
+            return Err(IdentityError::InvalidInput(format!(
+                "unknown or non-commit revision `{rev}`: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if sha.is_empty() {
+            return Err(IdentityError::InvalidInput(format!(
+                "revision `{rev}` resolved to empty SHA"
+            )));
+        }
+        Ok(sha)
     }
 
     fn hash_object_write_sync(&self, bytes: &[u8]) -> Result<String> {
@@ -1223,24 +1740,38 @@ impl IdentityRepo {
     }
 
     fn read_tree_entries_sync(&self, rev: &str) -> Result<HashMap<String, GitTreeEntry>> {
-        let out = run_git(
-            &self.layout.repo_dir,
-            &[
-                "ls-tree",
-                "-r",
-                "-z",
-                rev,
-                "--",
-                ".gitignore",
-                "identity.json",
-                "SOUL.md",
-                "voice/voice.json",
-                "pet/pet.json",
-            ],
-        )?;
+        self.parse_ls_tree_sync(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            rev,
+            "--",
+            ".gitignore",
+            "identity.json",
+            "SOUL.md",
+            "voice/voice.json",
+            "pet/pet.json",
+        ])
+    }
+
+    fn read_full_tree_entries_sync(&self, rev: &str) -> Result<HashMap<String, GitTreeEntry>> {
+        self.parse_ls_tree_sync(&["ls-tree", "-r", "-z", rev])
+    }
+
+    fn read_prefix_tree_entries_sync(
+        &self,
+        rev: &str,
+        prefix: &str,
+    ) -> Result<HashMap<String, GitTreeEntry>> {
+        self.parse_ls_tree_sync(&["ls-tree", "-r", "-z", rev, "--", prefix])
+    }
+
+    fn parse_ls_tree_sync(&self, args: &[&str]) -> Result<HashMap<String, GitTreeEntry>> {
+        let out = run_git(&self.layout.repo_dir, args)?;
         if !out.status.success() {
             bail!(
-                "git ls-tree failed for `{rev}`: {}",
+                "git {:?} failed: {}",
+                args,
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
@@ -1519,6 +2050,7 @@ pub(crate) fn open_regular_file_at_fd(
     }
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     let st = fstat_fd(owned.as_raw_fd())?;
+    #[allow(clippy::unnecessary_cast)]
     if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
         bail!(
             "refusing non-regular file `{file_name}` in {}",
@@ -1602,7 +2134,8 @@ fn read_existing_regular_optional(repo_root: &Path, rel_path: &str) -> Result<Op
         }
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let st = fstat_fd(owned.as_raw_fd())?;
-        if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        #[allow(clippy::unnecessary_cast)]
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
             bail!("refusing non-regular file `{rel_path}` in identity repo");
         }
         let mut file = File::from(owned);
@@ -1669,7 +2202,9 @@ impl StagedWrite {
                 )
             };
             if st_rc == 0 {
+                #[allow(clippy::unnecessary_cast)]
                 let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+                #[allow(clippy::unnecessary_cast)]
                 if kind != libc::S_IFREG as u32 {
                     bail!("refusing to overwrite non-regular file `{rel_path}`");
                 }
@@ -1779,7 +2314,17 @@ fn unlink_confined_if_exists(repo_root: &Path, rel_path: &str) -> Result<()> {
     let (parent_parts, leaf) = split_rel_path(rel_path)?;
     #[cfg(unix)]
     {
-        let dir_fd = open_confined_subdir(repo_root, &parent_parts)?;
+        let dir_fd = match open_confined_subdir(repo_root, &parent_parts) {
+            Ok(fd) => fd,
+            Err(e) => {
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
         let c_leaf = cstring_from_str(leaf)?;
         let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
         if rc != 0 {
@@ -1818,10 +2363,107 @@ fn split_rel_path(rel_path: &str) -> Result<(Vec<&str>, &str)> {
 }
 
 fn validate_path_component(part: &str) -> Result<()> {
-    if part.is_empty() || part == "." || part == ".." || part.contains('/') || part.contains('\0') {
+    if part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.contains('/')
+        || part.contains('\\')
+        || part.contains('\0')
+    {
         bail!("invalid path component `{part}`");
     }
     Ok(())
+}
+
+fn validate_repo_rel_path(rel_path: &str) -> Result<(), IdentityError> {
+    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.ends_with('/') {
+        return Err(IdentityError::InvalidInput(format!(
+            "invalid repository relative path `{rel_path}`"
+        )));
+    }
+    for part in rel_path.split('/') {
+        if part == ".git" {
+            return Err(IdentityError::InvalidInput(format!(
+                "refusing path inside `.git`: `{rel_path}`"
+            )));
+        }
+        validate_path_component(part)
+            .map_err(|e| IdentityError::InvalidInput(format!("invalid path `{rel_path}`: {e}")))?;
+    }
+    Ok(())
+}
+
+fn validate_known_repo_file(
+    rel_path: &str,
+    bytes: &[u8],
+    context_label: &str,
+) -> Result<(), IdentityError> {
+    if rel_path == "identity.json" {
+        let parsed: IdentityManifest = serde_json::from_slice(bytes).map_err(|e| {
+            IdentityError::InvalidInput(format!("invalid {context_label} identity.json: {e}"))
+        })?;
+        parsed.validate().map_err(|e| {
+            IdentityError::InvalidInput(format!("invalid {context_label} identity.json: {e:#}"))
+        })?;
+    } else if rel_path == "SOUL.md" {
+        validate_soul_bytes(bytes).map_err(|e| {
+            IdentityError::InvalidInput(format!("invalid {context_label} SOUL.md: {e:#}"))
+        })?;
+    } else if rel_path == "voice/voice.json" {
+        let parsed: VoiceConfig = serde_json::from_slice(bytes).map_err(|e| {
+            IdentityError::InvalidInput(format!("invalid {context_label} voice/voice.json: {e}"))
+        })?;
+        parsed.validate().map_err(|e| {
+            IdentityError::InvalidInput(format!("invalid {context_label} voice/voice.json: {e:#}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_repo_changes(changes: &[(String, Option<Vec<u8>>)]) -> Result<(), IdentityError> {
+    if changes.is_empty() {
+        return Err(IdentityError::InvalidInput(
+            "repository commit requires at least one path change".into(),
+        ));
+    }
+    for (rel_path, opt_bytes) in changes {
+        validate_repo_rel_path(rel_path)?;
+        match opt_bytes {
+            Some(bytes) => validate_known_repo_file(rel_path, bytes, "proposed")?,
+            None if rel_path == "identity.json" => {
+                return Err(IdentityError::Conflict(
+                    "refusing to delete required identity.json".into(),
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_rev_spec(rev: &str) -> Result<(), IdentityError> {
+    if rev.is_empty()
+        || rev.len() > 128
+        || rev.starts_with('-')
+        || rev.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(IdentityError::InvalidInput(format!(
+            "invalid Git revision specifier `{rev}`"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_trailer_value(raw: &str) -> String {
+    raw.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 #[cfg(unix)]
@@ -1880,10 +2522,10 @@ pub(crate) fn fstat_fd(fd: RawFd) -> Result<libc::stat> {
 #[cfg(unix)]
 fn enforce_fd_mode(fd: RawFd, target_mode: u32) -> Result<()> {
     let st = fstat_fd(fd)?;
-    if (st.st_mode as u32 & 0o7777) != target_mode {
-        if unsafe { libc::fchmod(fd, target_mode as libc::mode_t) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("fchmod failed");
-        }
+    if (st.st_mode as u32 & 0o7777) != target_mode
+        && unsafe { libc::fchmod(fd, target_mode as libc::mode_t) } != 0
+    {
+        return Err(std::io::Error::last_os_error()).context("fchmod failed");
     }
     Ok(())
 }
@@ -2182,6 +2824,159 @@ mod tests {
         // Must fail closed instead of silently substituting VoiceConfig::default().
         assert!(repo.snapshot().await.is_err());
         assert!(IdentityRepo::open_or_init(layout).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_alex_dir_unifies_laptop_and_arca_and_legacy_env() {
+        // 1. Explicit $ALEX_DIR wins over everything (including legacy $ALEX_HOME and Arca).
+        assert_eq!(
+            resolve_alex_dir_from(Some("~/custom-alex"), Some("/legacy"), Some("/Users/dev"), true),
+            PathBuf::from("/Users/dev/custom-alex")
+        );
+        // 2. Legacy $ALEX_HOME honored when $ALEX_DIR is unset.
+        assert_eq!(
+            resolve_alex_dir_from(None, Some("/var/alex-home"), Some("/Users/dev"), true),
+            PathBuf::from("/var/alex-home")
+        );
+        // 3. Inside Arca (when /alex exists) resolves to /alex.
+        assert_eq!(
+            resolve_alex_dir_from(None, None, Some("/root"), true),
+            PathBuf::from("/alex")
+        );
+        // 4. On laptop/workstation resolves to ~/.alex.
+        assert_eq!(
+            resolve_alex_dir_from(None, None, Some("/Users/dev"), false),
+            PathBuf::from("/Users/dev/.alex")
+        );
+        // 5. Fallback without HOME is /alex.
+        assert_eq!(
+            resolve_alex_dir_from(None, None, None, false),
+            PathBuf::from("/alex")
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_repo_transactional_all_paths_trailers_good_ref_and_general_revert() {
+        let root = std::env::temp_dir().join(format!("alex-repo-tx-{}", uuid::Uuid::new_v4()));
+        let layout = AlexVolumeLayout::new(root.clone());
+        let repo = IdentityRepo::open_or_init(layout.clone()).expect("bootstrap");
+
+        // Initial bootstrap initializes refs/alex/good to initial HEAD.
+        let snap0 = repo.snapshot().await.expect("initial snapshot");
+        let head0 = snap0.head_sha.clone().expect("head0");
+        assert_eq!(repo.good_rev().await.expect("good_rev"), Some(head0.clone()));
+        assert!(layout.cycles_dir().is_dir());
+        assert!(layout.retained_dir().is_dir());
+        assert!(layout.sandboxes_dir().is_dir());
+        assert!(layout.trash_dir().is_dir());
+
+        // 1. Commit arbitrary non-identity paths in repo/ with Alex-Session & Alex-Task trailers.
+        let res1 = repo
+            .commit_changes(
+                &[
+                    (
+                        "plugins/hello/ui/App.tsx".to_string(),
+                        Some(b"export default function App() { return <div>v1</div>; }\n".to_vec()),
+                    ),
+                    (
+                        "workflows/bakeoff.js".to_string(),
+                        Some(b"export default async function(ctx) { return { ok: true }; }\n".to_vec()),
+                    ),
+                ],
+                "feat(plugins): add hello live plugin and bakeoff workflow",
+                RepoCommitMeta::default()
+                    .with_session("sess-42")
+                    .with_task("task-99"),
+            )
+            .await
+            .expect("commit_changes");
+        assert!(res1.committed);
+        assert_eq!(res1.commit_count, 2);
+
+        // Verify trailers in Git log.
+        let log_out = run_git(&layout.repo_dir, &["log", "-n", "1", "--format=%B"]).unwrap();
+        let log_text = String::from_utf8_lossy(&log_out.stdout);
+        assert!(log_text.contains(REPO_COMMIT_TRAILER), "{log_text}");
+        assert!(log_text.contains("Alex-Session: sess-42"), "{log_text}");
+        assert!(log_text.contains("Alex-Task: task-99"), "{log_text}");
+
+        // Advance refs/alex/good to res1.head_sha.
+        let marked = repo.mark_good(Some(&res1.head_sha)).await.expect("mark_good");
+        assert_eq!(marked, res1.head_sha);
+        assert_eq!(repo.good_rev().await.unwrap(), Some(res1.head_sha.clone()));
+
+        // 2. Working-tree auto-commit commits arbitrary dirty files while respecting .gitignore!
+        fs::create_dir_all(layout.pages_dir()).unwrap();
+        fs::write(layout.pages_dir().join("broken.tsx"), "import bad from 'evil';\n").unwrap();
+        fs::write(layout.repo_dir.join(".env"), "SECRET_KEY=must-not-commit\n").unwrap();
+        let res2 = repo
+            .commit_working_tree(
+                "feat(pages): add broken page",
+                RepoCommitMeta::default().with_session("sess-42"),
+            )
+            .await
+            .expect("commit_working_tree");
+        assert!(res2.committed);
+        assert_eq!(res2.commit_count, 3);
+        assert!(repo.read_committed_file("pages/broken.tsx").await.unwrap().is_some());
+        assert!(repo.read_committed_file(".env").await.unwrap().is_none(), ".env must never be committed");
+
+        // 3. Widened revert_last works on non-identity managed commits too!
+        let snap_after_revert_last = repo.revert_last().await.expect("revert_last on pages/broken.tsx");
+        assert_eq!(snap_after_revert_last.commit_count, 4);
+        assert!(repo.read_committed_file("pages/broken.tsx").await.unwrap().is_none());
+        assert!(!layout.pages_dir().join("broken.tsx").exists());
+
+        // 4. Add a bad change to plugins/hello/ui/App.tsx + a new file, then rollback_to_good!
+        let res_bad = repo
+            .commit_changes(
+                &[
+                    (
+                        "plugins/hello/ui/App.tsx".to_string(),
+                        Some(b"export default function App() { throw new Error('boom'); }\n".to_vec()),
+                    ),
+                    (
+                        "memory/temp-bad.md".to_string(),
+                        Some(b"bad memory\n".to_vec()),
+                    ),
+                ],
+                "chore(plugins): break App.tsx",
+                RepoCommitMeta::default(),
+            )
+            .await
+            .expect("commit bad");
+        assert_eq!(res_bad.commit_count, 5);
+
+        let rolled = repo
+            .rollback_to_good(RepoCommitMeta::default().with_task("watchdog-rollback"))
+            .await
+            .expect("rollback_to_good");
+        assert_eq!(rolled.commit_count, 6);
+        let app_bytes = repo
+            .read_committed_file("plugins/hello/ui/App.tsx")
+            .await
+            .unwrap()
+            .expect("App.tsx restored");
+        assert!(String::from_utf8_lossy(&app_bytes).contains("<div>v1</div>"));
+        assert!(repo.read_committed_file("memory/temp-bad.md").await.unwrap().is_none());
+
+        // 5. Generalized revert_to_rev restores initial rev (removing plugins/hello & workflows/bakeoff).
+        let restored_init = repo
+            .revert_to_rev(&head0, RepoCommitMeta::default().with_session("sess-revert"))
+            .await
+            .expect("revert_to_rev(head0)");
+        assert_eq!(restored_init.commit_count, 7);
+        assert!(repo.read_committed_file("plugins/hello/ui/App.tsx").await.unwrap().is_none());
+        assert!(repo.read_committed_file("workflows/bakeoff.js").await.unwrap().is_none());
+        assert!(!layout.repo_dir.join("plugins/hello/ui/App.tsx").exists());
+
+        // Flag-injection rev rejected fail-closed.
+        assert!(matches!(
+            repo.revert_to_rev("--exec=id", RepoCommitMeta::default()).await,
+            Err(IdentityError::InvalidInput(_))
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }
