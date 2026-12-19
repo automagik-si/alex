@@ -583,7 +583,6 @@ export const catalog = defineCatalog(schema, {
       description:
         'Declarative repo-backed Generative UI card (`alex.card.v1`) rendered from built-in defaults or `.alex/cards/<id>.json`.',
     },
-
     TrainerSetupCard: {
       props: z.object({
         turn: z.string(),
@@ -594,6 +593,21 @@ export const catalog = defineCatalog(schema, {
         folded: z.boolean(),
       }),
       description: 'Her-style conversational Trainer setup card for selecting target plugin/specialist and training loop mode.',
+    },
+    SettingControlCard: {
+      props: z.object({
+        turn: z.string(),
+        settingId: z.string(),
+        folded: z.boolean(),
+      }),
+      description: 'Her-style inline control card rendered dynamically from any alex.setting.v1 ontology definition.',
+    },
+    SettingsOverviewCard: {
+      props: z.object({
+        turn: z.string(),
+        folded: z.boolean(),
+      }),
+      description: 'Conversational settings overview card summoned by asking or Cmd/Ctrl+, (zero permanent UI chrome).',
     },
   },
   actions: {
@@ -624,6 +638,10 @@ export const catalog = defineCatalog(schema, {
     reopenTrainerSetup: {
       params: z.object({}),
       description: 'Open the Trainer setup card to adjust target plugin or training loop mode.',
+    },
+    openSettingsOverview: {
+      params: z.object({}),
+      description: 'Open the inline dynamic settings overview card in chat.',
     },
   },
 });

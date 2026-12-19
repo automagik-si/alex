@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
-import { MODEL_CHOICES } from '../lib/runtime';
 import { listen, listeningBlocker, type Listening } from '../lib/speech';
 import { MicIcon, PlusIcon, SendIcon, StopIcon, WaveIcon } from './icons';
 import { useGlide, useMorph } from '../lib/springs';
@@ -57,107 +56,12 @@ function useDictation(onWords: (text: string, final: boolean) => void) {
 
 interface MenuItem { id: string; label: string; hint?: string; tone?: 'danger'; run: () => void }
 
-function ModelPick({ model, onModel }: { model: string; onModel: (id: string) => void }) {
-  const [open, setOpen] = useState<true | null>(null);
-  const [shown, leaving] = useLinger(open, 120);
-  const [active, setActive] = useState(-1);
-  const pill = useRef<HTMLButtonElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  const focusOnOpen = useRef(-1);
-
-  const close = useCallback((refocus: boolean) => {
-    setOpen(null);
-    setActive(-1);
-    if (refocus) pill.current?.focus();
-  }, []);
-  const openAt = (row: number) => { focusOnOpen.current = row; setOpen(true); };
-  const selected = Math.max(0, MODEL_CHOICES.findIndex((m) => m.id === model));
-
-  useEffect(() => {
-    if (!open) return;
-    const rows = list.current?.querySelectorAll<HTMLButtonElement>('[role=menuitemradio]');
-    if (focusOnOpen.current >= 0) rows?.[focusOnOpen.current]?.focus();
-    focusOnOpen.current = -1;
-    const onDown = (event: MouseEvent) => {
-      if (![pill.current, list.current].some((node) => node?.contains(event.target as Node))) close(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.stopPropagation(); close(true); }
-    };
-    window.addEventListener('mousedown', onDown, true);
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('mousedown', onDown, true);
-      window.removeEventListener('keydown', onKey, true);
-    };
-  }, [open, close]);
-  useGlide(list, '[data-active]', shown ? active : null);
-
-  const onPillKey = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); openAt(selected); }
-  };
-  const onListKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const rows = [...(list.current?.querySelectorAll<HTMLButtonElement>('[role=menuitemradio]') ?? [])];
-    const at = active < 0 ? selected : active;
-    const next =
-      event.key === 'ArrowDown' ? (at + 1) % rows.length
-      : event.key === 'ArrowUp' ? (at - 1 + rows.length) % rows.length
-      : event.key === 'Home' ? 0
-      : event.key === 'End' ? rows.length - 1
-      : null;
-    if (next === null) { if (event.key === 'Tab') close(false); return; }
-    event.preventDefault();
-    rows[next]?.focus();
-  };
-
-  return (
-    <span className="model-pick">
-      {shown && (
-        <div ref={list} className="bt-menu bt-menu-up model-menu" role="menu" aria-label="Modelo" data-leaving={leaving || undefined} onKeyDown={onListKey} onPointerLeave={() => setActive(-1)}>
-          <span className="bt-thumb" aria-hidden="true" />
-          {MODEL_CHOICES.map((m, i) => (
-            <button
-              key={m.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={m.id === model}
-              data-active={active === i ? '' : undefined}
-              onPointerEnter={() => setActive(i)}
-              onFocus={() => setActive(i)}
-              onClick={() => { onModel(m.id); close(true); }}
-            >
-              <span className="model-menu-name">{m.id}</span>
-              <span className="bt-menu-hint">{m.hint}</span>
-              <i className="model-menu-check" aria-hidden="true" />
-            </button>
-          ))}
-        </div>
-      )}
-      <button
-        ref={pill}
-        type="button"
-        className="model-pill"
-        aria-haspopup="menu"
-        aria-expanded={Boolean(open)}
-        aria-label={`Modelo: ${model}`}
-        title="Escolher modelo"
-        onMouseDown={keepComposerFocus}
-        onKeyDown={onPillKey}
-        onClick={(event) => (open ? close(false) : openAt(event.detail === 0 ? selected : -1))}
-      >
-        <span>{model}</span>
-        <svg className="model-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 6.25 5 3.75l2.5 2.5" /></svg>
-      </button>
-    </span>
-  );
-}
-
 interface ComposerProps {
   started: boolean;
   streaming: boolean;
   generation: string | null;
-  model: string;
-  onModel: (id: string) => void;
+  model?: string;
+  onModel?: (id: string) => void;
   onSend: (text: string) => boolean;
   onStop: () => void;
   onVoice: () => void;
@@ -168,7 +72,7 @@ interface ComposerProps {
   onReset: () => void;
 }
 
-export function Composer({ started, streaming, generation, model, onModel, onSend, onStop, onVoice, onDictating, onStartCx, onOpenConnect, onToggleStream, onReset }: ComposerProps) {
+export function Composer({ started, streaming, generation, onSend, onStop, onVoice, onDictating, onStartCx, onOpenConnect, onReset }: ComposerProps) {
   const [text, setText] = useState('');
   const [inputHeight, setInputHeight] = useState(0);
   const [menu, setMenu] = useState<true | null>(null);
@@ -221,7 +125,6 @@ export function Composer({ started, streaming, generation, model, onModel, onSen
   const items: MenuItem[] = [
     { id: 'cx', label: 'Iniciar pelo atendimento (CX)', run: onStartCx },
     { id: 'connect', label: 'Abrir Etapa II · Conectar', run: onOpenConnect },
-    ...(onToggleStream ? [{ id: 'stream', label: 'Ver fluxo JSON', hint: 'J', run: onToggleStream }] : []),
     { id: 'voice', label: 'Conversa por voz', hint: 'Alt V', run: onVoice },
     ...(started ? [{ id: 'reset', label: 'Recomeçar conversa', tone: 'danger' as const, run: onReset }] : []),
   ];
@@ -331,7 +234,7 @@ export function Composer({ started, streaming, generation, model, onModel, onSen
       </div>
 
       <div className="composer-foot">
-        <span className="composer-model"><span className="wide">No seu ritmo · </span><ModelPick model={model} onModel={onModel} /></span>
+        <span className="composer-model"><span className="wide">No seu ritmo · </span>peça qualquer ajuste</span>
         <span><span className="wide">Motor permanente · </span>{generation ?? 'motor desconectado'}</span>
       </div>
     </form>
