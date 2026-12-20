@@ -27,6 +27,7 @@ pub mod live_voice;
 #[cfg(feature = "mounts")]
 pub mod mount;
 pub mod oidc_auth;
+pub mod owner_tools;
 pub mod plugin_host;
 pub mod plugin_ingress;
 pub mod sandbox_isolation;
