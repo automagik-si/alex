@@ -394,4 +394,90 @@ describe('Dynamic Settings Ontology, Stream Animation & Clickable Tool/Child Obs
     ).toBe(false);
     expect(shouldTriggerExploreIntent('inspect the server')).toBe(true);
   });
+
+  test('Sub-Agent Session Drawer renders full live Meeseeks prompt, streamed transcript, reasoning, slot_id, and clickable per-tool calls', () => {
+    let calls: LiveToolCallRecord[] = [];
+    let children: SpawnedChildRecord[] = [];
+
+    ({ toolCalls: calls, spawnedChildren: children } = applyLiveToolEvent(calls, children, {
+      type: 'child_started',
+      child_id: 'subagent-slot1',
+      label: 'OSWorld Runner #1',
+      kind: 'subagent',
+      task: 'Prepare OSWorld slot-1 and export the GIMP image to PNG.',
+      slot_id: 'slot-1',
+    }));
+    expect(children).toHaveLength(1);
+    expect(children[0].status).toBe('working');
+    expect(children[0].slot).toBe('slot-1');
+    expect(children[0].taskPrompt).toContain('Prepare OSWorld slot-1');
+
+    ({ toolCalls: calls, spawnedChildren: children } = applyLiveToolEvent(calls, children, {
+      type: 'child_delta',
+      child_id: 'subagent-slot1',
+      reasoning_delta: 'Checking paired alex-desktop tools first.',
+      text_delta: null,
+    }));
+    ({ toolCalls: calls, spawnedChildren: children } = applyLiveToolEvent(calls, children, {
+      type: 'child_delta',
+      child_id: 'subagent-slot1',
+      text_delta: 'Opening GIMP on slot-1…',
+      reasoning_delta: null,
+    }));
+
+    ({ toolCalls: calls, spawnedChildren: children } = applyLiveToolEvent(calls, children, {
+      type: 'child_tool_started',
+      child_id: 'subagent-slot1',
+      call_id: 'mc-1',
+      tool: 'alex-desktop.desktop_navigate',
+      args_preview: '{"slot_id":"slot-1","action":"open_gimp"}',
+      slot_id: 'slot-1',
+    }));
+    ({ toolCalls: calls, spawnedChildren: children } = applyLiveToolEvent(calls, children, {
+      type: 'child_tool_finished',
+      child_id: 'subagent-slot1',
+      call_id: 'mc-1',
+      tool: 'alex-desktop.desktop_navigate',
+      ok: true,
+      duration_ms: 410,
+      output_preview: '{"exported":"/tmp/out.png"}',
+      slot_id: 'slot-1',
+    }));
+
+    ({ toolCalls: calls, spawnedChildren: children } = applyLiveToolEvent(calls, children, {
+      type: 'child_finished',
+      child_id: 'subagent-slot1',
+      status: 'completed',
+      ok: true,
+      summary: 'Exported /tmp/out.png cleanly.',
+      duration_ms: 1500,
+      slot_id: 'slot-1',
+    }));
+
+    expect(children[0].status).toBe('done');
+    expect(children[0].durationMs).toBe(1500);
+    expect(children[0].calls).toHaveLength(1);
+    expect(children[0].transcript).toContain('Opening GIMP on slot-1…');
+    expect(children[0].reasoning).toContain('Checking paired alex-desktop tools first.');
+
+    const derived = deriveSettingsState(createFallbackSettingsSnapshot());
+    const expandedHtml = renderToStaticMarkup(
+      <TurnActivityPanel
+        toolCalls={calls}
+        spawnedChildren={children}
+        toolCallsConfig={derived.toolCalls}
+        spawnedChildrenConfig={{ ...derived.spawnedChildren, expandByDefault: true }}
+      />,
+    );
+    expect(expandedHtml).toContain('OSWorld Runner #1');
+    expect(expandedHtml).toContain('slot-1');
+    expect(expandedHtml).toContain('Tarefa / Prompt');
+    expect(expandedHtml).toContain('Prepare OSWorld slot-1 and export the GIMP image to PNG.');
+    expect(expandedHtml).toContain('Opening GIMP on slot-1…');
+    expect(expandedHtml).toContain('Raciocínio do subagente');
+    expect(expandedHtml).toContain('Ferramentas executadas (1)');
+    expect(expandedHtml).toContain('alex-desktop.desktop_navigate');
+    expect(expandedHtml).toContain('/tmp/out.png');
+    expect(expandedHtml).toContain('1.5s');
+  });
 });
