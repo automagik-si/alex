@@ -104,9 +104,14 @@ use crate::web_auth::{
 };
 use alex_harness::runtime_token::load_or_create_token;
 use alex_harness::multimodal::parse_openai_content_parts;
+use crate::owner_tools::{
+    MAX_ROLLING_VISION_IMAGES, OwnerSubagentRuntime, compute_post_tool_separator,
+    execute_mcp_tool, execute_spawn_agent, is_privileged_only_tool, is_subagent_tool,
+    prune_rolling_vision_images,
+};
 use alex_harness::tools::ToolContext;
 #[cfg(not(feature = "mounts"))]
-use alex_harness::tools::tool_definitions;
+use alex_harness::tools::tool_definitions_with_capabilities;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -273,17 +278,17 @@ fn detect_sandbox_boundary() -> &'static str {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct LiveChildMeta {
-    child_id: String,
-    label: String,
-    kind: String,
+pub(crate) struct LiveChildMeta {
+    pub(crate) child_id: String,
+    pub(crate) label: String,
+    pub(crate) kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    slot: Option<String>,
+    pub(crate) slot: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    task_preview: Option<String>,
+    pub(crate) task_preview: Option<String>,
 }
 
-enum LiveTurnEvent {
+pub(crate) enum LiveTurnEvent {
     ReasoningDelta(String),
     ContentDelta(String),
     ToolStarted {
@@ -300,6 +305,42 @@ enum LiveTurnEvent {
         output_preview: String,
         child: Option<LiveChildMeta>,
     },
+    ChildStarted {
+        child_id: String,
+        label: String,
+        kind: String,
+        task: String,
+        slot_id: Option<String>,
+    },
+    ChildDelta {
+        child_id: String,
+        text_delta: Option<String>,
+        reasoning_delta: Option<String>,
+    },
+    ChildToolStarted {
+        child_id: String,
+        call_id: String,
+        tool: String,
+        args_preview: String,
+        slot_id: Option<String>,
+    },
+    ChildToolFinished {
+        child_id: String,
+        call_id: String,
+        tool: String,
+        ok: bool,
+        duration_ms: u64,
+        output_preview: String,
+        slot_id: Option<String>,
+    },
+    ChildFinished {
+        child_id: String,
+        status: String,
+        ok: bool,
+        summary: String,
+        duration_ms: u64,
+        slot_id: Option<String>,
+    },
     Finished {
         status: ResponseStatus,
         content: String,
@@ -307,6 +348,135 @@ enum LiveTurnEvent {
         usage: TokenUsage,
         error: Option<String>,
     },
+}
+
+impl LiveTurnEvent {
+    fn to_alex_event(&self) -> Option<(&'static str, Value)> {
+        match self {
+            Self::ToolStarted {
+                call_id,
+                name,
+                args_preview,
+                child,
+            } => Some((
+                "alex.tool_started",
+                json!({
+                    "type": "tool_started",
+                    "call_id": call_id,
+                    "tool": name,
+                    "args_preview": args_preview,
+                    "child": child,
+                }),
+            )),
+            Self::ToolFinished {
+                call_id,
+                name,
+                ok,
+                duration_ms,
+                output_preview,
+                child,
+            } => Some((
+                "alex.tool_finished",
+                json!({
+                    "type": "tool_finished",
+                    "call_id": call_id,
+                    "tool": name,
+                    "ok": ok,
+                    "duration_ms": duration_ms,
+                    "output_preview": output_preview,
+                    "child": child,
+                }),
+            )),
+            Self::ChildStarted {
+                child_id,
+                label,
+                kind,
+                task,
+                slot_id,
+            } => Some((
+                "alex.child_started",
+                json!({
+                    "type": "child_started",
+                    "child_id": child_id,
+                    "label": label,
+                    "kind": kind,
+                    "task": task,
+                    "slot_id": slot_id,
+                }),
+            )),
+            Self::ChildDelta {
+                child_id,
+                text_delta,
+                reasoning_delta,
+            } => Some((
+                "alex.child_delta",
+                json!({
+                    "type": "child_delta",
+                    "child_id": child_id,
+                    "text_delta": text_delta,
+                    "reasoning_delta": reasoning_delta,
+                }),
+            )),
+            Self::ChildToolStarted {
+                child_id,
+                call_id,
+                tool,
+                args_preview,
+                slot_id,
+            } => Some((
+                "alex.child_tool_started",
+                json!({
+                    "type": "child_tool_started",
+                    "child_id": child_id,
+                    "call_id": call_id,
+                    "tool": tool,
+                    "args_preview": args_preview,
+                    "slot_id": slot_id,
+                }),
+            )),
+            Self::ChildToolFinished {
+                child_id,
+                call_id,
+                tool,
+                ok,
+                duration_ms,
+                output_preview,
+                slot_id,
+            } => Some((
+                "alex.child_tool_finished",
+                json!({
+                    "type": "child_tool_finished",
+                    "child_id": child_id,
+                    "call_id": call_id,
+                    "tool": tool,
+                    "ok": ok,
+                    "duration_ms": duration_ms,
+                    "output_preview": output_preview,
+                    "slot_id": slot_id,
+                }),
+            )),
+            Self::ChildFinished {
+                child_id,
+                status,
+                ok,
+                summary,
+                duration_ms,
+                slot_id,
+            } => Some((
+                "alex.child_finished",
+                json!({
+                    "type": "child_finished",
+                    "child_id": child_id,
+                    "status": status,
+                    "ok": ok,
+                    "summary": summary,
+                    "duration_ms": duration_ms,
+                    "slot_id": slot_id,
+                }),
+            )),
+            Self::ReasoningDelta(_) | Self::ContentDelta(_) | Self::Finished { .. } => None,
+        }
+    }
 }
 
 fn normalize_thinking(level: ThinkingLevel) -> ThinkingLevel {
@@ -573,12 +743,15 @@ impl Daemon {
         if !self.cfg.enable_tools {
             return vec![];
         }
+        let privileged = scope.is_privileged();
         #[cfg(feature = "mounts")]
-        let mut defs = self.mount_dispatcher.tool_definitions(scope.is_privileged());
+        let mut defs = self
+            .mount_dispatcher
+            .tool_definitions_with_capabilities(privileged, privileged);
         #[cfg(not(feature = "mounts"))]
-        let mut defs = tool_definitions(scope.is_privileged());
+        let mut defs = tool_definitions_with_capabilities(privileged, privileged);
 
-        if scope.is_privileged() && !defs.iter().any(|d| d.name == "self_diagnose") {
+        if privileged && !defs.iter().any(|d| d.name == "self_diagnose") {
             defs.push(self_diagnose_tool_def());
         }
         defs
@@ -687,6 +860,21 @@ impl Daemon {
         turn_id: &str,
         scope: &SessionScope,
     ) -> alex_harness::tools::ToolOutcome {
+        if !scope.is_privileged() && is_privileged_only_tool(name) {
+            return alex_harness::tools::ToolOutcome::err(format!(
+                "tool `{name}` requires privileged Owner/Operator/Trainer scope"
+            ));
+        }
+        if matches!(name, "tool_search" | "tool_call") {
+            return execute_mcp_tool(
+                &self.tool_ctx,
+                &self.cfg.data_dir,
+                &self.cfg.alex_dir,
+                name,
+                args,
+            )
+            .await;
+        }
         if name == "self_diagnose" {
             let probe = self.build_probe_executor();
             let diag = Arc::clone(&self.diagnose);
@@ -1146,7 +1334,7 @@ impl Daemon {
                         None,
                         PromptProfile {
                             enable_tools: self.cfg.enable_tools,
-                            enable_subagents: false,
+                            enable_subagents: self.cfg.enable_tools && scope.is_privileged(),
                             visual_qc: false,
                             has_completion_gate: false,
                         },
@@ -1370,13 +1558,7 @@ impl Daemon {
                     let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
                     if st.needs_turn_separator && st.emitted_step_separator_for_turn != turn {
                         st.emitted_step_separator_for_turn = turn;
-                        if st.final_content.ends_with("\n\n") {
-                            None
-                        } else if st.final_content.ends_with('\n') {
-                            Some("\n")
-                        } else {
-                            Some("\n\n")
-                        }
+                        compute_post_tool_separator(&st.final_content, &delta)
                     } else {
                         None
                     }
@@ -1452,12 +1634,8 @@ impl Daemon {
                     let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
                     if !content.is_empty() {
                         if st.needs_turn_separator {
-                            if !st.final_content.ends_with("\n\n") {
-                                if st.final_content.ends_with('\n') {
-                                    st.final_content.push('\n');
-                                } else {
-                                    st.final_content.push_str("\n\n");
-                                }
+                            if let Some(sep) = compute_post_tool_separator(&st.final_content, &content) {
+                                st.final_content.push_str(sep);
                             }
                             st.needs_turn_separator = false;
                         }
@@ -1498,7 +1676,11 @@ impl Daemon {
                 ..
             } => {
                 let args_preview = redact_tool_preview(&arguments, 240);
-                let start_child = extract_child_meta(&name, &arguments, None, &call_id);
+                let start_child = if is_subagent_tool(&name) {
+                    None
+                } else {
+                    extract_child_meta(&name, &arguments, None, &call_id)
+                };
                 if let Some(ref child) = start_child {
                     let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
                     st.tool_start_children.insert(call_id.clone(), child.clone());
@@ -1536,8 +1718,11 @@ impl Daemon {
                     }
                     st.tool_start_children.remove(&call_id)
                 };
-                let finish_child =
-                    extract_child_meta(&name, &arguments, Some(&output), &call_id).or(start_child);
+                let finish_child = if is_subagent_tool(&name) {
+                    None
+                } else {
+                    extract_child_meta(&name, &arguments, Some(&output), &call_id).or(start_child)
+                };
                 if let Some(tx) = &live_tx_ev {
                     let _ = tx.send(LiveTurnEvent::ToolFinished {
                         call_id,
@@ -1577,14 +1762,37 @@ impl Daemon {
         let daemon_tools = Arc::clone(&self);
         let turn_id_tools = turn_id.clone();
         let scope_tools = scope.clone();
+        let llm_cfg_tools = client.config.clone();
+        let live_tx_tools = live_tx.clone();
+        let cancel_rx_tools = cancel_rx.clone();
+        let subagent_call_seq = Arc::new(AtomicU64::new(1));
         let tool_executor: ToolExecutorHook = Arc::new(move |name: String, args: String| {
             let daemon_c = Arc::clone(&daemon_tools);
             let tid_c = turn_id_tools.clone();
             let scope_c = scope_tools.clone();
+            let llm_cfg_c = llm_cfg_tools.clone();
+            let live_tx_c = live_tx_tools.clone();
+            let cancel_rx_c = cancel_rx_tools.clone();
+            let seq_c = Arc::clone(&subagent_call_seq);
             Box::pin(async move {
-                // Delegate Core `task` / `spawn_agent` directly to Core's subagent orchestrator on Owner turns.
-                if scope_c.is_privileged() && matches!(name.as_str(), "task" | "spawn_agent") {
-                    return None;
+                if is_subagent_tool(&name) {
+                    if !scope_c.is_privileged() {
+                        return Some(alex_harness::tools::ToolOutcome::err(format!(
+                            "tool `{name}` requires privileged Owner/Operator/Trainer scope"
+                        )));
+                    }
+                    let seq = seq_c.fetch_add(1, Ordering::Relaxed);
+                    let parent_call_id = format!("{tid_c}::sp-{seq}");
+                    let rt = OwnerSubagentRuntime {
+                        llm_cfg: llm_cfg_c,
+                        tool_ctx: Arc::clone(&daemon_c.tool_ctx),
+                        workspace: daemon_c.cfg.cwd.clone(),
+                        data_dir: daemon_c.cfg.data_dir.clone(),
+                        alex_dir: daemon_c.cfg.alex_dir.clone(),
+                        live_tx: live_tx_c,
+                        cancel_rx: cancel_rx_c,
+                    };
+                    return Some(execute_spawn_agent(rt, &parent_call_id, &args).await);
                 }
                 Some(
                     daemon_c
@@ -1707,6 +1915,7 @@ impl Daemon {
             ),
         };
 
+        prune_rolling_vision_images(&mut messages, MAX_ROLLING_VISION_IMAGES);
         let est_after = estimate_messages_tokens(&messages, &tools);
         let clear_cancel = {
             let mut s = self.session.lock().await;
@@ -2838,7 +3047,12 @@ where
                                 maybe_ev = live_rx.recv() => {
                                     let Some(ev) = maybe_ev else { break };
                                     let mapped = match ev {
-                                        LiveTurnEvent::ReasoningDelta(_) => continue,
+                                        LiveTurnEvent::ReasoningDelta(_)
+                                        | LiveTurnEvent::ChildStarted { .. }
+                                        | LiveTurnEvent::ChildDelta { .. }
+                                        | LiveTurnEvent::ChildToolStarted { .. }
+                                        | LiveTurnEvent::ChildToolFinished { .. }
+                                        | LiveTurnEvent::ChildFinished { .. } => continue,
                                         LiveTurnEvent::ContentDelta(delta) => {
                                             VoiceBrainEvent::ContentDelta(delta)
                                         }
@@ -6454,82 +6668,38 @@ where
                         break;
                     }
                 }
-                LiveTurnEvent::ToolStarted {
-                    call_id,
-                    name,
-                    args_preview,
-                    child,
-                } => {
+                ev @ (LiveTurnEvent::ToolStarted { .. }
+                | LiveTurnEvent::ToolFinished { .. }
+                | LiveTurnEvent::ChildStarted { .. }
+                | LiveTurnEvent::ChildDelta { .. }
+                | LiveTurnEvent::ChildToolStarted { .. }
+                | LiveTurnEvent::ChildToolFinished { .. }
+                | LiveTurnEvent::ChildFinished { .. }) => {
                     if supervised_conv_id.is_some() && *cancel_watch.borrow() {
                         let _ = stream.shutdown().await;
                         break;
                     }
-                    let chunk = json!({
-                        "id": cmpl_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }],
-                        "alex_event": {
-                            "type": "tool_started",
-                            "call_id": call_id,
-                            "tool": name,
-                            "args_preview": args_preview,
-                            "child": child,
-                        },
-                    });
-                    let wrote = write_sse_data_cancellable(
-                        stream,
-                        &chunk,
-                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
-                    )
-                    .await
-                    .unwrap_or(false);
-                    if !wrote {
-                        let _ = cancel_tx.send(true);
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                }
-                LiveTurnEvent::ToolFinished {
-                    call_id,
-                    name,
-                    ok,
-                    duration_ms,
-                    output_preview,
-                    child,
-                } => {
-                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                    let chunk = json!({
-                        "id": cmpl_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }],
-                        "alex_event": {
-                            "type": "tool_finished",
-                            "call_id": call_id,
-                            "tool": name,
-                            "ok": ok,
-                            "duration_ms": duration_ms,
-                            "output_preview": output_preview,
-                            "child": child,
-                        },
-                    });
-                    let wrote = write_sse_data_cancellable(
-                        stream,
-                        &chunk,
-                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
-                    )
-                    .await
-                    .unwrap_or(false);
-                    if !wrote {
-                        let _ = cancel_tx.send(true);
-                        let _ = stream.shutdown().await;
-                        break;
+                    if let Some((_, alex_ev)) = ev.to_alex_event() {
+                        let chunk = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }],
+                            "alex_event": alex_ev,
+                        });
+                        let wrote = write_sse_data_cancellable(
+                            stream,
+                            &chunk,
+                            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if !wrote {
+                            let _ = cancel_tx.send(true);
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
                     }
                 }
                 LiveTurnEvent::Finished { status, content, usage, .. } => {
@@ -6960,72 +7130,35 @@ where
                         break;
                     }
                 }
-                LiveTurnEvent::ToolStarted {
-                    call_id,
-                    name,
-                    args_preview,
-                    child,
-                } => {
+                ev @ (LiveTurnEvent::ToolStarted { .. }
+                | LiveTurnEvent::ToolFinished { .. }
+                | LiveTurnEvent::ChildStarted { .. }
+                | LiveTurnEvent::ChildDelta { .. }
+                | LiveTurnEvent::ChildToolStarted { .. }
+                | LiveTurnEvent::ChildToolFinished { .. }
+                | LiveTurnEvent::ChildFinished { .. }) => {
                     if supervised_conv_id.is_some() && *cancel_watch.borrow() {
                         let _ = stream.shutdown().await;
                         break;
                     }
-                    let ev_json = json!({
-                        "type": "alex.tool_started",
-                        "item_id": item_id,
-                        "call_id": call_id,
-                        "tool": name,
-                        "args_preview": args_preview,
-                        "child": child,
-                    });
-                    let wrote = write_sse_event_cancellable(
-                        stream,
-                        "alex.tool_started",
-                        &ev_json,
-                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
-                    )
-                    .await
-                    .unwrap_or(false);
-                    if !wrote {
-                        let _ = cancel_tx.send(true);
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                }
-                LiveTurnEvent::ToolFinished {
-                    call_id,
-                    name,
-                    ok,
-                    duration_ms,
-                    output_preview,
-                    child,
-                } => {
-                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
-                        let _ = stream.shutdown().await;
-                        break;
-                    }
-                    let ev_json = json!({
-                        "type": "alex.tool_finished",
-                        "item_id": item_id,
-                        "call_id": call_id,
-                        "tool": name,
-                        "ok": ok,
-                        "duration_ms": duration_ms,
-                        "output_preview": output_preview,
-                        "child": child,
-                    });
-                    let wrote = write_sse_event_cancellable(
-                        stream,
-                        "alex.tool_finished",
-                        &ev_json,
-                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
-                    )
-                    .await
-                    .unwrap_or(false);
-                    if !wrote {
-                        let _ = cancel_tx.send(true);
-                        let _ = stream.shutdown().await;
-                        break;
+                    if let Some((ev_name, mut ev_json)) = ev.to_alex_event() {
+                        if let Some(obj) = ev_json.as_object_mut() {
+                            obj.insert("type".to_string(), Value::String(ev_name.to_string()));
+                            obj.insert("item_id".to_string(), Value::String(item_id.clone()));
+                        }
+                        let wrote = write_sse_event_cancellable(
+                            stream,
+                            ev_name,
+                            &ev_json,
+                            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if !wrote {
+                            let _ = cancel_tx.send(true);
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
                     }
                 }
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
@@ -8023,7 +8156,7 @@ fn load_or_create_id(path: &Path, prefix: &str) -> Result<String> {
     Ok(id)
 }
 
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
             return;
@@ -8055,7 +8188,7 @@ fn summarize_args(raw: &str) -> String {
 }
 
 /// Redact likely secrets/tokens from JSON/text tool previews before sending over Web SSE.
-fn redact_tool_preview(raw: &str, max_chars: usize) -> String {
+pub(crate) fn redact_tool_preview(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -12204,6 +12337,384 @@ mod tests {
             seen[0].contains("\"name\":\"task\""),
             "Owner turn must include Core `task` subagent tool: {}",
             seen[0]
+        );
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn privileged_owner_receives_subagent_and_mcp_tools_while_non_privileged_stays_locked_out() {
+        let tmp = short_test_tmp("owner-tools-rbac");
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_c = Arc::clone(&captured_bodies);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let cap = Arc::clone(&captured_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = find_crlf_crlf(&buf) {
+                            header_end = pos;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    if let Ok(val) =
+                        serde_json::from_slice::<Value>(&buf[header_end + 4..header_end + 4 + content_len])
+                    {
+                        cap.lock().await.push(val);
+                    }
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws);
+        cfg.base_url = format!("http://{mock_addr}/v1");
+        cfg.allow_unauthenticated = true;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        async fn send_chat(addr: SocketAddr, token: &str, role_hdr: Option<&str>) -> String {
+            let payload = json!({
+                "model": "alex",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hi" }]
+            })
+            .to_string();
+            let extra = role_hdr
+                .map(|r| format!("X-Alex-Caller-Role: {r}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        }
+
+        // 1. Privileged Owner turn
+        let r_owner = send_chat(addr, &h.token, None).await;
+        assert!(r_owner.starts_with("HTTP/1.1 200"), "owner chat failed: {r_owner}");
+        // 2. Non-privileged Curator turn (narrowed via X-Alex-Caller-Role)
+        let r_curator = send_chat(addr, &h.token, Some("curator")).await;
+        assert!(r_curator.starts_with("HTTP/1.1 200"), "curator chat failed: {r_curator}");
+        // 3. Non-privileged EndUser turn (unknown role fails closed to EndUser)
+        let r_enduser = send_chat(addr, &h.token, Some("end_user")).await;
+        assert!(r_enduser.starts_with("HTTP/1.1 200"), "end_user chat failed: {r_enduser}");
+
+        let bodies = captured_bodies.lock().await;
+        assert_eq!(bodies.len(), 3);
+
+        let tool_names = |idx: usize| -> Vec<String> {
+            bodies[idx]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        let owner_tools = tool_names(0);
+        for required in ["task", "unlock_plugin", "tool_search", "tool_call", "self_diagnose"] {
+            assert!(
+                owner_tools.iter().any(|t| t == required),
+                "Owner turn missing `{required}` in tools: {owner_tools:?}"
+            );
+        }
+        let owner_sys = bodies[0]["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(
+            !owner_sys.trim().is_empty(),
+            "Owner system prompt must be populated (canonical SOUL.md or Core default)"
+        );
+
+        for (label, idx) in [("Curator", 1usize), ("EndUser", 2usize)] {
+            let names = tool_names(idx);
+            for forbidden in [
+                "task",
+                "spawn_agent",
+                "unlock_plugin",
+                "tool_search",
+                "tool_call",
+                "self_diagnose",
+            ] {
+                assert!(
+                    !names.iter().any(|t| t == forbidden),
+                    "{label} turn MUST NOT receive `{forbidden}`: {names:?}"
+                );
+            }
+            let sys = bodies[idx]["messages"][0]["content"].as_str().unwrap_or("");
+            assert!(
+                !sys.contains("Situational delegation (`task`)"),
+                "{label} system prompt MUST NOT enable subagents"
+            );
+        }
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn owner_spawn_agent_runs_parallel_meeseeks_and_streams_full_child_session_sse() {
+        let tmp = short_test_tmp("owner-spawn-sse");
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let child_tool_schemas: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let child_schemas_c = Arc::clone(&child_tool_schemas);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let schemas_sink = Arc::clone(&child_schemas_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = find_crlf_crlf(&buf) {
+                            header_end = pos;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_json: Value =
+                        serde_json::from_slice(&buf[header_end + 4..header_end + 4 + content_len])
+                            .unwrap_or_default();
+                    let msgs = req_json["messages"].as_array().cloned().unwrap_or_default();
+                    let has_tool_result = msgs.iter().any(|m| m["role"] == "tool");
+                    let all_text = serde_json::to_string(&msgs).unwrap_or_default();
+                    let is_child = all_text.contains("<task_identity");
+
+                    if is_child {
+                        let names: Vec<String> = req_json["tools"]
+                            .as_array()
+                            .unwrap_or(&vec![])
+                            .iter()
+                            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                            .collect();
+                        schemas_sink.lock().await.push(names);
+                    }
+
+                    let sse = if is_child && all_text.contains("id=\\\"alpha\\\"") {
+                        if !has_tool_result {
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Planning alpha file write.\"},\"finish_reason\":null}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Alpha starting work.\"},\"finish_reason\":null}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a_w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\",\\\"content\\\":\\\"alpha-ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Alpha wrote alpha.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        }
+                    } else if is_child && all_text.contains("id=\\\"beta\\\"") {
+                        if !has_tool_result {
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Beta starting work.\"},\"finish_reason\":null}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b_w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"beta.txt\\\",\\\"content\\\":\\\"beta-ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Beta wrote beta.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        }
+                    } else if !has_tool_result {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Spawning two parallel Meeseeks.\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"sp_parent_1\",\"type\":\"function\",\"function\":{\"name\":\"spawn_agent\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"alpha\\\",\\\"label\\\":\\\"Alpha Runner\\\",\\\"slot_id\\\":\\\"slot-1\\\",\\\"objective\\\":\\\"Write alpha.txt\\\"},{\\\"id\\\":\\\"beta\\\",\\\"label\\\":\\\"Beta Runner\\\",\\\"slot_id\\\":\\\"slot-2\\\",\\\"objective\\\":\\\"Write beta.txt\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Both Meeseeks finished cleanly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws.clone());
+        cfg.base_url = format!("http://{mock_addr}/v1");
+        cfg.allow_unauthenticated = true;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        let payload = json!({
+            "model": "alex",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Run two parallel Meeseeks" }]
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            h.token,
+            payload.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let raw_sse = String::from_utf8_lossy(&out).to_string();
+
+        assert_eq!(std::fs::read_to_string(ws.join("alpha.txt")).unwrap(), "alpha-ok");
+        assert_eq!(std::fs::read_to_string(ws.join("beta.txt")).unwrap(), "beta-ok");
+
+        let schemas = child_tool_schemas.lock().await;
+        assert!(!schemas.is_empty(), "expected child LLM calls");
+        for child_tools in schemas.iter() {
+            assert!(child_tools.iter().any(|t| t == "tool_search"));
+            assert!(child_tools.iter().any(|t| t == "tool_call"));
+            assert!(!child_tools.iter().any(|t| t == "task" || t == "spawn_agent"));
+        }
+
+        let mut started_ids = std::collections::HashSet::new();
+        let mut finished_ids = std::collections::HashSet::new();
+        let mut saw_alpha_reasoning = false;
+        let mut saw_alpha_text = false;
+        let mut saw_beta_text = false;
+        let mut saw_child_tool_started = 0usize;
+        let mut saw_child_tool_finished = 0usize;
+        let mut parent_prose = String::new();
+
+        for line in raw_sse.lines() {
+            let Some(data) = line.strip_prefix("data: ") else { continue };
+            if data == "[DONE]" { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                parent_prose.push_str(c);
+            }
+            let Some(ev) = v.get("alex_event") else { continue };
+            match ev["type"].as_str() {
+                Some("child_started") => {
+                    let cid = ev["child_id"].as_str().unwrap().to_string();
+                    assert_eq!(ev["kind"], "subagent");
+                    if cid == "subagent-alpha" {
+                        assert_eq!(ev["label"], "Alpha Runner");
+                        assert_eq!(ev["slot_id"], "slot-1");
+                        assert_eq!(ev["task"], "Write alpha.txt");
+                    } else if cid == "subagent-beta" {
+                        assert_eq!(ev["label"], "Beta Runner");
+                        assert_eq!(ev["slot_id"], "slot-2");
+                        assert_eq!(ev["task"], "Write beta.txt");
+                    }
+                    started_ids.insert(cid);
+                }
+                Some("child_delta") => {
+                    let cid = ev["child_id"].as_str().unwrap_or("");
+                    if cid == "subagent-alpha" {
+                        if ev["reasoning_delta"].as_str().unwrap_or("").contains("Planning alpha") {
+                            saw_alpha_reasoning = true;
+                        }
+                        if ev["text_delta"].as_str().unwrap_or("").contains("Alpha wrote alpha.txt") {
+                            saw_alpha_text = true;
+                        }
+                    } else if cid == "subagent-beta"
+                        && ev["text_delta"].as_str().unwrap_or("").contains("Beta wrote beta.txt")
+                    {
+                        saw_beta_text = true;
+                    }
+                }
+                Some("child_tool_started") => {
+                    saw_child_tool_started += 1;
+                    assert_eq!(ev["tool"], "write");
+                }
+                Some("child_tool_finished") => {
+                    saw_child_tool_finished += 1;
+                    assert_eq!(ev["tool"], "write");
+                    assert_eq!(ev["ok"], true);
+                    assert!(ev["duration_ms"].is_u64());
+                }
+                Some("child_finished") => {
+                    assert_eq!(ev["ok"], true);
+                    assert_eq!(ev["status"], "completed");
+                    assert!(ev["duration_ms"].is_u64());
+                    finished_ids.insert(ev["child_id"].as_str().unwrap().to_string());
+                }
+                _ => {}
+            }
+        }
+
+        assert!(started_ids.contains("subagent-alpha"), "missing subagent-alpha child_started");
+        assert!(started_ids.contains("subagent-beta"), "missing subagent-beta child_started");
+        assert!(finished_ids.contains("subagent-alpha"), "missing subagent-alpha child_finished");
+        assert!(finished_ids.contains("subagent-beta"), "missing subagent-beta child_finished");
+        assert!(saw_alpha_reasoning, "missing alpha reasoning_delta");
+        assert!(saw_alpha_text, "missing alpha text_delta");
+        assert!(saw_beta_text, "missing beta text_delta");
+        assert_eq!(saw_child_tool_started, 2);
+        assert_eq!(saw_child_tool_finished, 2);
+        assert_eq!(
+            parent_prose,
+            "Spawning two parallel Meeseeks.\n\nBoth Meeseeks finished cleanly."
         );
 
         let _ = stx.send(true);

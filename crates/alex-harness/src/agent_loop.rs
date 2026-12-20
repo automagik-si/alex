@@ -68,6 +68,7 @@ pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
 const MAX_WORKER_SUMMARY_CHARS: usize = 8_000;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
+pub const MAX_XML_TOOL_CALL_RECOVERIES_PER_SESSION: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -1044,6 +1045,8 @@ pub fn extract_mcp_vision_attachments(
                         .unwrap_or("");
                     if mime.starts_with("image/")
                         && !data.is_empty()
+                        && !data.starts_with('<')
+                        && !data.starts_with('[')
                         && data.len() <= MAX_MCP_VISION_B64_CHARS
                     {
                         let idx = extracted.len() + 1;
@@ -1153,6 +1156,167 @@ pub fn extract_mcp_vision_attachments(
         let compacted = serde_json::to_string(&root).unwrap_or_else(|_| raw_output.to_string());
         (compacted, extracted)
     }
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn is_valid_xml_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+}
+
+fn is_valid_xml_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.bytes().any(|b| b.is_ascii_whitespace() || b == b'<' || b == b'>')
+}
+
+fn coerce_xml_param_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Value::String(String::new());
+    }
+    let candidate_typed = matches!(trimmed, "true" | "false" | "null")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'-');
+    if candidate_typed
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && matches!(
+            parsed,
+            Value::Object(_) | Value::Array(_) | Value::Bool(_) | Value::Number(_) | Value::Null
+        )
+    {
+        return parsed;
+    }
+    Value::String(trimmed.to_string())
+}
+
+/// Pure-Rust, fail-closed parser that recovers Qwen XML `<tool_call>` blocks leaked into plain
+/// assistant text (e.g. immediately after `tool_search` returns paired MCP schemas).
+///
+/// - If `NAME` directly matches an active tool in `active_tools`, emits a direct `ToolCall`.
+/// - If `NAME` is NOT directly in `active_tools` and `"tool_call"` IS in `active_tools`, wraps
+///   into `tool_call` with `{"name": NAME, "arguments": {...}}`.
+/// - Fails closed on malformed/unclosed XML or when neither `NAME` nor `"tool_call"` is active.
+pub fn recover_leaked_xml_tool_calls(content: &str, active_tools: &[ToolDef]) -> Vec<ToolCall> {
+    if active_tools.is_empty() || !content.contains("<tool_call>") {
+        return Vec::new();
+    }
+    let has_tool_call_proxy = active_tools.iter().any(|t| t.name == "tool_call");
+    let mut recovered = Vec::new();
+    let mut rest = content;
+
+    while let Some(open_idx) = rest.find("<tool_call>") {
+        let after_open = &rest[open_idx + "<tool_call>".len()..];
+        let Some(close_idx) = after_open.find("</tool_call>") else {
+            break;
+        };
+        let block = &after_open[..close_idx];
+        rest = &after_open[close_idx + "</tool_call>".len()..];
+
+        let Some(fn_open_idx) = block.find("<function=") else {
+            continue;
+        };
+        let after_fn_eq = &block[fn_open_idx + "<function=".len()..];
+        let Some(fn_gt_idx) = after_fn_eq.find('>') else {
+            continue;
+        };
+        let normalized_name = strip_matching_quotes(after_fn_eq[..fn_gt_idx].trim());
+        if !is_valid_xml_tool_name(normalized_name) {
+            continue;
+        }
+        let after_fn_header = &after_fn_eq[fn_gt_idx + 1..];
+        let Some(fn_close_idx) = after_fn_header.find("</function>") else {
+            continue;
+        };
+        let mut fn_body = &after_fn_header[..fn_close_idx];
+
+        let mut args_map = serde_json::Map::new();
+        let mut params_valid = true;
+        while let Some(p_open_idx) = fn_body.find("<parameter=") {
+            let after_p_eq = &fn_body[p_open_idx + "<parameter=".len()..];
+            let Some(p_gt_idx) = after_p_eq.find('>') else {
+                params_valid = false;
+                break;
+            };
+            let key = strip_matching_quotes(after_p_eq[..p_gt_idx].trim());
+            if !is_valid_xml_param_key(key) {
+                params_valid = false;
+                break;
+            }
+            let after_p_header = &after_p_eq[p_gt_idx + 1..];
+            let Some(p_close_idx) = after_p_header.find("</parameter>") else {
+                params_valid = false;
+                break;
+            };
+            let raw_val = &after_p_header[..p_close_idx];
+            args_map.insert(key.to_string(), coerce_xml_param_value(raw_val));
+            fn_body = &after_p_header[p_close_idx + "</parameter>".len()..];
+        }
+        if !params_valid {
+            continue;
+        }
+
+        let json_args = Value::Object(args_map);
+        let idx = recovered.len();
+        if active_tools.iter().any(|t| t.name == normalized_name) {
+            recovered.push(ToolCall {
+                id: format!("xml_rec_{idx}"),
+                name: normalized_name.to_string(),
+                arguments: json_args.to_string(),
+            });
+        } else if has_tool_call_proxy {
+            recovered.push(ToolCall {
+                id: format!("xml_rec_{idx}"),
+                name: "tool_call".to_string(),
+                arguments: json!({
+                    "name": normalized_name,
+                    "arguments": json_args,
+                })
+                .to_string(),
+            });
+        }
+    }
+
+    recovered
+}
+
+/// Remove well-formed `<tool_call>...</tool_call>` blocks from assistant text after XML recovery
+/// so the persisted `ChatMessage::Assistant` carries clean prose paired with structured `ToolCall`s.
+pub fn strip_leaked_xml_tool_calls(content: &str) -> String {
+    if !content.contains("<tool_call>") {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(open_idx) = rest.find("<tool_call>") {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + "<tool_call>".len()..];
+        let Some(close_idx) = after_open.find("</tool_call>") else {
+            out.push_str(&rest[open_idx..]);
+            return out.trim().to_string();
+        };
+        rest = &after_open[close_idx + "</tool_call>".len()..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 /// Discover Core skills, task types, workflows, and paired capability indices for a workspace
@@ -1803,6 +1967,7 @@ fn run_loop_on_messages_inner<'a>(
     let mut consecutive_fail_streak: u32 = 0;
     let mut budget_notice_sent = false;
     let mut worker_soft_notice_sent = false;
+    let mut xml_recovered_turns: u32 = 0;
     // Radix-Native Compaction state: live KV hit/pressure telemetry + background zero-stall pre-warm.
     let mut last_kv_hit_pct: Option<f64> = None;
     let mut last_kv_pressure: Option<f64> = None;
@@ -2179,7 +2344,7 @@ fn run_loop_on_messages_inner<'a>(
             }
         };
 
-        let result = match turn_result {
+        let mut result = match turn_result {
             Ok(r) => r,
             Err(err) => {
                 observed_http_status = http_status_from_llm_error(&err);
@@ -2289,6 +2454,31 @@ fn run_loop_on_messages_inner<'a>(
             let next_prefix = result.usage.prompt_tokens.saturating_add(visible_completion);
             *known_input_tokens = next_prefix;
             prev_prefix_tokens = Some(next_prefix);
+        }
+
+        if result.tool_calls.is_empty()
+            && !result.content.is_empty()
+            && xml_recovered_turns < MAX_XML_TOOL_CALL_RECOVERIES_PER_SESSION
+        {
+            let mut recovered = recover_leaked_xml_tool_calls(&result.content, &tools);
+            if !recovered.is_empty() {
+                xml_recovered_turns += 1;
+                for (idx, tc) in recovered.iter_mut().enumerate() {
+                    tc.id = format!("xml_rec_t{turn}_{idx}");
+                }
+                let recovered_names: Vec<String> =
+                    recovered.iter().map(|tc| tc.name.clone()).collect();
+                log.write_record(&json!({
+                    "type": "xml_tool_call_recovered",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "count": recovered.len(),
+                    "recovered_turns": xml_recovered_turns,
+                    "tools": recovered_names,
+                }));
+                result.content = strip_leaked_xml_tool_calls(&result.content);
+                result.tool_calls = recovered;
+            }
         }
 
         opts.view.on_turn_end(
@@ -4759,6 +4949,237 @@ mod existing_loop_tests {
         assert!(outcome.cancelled);
         assert_eq!(outcome.status, "cancelled");
         assert_eq!(outcome.turns, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_active_tools(include_mcp_proxy: bool) -> Vec<ToolDef> {
+        let mut defs = vec![
+            ToolDef {
+                name: "read".into(),
+                description: "Read file".into(),
+                parameters: json!({"type": "object"}),
+            },
+            ToolDef {
+                name: "bash".into(),
+                description: "Run bash".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        if include_mcp_proxy {
+            defs.push(ToolDef {
+                name: "tool_search".into(),
+                description: "Search MCP tools".into(),
+                parameters: json!({"type": "object"}),
+            });
+            defs.push(ToolDef {
+                name: "tool_call".into(),
+                description: "Call paired MCP tool".into(),
+                parameters: json!({"type": "object"}),
+            });
+        }
+        defs
+    }
+
+    #[test]
+    fn recover_leaked_xml_direct_active_tool_and_typed_coercion() {
+        let tools = sample_active_tools(true);
+        let content = concat!(
+            "Checking the file now.\n",
+            "<tool_call>\n",
+            "<function=read>\n",
+            "<parameter=path> src/lib.rs </parameter>\n",
+            "<parameter=offset> 10 </parameter>\n",
+            "<parameter=strict> true </parameter>\n",
+            "<parameter=meta>{\"a\":1,\"tags\":[\"x\",\"y\"]}</parameter>\n",
+            "<parameter=items>[1, 2, 3]</parameter>\n",
+            "<parameter=zip>00712</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let calls = recover_leaked_xml_tool_calls(content, &tools);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "xml_rec_0");
+        assert_eq!(calls[0].name, "read");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["path"], "src/lib.rs");
+        assert_eq!(args["offset"], 10);
+        assert_eq!(args["strict"], true);
+        assert_eq!(args["meta"], json!({"a": 1, "tags": ["x", "y"]}));
+        assert_eq!(args["items"], json!([1, 2, 3]));
+        assert_eq!(args["zip"], "00712");
+        assert_eq!(strip_leaked_xml_tool_calls(content), "Checking the file now.");
+    }
+
+    #[test]
+    fn recover_leaked_xml_wraps_paired_mcp_tools_into_tool_call() {
+        let tools = sample_active_tools(true);
+        let content = concat!(
+            "<tool_call>\n",
+            "<function=desktop.desktop_cdp>\n",
+            "<parameter=action>eval_js</parameter>\n",
+            "<parameter=slot_id>avs01-r2</parameter>\n",
+            "<parameter=timeout_ms>5000</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let calls = recover_leaked_xml_tool_calls(content, &tools);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "xml_rec_0");
+        assert_eq!(calls[0].name, "tool_call");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["name"], "desktop.desktop_cdp");
+        assert_eq!(
+            args["arguments"],
+            json!({"action": "eval_js", "slot_id": "avs01-r2", "timeout_ms": 5000})
+        );
+        assert_eq!(strip_leaked_xml_tool_calls(content), "");
+
+        // Also handles bare MCP tool name like `desktop_cdp` when `tool_call` is active.
+        let bare = "<tool_call><function=desktop_cdp><parameter=slot_id>s1</parameter></function></tool_call>";
+        let bare_calls = recover_leaked_xml_tool_calls(bare, &tools);
+        assert_eq!(bare_calls.len(), 1);
+        assert_eq!(bare_calls[0].name, "tool_call");
+        let bare_args: Value = serde_json::from_str(&bare_calls[0].arguments).unwrap();
+        assert_eq!(bare_args["name"], "desktop_cdp");
+        assert_eq!(bare_args["arguments"], json!({"slot_id": "s1"}));
+
+        // Fail-closed when `tool_call` is NOT in active_tools.
+        let no_mcp_tools = sample_active_tools(false);
+        assert!(recover_leaked_xml_tool_calls(content, &no_mcp_tools).is_empty());
+    }
+
+    #[test]
+    fn recover_leaked_xml_multiple_blocks_and_prose_fail_closed() {
+        let tools = sample_active_tools(true);
+        let multi = concat!(
+            "<tool_call>\n<function=desktop.desktop_list>\n</function>\n</tool_call>\n",
+            "<tool_call>\n<function=void.void_ui>\n<parameter=panel>inspector</parameter>\n<parameter=open>false</parameter>\n</function>\n</tool_call>"
+        );
+        let calls = recover_leaked_xml_tool_calls(multi, &tools);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "xml_rec_0");
+        assert_eq!(calls[0].name, "tool_call");
+        let a0: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a0, json!({"name": "desktop.desktop_list", "arguments": {}}));
+
+        assert_eq!(calls[1].id, "xml_rec_1");
+        assert_eq!(calls[1].name, "tool_call");
+        let a1: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(
+            a1,
+            json!({"name": "void.void_ui", "arguments": {"panel": "inspector", "open": false}})
+        );
+
+        // Normal prose with no XML returns empty.
+        assert!(recover_leaked_xml_tool_calls("All done! Everything passed.", &tools).is_empty());
+        // Unclosed / malformed XML fails closed.
+        assert!(
+            recover_leaked_xml_tool_calls("<tool_call><function=read><parameter=path>a.rs", &tools)
+                .is_empty()
+        );
+        assert!(
+            recover_leaked_xml_tool_calls(
+                "<tool_call><function=read><parameter=path>a.rs</function></tool_call>",
+                &tools
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_existing_messages_loop_recovers_leaked_qwen_xml_tool_call_and_continues() {
+        // Step 1: Qwen emits leaked XML <tool_call> as plain text with zero native tool_calls!
+        let leaked_xml = "<tool_call>\\n<function=desktop.desktop_cdp>\\n<parameter=action>eval_js</parameter>\\n<parameter=slot_id>avs01-r2</parameter>\\n</function>\\n</tool_call>";
+        let step1 = format!(
+            "data: {{\"id\":\"x1\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{leaked_xml}\"}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"id\":\"x1\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":80,\"completion_tokens\":25}}}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let step2 = concat!(
+            "data: {\"id\":\"x2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Evaluated DOM cleanly.\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"x2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":12}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let base_url = spawn_mock_sse_server(vec![step1, step2]).await;
+
+        let dir = std::env::temp_dir().join(format!("alex-xml-rec-loop-{}", utc_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client =
+            AlexLlmClient::new(AlexLlmConfig::new(&base_url, "alex-free", ThinkingLevel::Off)).unwrap();
+        let tool_ctx = Arc::new(ToolContext::new(dir.clone(), dir.join("spill"), None).unwrap());
+
+        let called = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let called_c = Arc::clone(&called);
+        let tool_hook: ToolExecutorHook = Arc::new(move |name, args| {
+            let sink = Arc::clone(&called_c);
+            Box::pin(async move {
+                let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+                sink.lock().unwrap().push((name, parsed));
+                Some(ToolOutcome::ok(r#"{"ok":true,"title":"AVS-01"}"#))
+            })
+        });
+
+        let mut messages = vec![
+            ChatMessage::System("You are Alex.".into()),
+            ChatMessage::user_text("Inspect the desktop page."),
+        ];
+        let mut known_tokens = 0u64;
+        let outcome = run_existing_messages_loop(
+            &client,
+            tool_ctx,
+            ExistingLoopOpts {
+                workspace: dir.clone(),
+                run_id: "run-xml-rec".into(),
+                session_id: "sess-xml-rec".into(),
+                turn_id: Some("turn-xml-rec".into()),
+                enable_tools: true,
+                allow_subagents: false,
+                include_capabilities: true,
+                max_turns: 4,
+                max_parallel: 1,
+                fast: false,
+                verify_after_edit: false,
+                tools_override: Some(sample_active_tools(true)),
+                tool_executor: Some(tool_hook),
+                cancel_rx: None,
+                on_event: None,
+                event_sink: None,
+                mcp_vision_passthrough: true,
+                session_log: None,
+                ephemeral_log_path: Some(dir.join("ephemeral.jsonl")),
+                task_types: None,
+                workflows: None,
+            },
+            &mut messages,
+            &mut known_tokens,
+        )
+        .await
+        .expect("loop recovers leaked XML tool call cleanly");
+
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(outcome.final_answer, "Evaluated DOM cleanly.");
+
+        let calls = called.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "tool_call");
+        assert_eq!(calls[0].1["name"], "desktop.desktop_cdp");
+        assert_eq!(calls[0].1["arguments"]["action"], "eval_js");
+        assert_eq!(calls[0].1["arguments"]["slot_id"], "avs01-r2");
+
+        // Ensure the assistant message in history was stripped of raw XML and paired with Tool msg.
+        let assistant_with_tc = messages.iter().find_map(|m| match m {
+            ChatMessage::Assistant { content, tool_calls, .. } if !tool_calls.is_empty() => {
+                Some((content.clone(), tool_calls.clone()))
+            }
+            _ => None,
+        });
+        let (a_content, a_tcs) = assistant_with_tc.expect("paired assistant tool_calls message");
+        assert!(a_content.is_none(), "leaked XML should be stripped from assistant content");
+        assert_eq!(a_tcs.len(), 1);
+        assert!(messages.iter().any(|m| matches!(m, ChatMessage::Tool { tool_call_id, .. } if tool_call_id == &a_tcs[0].id)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
