@@ -151,12 +151,21 @@ pub struct CanonicalSessionEvent {
 }
 
 struct InnerState {
+    epoch: u64,
     snapshot: CanonicalSessionSnapshot,
+}
+
+struct PersistCursor {
+    epoch: u64,
+    session_id: String,
+    rev: u64,
+    seq: u64,
 }
 
 pub struct CanonicalSessionStore {
     session_dir: PathBuf,
     inner: Mutex<InnerState>,
+    persist_lock: Mutex<PersistCursor>,
     tx: broadcast::Sender<CanonicalSessionEvent>,
 }
 
@@ -296,16 +305,37 @@ impl CanonicalSessionStore {
         };
 
         let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let init_cursor = PersistCursor {
+            epoch: 0,
+            session_id: snapshot.session_id.clone(),
+            rev: snapshot.rev,
+            seq: snapshot.seq,
+        };
         let store = Self {
             session_dir,
-            inner: Mutex::new(InnerState { snapshot }),
+            inner: Mutex::new(InnerState { epoch: 0, snapshot }),
+            persist_lock: Mutex::new(init_cursor),
             tx,
         };
         if needs_persist {
             let snap = store.snapshot();
-            let _ = store.persist_snapshot(&snap);
+            store.persist_snapshot(&snap, 0)?;
         }
         Ok(store)
+    }
+
+    /// Return a monotonically safe starting `turn_seq` strictly greater than any persisted turn ID.
+    pub fn next_turn_seq_hint(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut max_seen: u64 = guard.snapshot.turns.len() as u64;
+        for turn in &guard.snapshot.turns {
+            if let Some(tail) = turn.turn_id.rsplit('-').next()
+                && let Ok(n) = tail.parse::<u64>()
+            {
+                max_seen = max_seen.max(n);
+            }
+        }
+        max_seen.saturating_add(1).max(1)
     }
 
     pub fn snapshot(&self) -> CanonicalSessionSnapshot {
@@ -355,10 +385,30 @@ impl CanonicalSessionStore {
         out
     }
 
-    fn persist_snapshot(&self, snap: &CanonicalSessionSnapshot) -> Result<()> {
+    fn persist_snapshot(&self, snap: &CanonicalSessionSnapshot, epoch: u64) -> Result<()> {
+        let mut cursor = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Prevent out-of-order concurrent writers (or pre-reset writers) from clobbering a newer snapshot on disk.
+        if epoch < cursor.epoch
+            || (epoch == cursor.epoch
+                && cursor.session_id == snap.session_id
+                && (snap.rev < cursor.rev || (snap.rev == cursor.rev && snap.seq < cursor.seq)))
+        {
+            return Ok(());
+        }
         let bytes = serde_json::to_vec(snap).context("serializing canonical session")?;
         write_confined_atomic(&self.session_dir, SESSION_FILE, &bytes, 0o600)
-            .context("persisting canonical session atomically")
+            .context("persisting canonical session atomically")?;
+        cursor.epoch = epoch;
+        cursor.session_id = snap.session_id.clone();
+        cursor.rev = snap.rev;
+        cursor.seq = snap.seq;
+        Ok(())
+    }
+
+    fn persist_best_effort(&self, snap: &CanonicalSessionSnapshot, epoch: u64, op: &str) {
+        if let Err(err) = self.persist_snapshot(snap, epoch) {
+            eprintln!("warn: canonical session persist failed during {op}: {err:#}");
+        }
     }
 
     fn trim_turns(turns: &mut Vec<CanonicalTurn>) {
@@ -395,8 +445,9 @@ impl CanonicalSessionStore {
         source: &str,
     ) {
         let ts = now_ms();
-        let (snap_to_persist, events) = {
+        let (snap_to_persist, epoch, events) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let mut evs = Vec::with_capacity(2);
 
@@ -477,10 +528,10 @@ impl CanonicalSessionStore {
                     "rev": s.rev,
                 }),
             ));
-            (s.clone(), evs)
+            (s.clone(), epoch, evs)
         };
 
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "begin_turn");
         for ev in events {
             let _ = self.tx.send(ev);
         }
@@ -673,8 +724,9 @@ impl CanonicalSessionStore {
         } else {
             Some(truncate_chars(output_preview.trim(), MAX_TOOL_OUTPUT_PREVIEW_CHARS))
         };
-        let (snap_to_persist, ev) = {
+        let (snap_to_persist, epoch, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let Some(turn) = s
                 .turns
@@ -750,9 +802,9 @@ impl CanonicalSessionStore {
                     "tool": finished_tool,
                 }),
             );
-            (s.clone(), ev)
+            (s.clone(), epoch, ev)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "record_tool_finished");
         let _ = self.tx.send(ev);
     }
 
@@ -773,8 +825,9 @@ impl CanonicalSessionStore {
         } else {
             Some(truncate_chars(task, 140))
         };
-        let (snap_to_persist, ev) = {
+        let (snap_to_persist, epoch, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let Some(turn) = s
                 .turns
@@ -817,9 +870,9 @@ impl CanonicalSessionStore {
                     "child": child_snap,
                 }),
             );
-            (s.clone(), ev)
+            (s.clone(), epoch, ev)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "record_child_started");
         let _ = self.tx.send(ev);
     }
 
@@ -964,8 +1017,9 @@ impl CanonicalSessionStore {
         } else {
             Some(truncate_chars(output_preview.trim(), MAX_TOOL_OUTPUT_PREVIEW_CHARS))
         };
-        let (snap_to_persist, ev) = {
+        let (snap_to_persist, epoch, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let Some(turn) = s
                 .turns
@@ -1028,9 +1082,9 @@ impl CanonicalSessionStore {
                     "call": call_rec,
                 }),
             );
-            (s.clone(), ev)
+            (s.clone(), epoch, ev)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "record_child_tool_finished");
         let _ = self.tx.send(ev);
     }
 
@@ -1052,8 +1106,9 @@ impl CanonicalSessionStore {
         } else {
             Some(truncate_chars(summary.trim(), 2048))
         };
-        let (snap_to_persist, ev) = {
+        let (snap_to_persist, epoch, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let Some(turn) = s
                 .turns
@@ -1091,9 +1146,9 @@ impl CanonicalSessionStore {
                     "child": child_snap,
                 }),
             );
-            (s.clone(), ev)
+            (s.clone(), epoch, ev)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "record_child_finished");
         let _ = self.tx.send(ev);
     }
 
@@ -1106,8 +1161,9 @@ impl CanonicalSessionStore {
         detail: Option<String>,
     ) {
         let ts = now_ms();
-        let (snap_to_persist, ev) = {
+        let (snap_to_persist, epoch, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let Some(turn) = s
                 .turns
@@ -1148,9 +1204,9 @@ impl CanonicalSessionStore {
                     "child": child,
                 }),
             );
-            (s.clone(), ev)
+            (s.clone(), epoch, ev)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "record_child_update");
         let _ = self.tx.send(ev);
     }
 
@@ -1164,8 +1220,9 @@ impl CanonicalSessionStore {
         error: Option<&str>,
     ) {
         let ts = now_ms();
-        let (snap_to_persist, ev) = {
+        let (snap_to_persist, epoch, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let Some(turn) = s
                 .turns
@@ -1212,17 +1269,18 @@ impl CanonicalSessionStore {
                     "rev": s.rev,
                 }),
             );
-            (s.clone(), ev)
+            (s.clone(), epoch, ev)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "finish_turn_done");
         let _ = self.tx.send(ev);
     }
 
     /// Mark an active turn stopped (idempotent). Returns `Some(turn_id)` if a turn transitioned to stopped.
     pub fn finish_turn_stopped(&self, turn_id: Option<&str>) -> Option<String> {
         let ts = now_ms();
-        let (snap_to_persist, ev, stopped_tid) = {
+        let (snap_to_persist, epoch, ev, stopped_tid) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = guard.epoch;
             let s = &mut guard.snapshot;
             let target_tid = turn_id
                 .map(str::to_string)
@@ -1284,16 +1342,20 @@ impl CanonicalSessionStore {
                     "rev": s.rev,
                 }),
             );
-            (s.clone(), ev, target_tid)
+            (s.clone(), epoch, ev, target_tid)
         };
-        let _ = self.persist_snapshot(&snap_to_persist);
+        self.persist_best_effort(&snap_to_persist, epoch, "finish_turn_stopped");
         let _ = self.tx.send(ev);
         Some(stopped_tid)
     }
 
-    /// Start a clean new canonical session (`/new`), persist atomically, and broadcast `session.reset`.
-    pub fn reset(&self) -> CanonicalSessionSnapshot {
+    /// Start a clean new canonical session (`/new`), persist atomically BEFORE committing memory,
+    /// and broadcast `session.reset`. Returns `Err` without mutating in-memory state if disk write fails.
+    pub fn reset(&self) -> Result<CanonicalSessionSnapshot> {
         let ts = now_ms();
+        // Serialize disk persistence with any in-flight writers so a stale write cannot win the race,
+        // and verify durable atomic persistence BEFORE swapping in-memory state or broadcasting reset.
+        let mut cursor = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (next_snap, ev) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_seq = guard.snapshot.seq;
@@ -1306,12 +1368,21 @@ impl CanonicalSessionStore {
                 "turns": [],
             });
             let ev = Self::next_event(&mut fresh, "session.reset", ts, reset_payload);
+            let next_epoch = guard.epoch.saturating_add(1);
+            let bytes = serde_json::to_vec(&fresh).context("serializing reset canonical session")?;
+            write_confined_atomic(&self.session_dir, SESSION_FILE, &bytes, 0o600)
+                .context("persisting reset canonical session atomically")?;
+            cursor.epoch = next_epoch;
+            cursor.session_id = fresh.session_id.clone();
+            cursor.rev = fresh.rev;
+            cursor.seq = fresh.seq;
+            guard.epoch = next_epoch;
             guard.snapshot = fresh.clone();
             (fresh, ev)
         };
-        let _ = self.persist_snapshot(&next_snap);
+        drop(cursor);
         let _ = self.tx.send(ev);
-        next_snap
+        Ok(next_snap)
     }
 }
 
@@ -1367,13 +1438,53 @@ mod tests {
         assert_eq!(snap.turns[3].status, "stopped");
 
         // Reset creates a fresh session ID and empty persisted turns.
-        let after_reset = reopened.reset();
+        let after_reset = reopened.reset().unwrap();
         assert_ne!(after_reset.session_id, orig_sid);
         assert!(after_reset.turns.is_empty());
 
         let reopened2 = CanonicalSessionStore::open(dir.clone()).unwrap();
         assert_eq!(reopened2.snapshot().session_id, after_reset.session_id);
         assert!(reopened2.snapshot().turns.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_session_next_turn_seq_hint_and_reset_fail_closed_on_disk_error() {
+        let dir = temp_runtime("reset-fail");
+        let store = CanonicalSessionStore::open(dir.clone()).unwrap();
+        store.begin_turn("alex-cmd-boot1-7", "r-7", "hello", "alex", "web");
+        store.finish_turn_done("alex-cmd-boot1-7", "r-7", "world", "", "alex", None);
+
+        let reopened = CanonicalSessionStore::open(dir.clone()).unwrap();
+        assert!(reopened.next_turn_seq_hint() >= 8);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let session_dir = dir.join(SESSION_SUBDIR);
+            let orig_sid = reopened.snapshot().session_id;
+            let (_, mut rx) = reopened.subscribe_with_snapshot();
+            std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let res = reopened.reset();
+            std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(res.is_err(), "reset must fail when canonical.json cannot be persisted");
+            assert_eq!(
+                reopened.snapshot().session_id,
+                orig_sid,
+                "failed reset must NOT mutate in-memory session_id"
+            );
+            assert_eq!(
+                reopened.snapshot().turns.len(),
+                2,
+                "failed reset must NOT discard in-memory turns"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "failed reset must NOT broadcast a fake session.reset event"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1395,7 +1506,7 @@ mod tests {
         store.append_reasoning("t-live", "r-live", "thinking");
         store.append_delta("t-live", "r-live", "All good!");
         store.finish_turn_done("t-live", "r-live", "All good!", "thinking", "alex", None);
-        let reset_snap = store.reset();
+        let reset_snap = store.reset().unwrap();
 
         let expected = [
             "turn.user",
