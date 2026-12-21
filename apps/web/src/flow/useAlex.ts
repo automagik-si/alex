@@ -1,3 +1,4 @@
+import { modelNotice } from '../lib/modelAccess';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { JsonPatch, Spec } from '@json-render/core';
 import type { WizardOutcome } from '../components/ConnectWizard';
@@ -149,6 +150,8 @@ export interface AlexTurn {
   /** Shimmering line shown until Alex has something to say. */
   wait: string | null;
   prose: string;
+  /** The daemon is up but has no model credentials; render a status notice, not prose. */
+  modelAccessMissing?: boolean;
   /** Only complete spoken sentences are safe as context after a voice interruption. */
   spokenPrefix?: string;
   typing: boolean;
@@ -172,6 +175,25 @@ export type Turn = UserTurn | AlexTurn;
 /** Returns true when user input is an explicit `/new` (or `/reset`) session command. */
 export function isResetSessionCommand(text: string): boolean {
   return /^\/(?:new|reset)(?:\s|$)/i.test(text.trim());
+}
+
+/**
+ * Strip previously synced or server-originated canonical turns before applying an
+ * authoritative `session.snapshot` (including an empty snapshot after a remote `/new`),
+ * while preserving purely local turns (e.g. onboarding greeting cards).
+ */
+export function stripStaleCanonicalTurns(
+  prev: Turn[],
+  nextCanonicalIds: ReadonlySet<string>,
+  prevCanonicalIds: ReadonlySet<string>,
+): Turn[] {
+  return prev.filter((t) => {
+    if (nextCanonicalIds.has(t.id)) return false;
+    if (prevCanonicalIds.has(t.id)) return false;
+    if (t.role === 'alex' && t.canonicalTurnId) return false;
+    if (t.id.startsWith('user-alex-cmd-') || t.id.startsWith('alex-alex-cmd-')) return false;
+    return true;
+  });
 }
 /** One applied patch, serialized at the moment it was applied. */
 export interface WireLine { n: number; op: string; path: string; value?: string }
@@ -491,9 +513,9 @@ function spottedNote(found: SshFound | null, connected: SourceId[]): string {
 
 function guidance(err: unknown, purpose: PurposeId | null, originChosen: boolean, stepTwo: StepTwo): string {
   const kind = err instanceof RuntimeError ? err.kind : 'unreachable';
+  if (kind === 'refused') return 'O servidor recusou a mensagem. Confira a conexão com o Alex antes de tentar novamente.';
   const why =
     kind === 'unreachable' ? 'Não estou conseguindo alcançar meu motor daqui agora, então estou respondendo da memória local.'
-    : kind === 'refused' ? 'Meu motor está no ar, mas ainda não há um modelo configurado para pensar, então estou respondendo da memória local.'
     : 'Meu motor respondeu vazio, então estou respondendo da memória local.';
   const next =
     stepTwo === 'done' ? 'A Etapa II já foi concluída; Observação e Guardião é o próximo passo quando você quiser.'
@@ -778,6 +800,8 @@ export function useAlex(
   const canonicalStreams = useRef<
     Map<string, { mixed: MixedResponseStream; channel: SpecChannel; consumed: number; flushed: boolean }>
   >(new Map());
+  const canonicalSessionIdRef = useRef<string | null>(null);
+  const canonicalTurnIdsRef = useRef<Set<string>>(new Set());
 
   const materializeCanonicalTurn = useCallback(
     (ct: CanonicalTurn, existingLocal?: Turn): Turn => {
@@ -871,25 +895,29 @@ export function useAlex(
 
   const applyCanonicalSnapshotToUi = useCallback(
     (snap: CanonicalSessionSnapshot) => {
-      if (snap.turns.length === 0) {
-        counters.current.busy = false;
-        setPresence(READY);
-        return;
+      const prevSid = canonicalSessionIdRef.current;
+      const sessionChanged = prevSid !== null && prevSid !== snap.session_id;
+      canonicalSessionIdRef.current = snap.session_id;
+
+      if (sessionChanged || snap.turns.length === 0) {
+        canonicalStreams.current.clear();
       }
+
       setTurns((prev) => {
         const byId = new Map(prev.map((t) => [t.id, t]));
         const canonicalIds = new Set(snap.turns.map((ct) => ct.id));
-        const localOnly = prev.filter((t) => {
-          if (canonicalIds.has(t.id)) return false;
-          if (t.role === 'alex' && t.canonicalTurnId) return false;
-          if (t.id.startsWith('user-alex-cmd-') || t.id.startsWith('alex-alex-cmd-')) return false;
-          return true;
-        });
+        const localOnly = stripStaleCanonicalTurns(prev, canonicalIds, canonicalTurnIdsRef.current);
+        canonicalTurnIdsRef.current = canonicalIds;
         const mergedCanonical = snap.turns.map((ct) => materializeCanonicalTurn(ct, byId.get(ct.id)));
         const next = [...localOnly, ...mergedCanonical];
         live.current.turns = next;
         return next;
       });
+      if (snap.turns.length === 0) {
+        counters.current.busy = false;
+        setPresence(READY);
+        return;
+      }
       counters.current.busy = snap.busy;
       if (snap.busy) {
         const active = [...snap.turns].reverse().find((t) => t.role === 'alex' && t.status === 'streaming');
@@ -925,6 +953,8 @@ export function useAlex(
           live.current.notes.clear();
           channels.current.clear();
           canonicalStreams.current.clear();
+          canonicalTurnIdsRef.current.clear();
+          canonicalSessionIdRef.current = nextSnap.session_id;
           counters.current.busy = false;
           counters.current.turn = 0;
           counters.current.wire = 0;
@@ -1227,10 +1257,13 @@ export function useAlex(
       const snap = buildSnapshot();
       writeCachedSession(snap);
       if (live.current.identityBridge?.authReady === false) return;
+      // A reply that lands after Start over belongs to the discarded session.
+      const reset = counters.current.reset;
       void saveServerSession(snap, {
         keepalive,
         csrfToken: live.current.identityBridge?.csrfToken,
       }).then((res) => {
+        if (reset !== counters.current.reset) return;
         if (res.ok && res.session) {
           sessionMeta.current.sessionId = res.session.sessionId;
           sessionMeta.current.rev = Math.max(sessionMeta.current.rev, res.session.rev);
@@ -1360,7 +1393,7 @@ export function useAlex(
     reply: string,
     messages: ChatMessage[],
     fallbackText?: string,
-  ): Promise<{ hasSpec: boolean }> => {
+  ): Promise<{ hasSpec: boolean; modelAccessMissing?: boolean }> => {
     let streaming = false;
     let consumed = 0;
     let specChannel: SpecChannel | null = null;
@@ -1480,6 +1513,10 @@ export function useAlex(
     } catch (err) {
       pacer.cancel();
       if (err === CANCELLED || !run.alive()) throw CANCELLED;
+      if (err instanceof RuntimeError && err.kind === 'modelAccess') {
+        patch(reply, { wait: null, prose: '', typing: false, drawing: false, modelAccessMissing: true, meta: [] });
+        return { hasSpec: false, modelAccessMissing: true };
+      }
       patch(reply, { prose: '', typing: false, drawing: false });
       const { purpose: p, originChosen, stepTwo } = live.current;
       await say(run, reply, fallbackText ?? guidance(err, p, originChosen, stepTwo));
@@ -1493,6 +1530,7 @@ export function useAlex(
 
   const history = (): ChatMessage[] =>
     live.current.turns
+      .filter(t => t.role === 'user' || !modelNotice(t))
       .map((t): ChatMessage => (t.role === 'user' ? { role: 'user', content: t.text } : { role: 'assistant', content: t.spokenPrefix ?? t.prose }))
       .filter((m) => m.content)
       .slice(-HISTORY_LIMIT);
@@ -1815,11 +1853,12 @@ export function useAlex(
         return;
       }
       const reply = alexTurn(chosen.thinking);
-      await answer(run, reply, [
+      const answered = await answer(run, reply, [
         { role: 'system', content: `${live.current.identitySoul || SYSTEM_NOTE} ${purposeNote(chosen.label)}` },
         ...past,
         { role: 'user', content: `Quero que você atue como ${chosen.label.toLowerCase()}.` },
       ]);
+      if (answered.modelAccessMissing) return;
       await draw(run, reply, explorePathsPatches());
     });
   };
@@ -2687,7 +2726,20 @@ export function useAlex(
           setPresence({ phase: 'thinking', label: 'Alcançando meu motor' });
           return;
         }
-        // Fallback cleanly to local /v1/chat/completions when canonical endpoint is unavailable (404/offline).
+        // Fallback cleanly to local /v1/chat/completions ONLY when the canonical endpoint is unsupported (404/405/501).
+        // Never silently retry over /v1/chat/completions on 401/403/5xx/network timeout (risk of double inference).
+        if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+          userTurn({ text: message });
+          const reply = alexTurn('Erro no envio');
+          patch(reply, {
+            wait: null,
+            prose: `Não consegui enviar sua mensagem para a sessão canônica (${res.error || `HTTP ${res.status}`}). Tente novamente.`,
+            typing: false,
+            meta: ['Erro no motor'],
+          });
+          setPresence(READY);
+          return;
+        }
       }
 
       userTurn({ text: message });
@@ -2979,6 +3031,7 @@ export function useAlex(
           ? stepPromptText(live.current.onboarding.activeStep, live.current.onboarding.draft.name)
           : undefined,
       );
+      if (answerResult.modelAccessMissing) return;
       const alreadyOfferedPurpose =
         live.current.purposeOffered ||
         past.length > 0 ||
@@ -3343,7 +3396,7 @@ export function useAlex(
     const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const t of live.current.turns.slice(-HISTORY_LIMIT)) {
       if (t.role === 'user' && t.text.trim()) out.push({ role: 'user', content: t.text.trim() });
-      else if (t.role === 'alex' && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
+      else if (t.role === 'alex' && !modelNotice(t) && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
     }
     return out;
   }, []);

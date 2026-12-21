@@ -354,11 +354,23 @@ async fn run_call(args: &[String]) -> Result<()> {
         shadow_block_hosts.as_deref(),
         shadow_block_paths.as_deref(),
     )?;
-    let guard = ToolExecutionGuard::new(ToolGuardConfig::from_env_and_flags(
-        no_idempotency,
-        idempotency_dir,
+    let is_fixture_call = fixture_example.is_some();
+    let mut guard_cfg = ToolGuardConfig::from_env_and_flags(
+        no_idempotency || is_fixture_call,
+        if is_fixture_call {
+            None
+        } else {
+            idempotency_dir
+        },
         idempotency_ttl_secs,
-    ));
+    )
+    .with_shadow_mode(shadow_policy.is_active());
+    if is_fixture_call {
+        // Offline `--fixture-example` calls must never read or persist live idempotency state.
+        guard_cfg.idempotency_enabled = false;
+        guard_cfg.store_dir = None;
+    }
+    let guard = ToolExecutionGuard::new(guard_cfg);
 
     let name = tool_name.context("call requires <TOOL>")?;
     let reg = ToolRegistry::load(&dir, locked)?;
@@ -514,17 +526,17 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
         shadow_block_hosts.as_deref(),
         shadow_block_paths.as_deref(),
     )?;
+    let is_shadow_mode = shadow_policy.is_active();
     let reg = Arc::new(RwLock::new(ToolRegistry::load(&dir, locked)?));
     let transport: Arc<dyn HttpTransport> = Arc::new(LiveHttpTransport::new_with_options(
         SecretResolver::default(),
         false,
         shadow_policy,
     )?);
-    let guard = Arc::new(ToolExecutionGuard::new(ToolGuardConfig::from_env_and_flags(
-        no_idempotency,
-        idempotency_dir,
-        idempotency_ttl_secs,
-    )));
+    let guard = Arc::new(ToolExecutionGuard::new(
+        ToolGuardConfig::from_env_and_flags(no_idempotency, idempotency_dir, idempotency_ttl_secs)
+            .with_shadow_mode(is_shadow_mode),
+    ));
 
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));

@@ -130,7 +130,7 @@ fn print_help() {
            alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
            alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) [--json]\n  \
            alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-           alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]\n  \
+           alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--expected-ancestor-seq N --expected-ancestor-head HEX] [--json]\n  \
            alex-dataguard serve-rpc [--dir PATH]\n\n\
          Config files (zero ceremony, project .alex/ overlays ~/.alex/):\n  \
            .alex/dataguard.toml        PII/secret shield & guard list\n  \
@@ -1277,7 +1277,7 @@ async fn run_pii(args: &[String]) -> Result<()> {
                  alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
                  alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
                  alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
-                 alex-dataguard pii audit-verify --store DIR (--pubkey-file PATH | --expected-signing-pks-hash HEX | --allow-self-attested-key) [--expected-seq N --expected-head HEX] [--json]\n  \
+                 alex-dataguard pii audit-verify --store DIR (--pubkey-file PATH | --expected-signing-pks-hash HEX | --allow-self-attested-key) [--expected-seq N --expected-head HEX] [--expected-ancestor-seq N --expected-ancestor-head HEX] [--json]\n  \
                  alex-dataguard pii rebaseline-hwm --store DIR --high-water-file EXTERNAL_PATH --reason TEXT (--key-file PATH | --passphrase-env VAR) [--json]\n  \
                  alex-dataguard pii serve-reveal --store DIR (--key-file EXTERNAL_PATH | --passphrase-env VAR) --high-water-file EXTERNAL_PATH [--bind 127.0.0.1:8443] (--tls-cert PEM --tls-key PEM [--tls-client-ca PEM] | --allow-insecure-loopback-http) [--enable-reveal-endpoint] [--rate-limit-max N] [--rate-limit-window SECS] [--max-tracked-clients N]"
             );
@@ -2119,6 +2119,8 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
     let mut allow_self_attested_key = false;
     let mut expected_seq: Option<u64> = None;
     let mut expected_head: Option<String> = None;
+    let mut expected_ancestor_seq: Option<u64> = None;
+    let mut expected_ancestor_head: Option<String> = None;
     let mut as_json = false;
 
     let mut i = 0;
@@ -2162,6 +2164,25 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
                         .clone(),
                 );
             }
+            "--expected-ancestor-seq" => {
+                i += 1;
+                expected_ancestor_seq = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--expected-ancestor-seq needs an integer"))?
+                        .parse()
+                        .context("--expected-ancestor-seq must be an integer")?,
+                );
+            }
+            "--expected-ancestor-head" => {
+                i += 1;
+                expected_ancestor_head = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            anyhow!("--expected-ancestor-head needs a SHA3-512 hex digest")
+                        })?
+                        .clone(),
+                );
+            }
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -2172,6 +2193,11 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
         (Some(seq), Some(hash)) => Some((seq, hash)),
         (None, None) => None,
         _ => bail!("--expected-seq and --expected-head must be provided together"),
+    };
+    let expected_ancestor = match (expected_ancestor_seq, expected_ancestor_head.as_deref()) {
+        (Some(seq), Some(hash)) => Some((seq, hash)),
+        (None, None) => None,
+        _ => bail!("--expected-ancestor-seq and --expected-ancestor-head must be provided together"),
     };
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
@@ -2213,10 +2239,11 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
         ),
     };
 
-    let mut report = pii_store::audit_verify_with_expected_head(
+    let mut report = pii_store::audit_verify_with_expected_anchors(
         &pii_store::receipts_file_path(&store_dir),
         &pk_b64,
         expected_anchor,
+        expected_ancestor,
     );
     report.key_trust = Some(key_trust.to_string());
     if as_json {
@@ -2476,6 +2503,8 @@ async fn run_pii_serve_reveal(args: &[String]) -> Result<()> {
     let svc = pii_store::PiiRevealService::new(store, high_water_file, endpoint)?;
     let server = reveal_http::RevealHttpServer::bind(&store_dir, svc, &transport_cfg).await?;
     let bound = server.local_addr()?;
+    // R7-7: Install SIGTERM/SIGINT handler BEFORE advertising readiness on stderr.
+    let shutdown = reveal_http::install_shutdown_signal();
     eprintln!(
         "alex-dataguard pii serve-reveal listening on {} (route={}, transport={}, enabled={})",
         bound,
@@ -2483,11 +2512,7 @@ async fn run_pii_serve_reveal(args: &[String]) -> Result<()> {
         server.tls_mode(),
         transport_cfg.endpoint.enabled,
     );
-    server
-        .serve_until(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    server.serve_until(shutdown).await
 }
 
 /// Newline-delimited JSON-RPC stdio server holding ephemeral in-RAM per-session vaults.
