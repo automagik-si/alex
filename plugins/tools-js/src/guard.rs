@@ -1293,7 +1293,7 @@ export default async function run(args, ctx) {{
         let idem_dir = dir.join("idem-store");
 
         // Write tool that catches SHADOW_NETWORK_WRITE_BLOCKED and returns a fallback Ok object!
-        write_attested_tool(
+        write_tool(
             &dir,
             "submit_with_fallback",
             &format!(
@@ -1452,7 +1452,7 @@ export default async function run(args, ctx) {{
         let dir = temp_test_dir("flock-deadline");
         let idem_dir = dir.join("idem-store");
 
-        write_attested_tool(
+        write_tool(
             &dir,
             "create_bounded",
             &format!(
@@ -1562,7 +1562,7 @@ export default async function run(args, ctx) {{
         let (port, _, posts, _, server) = spawn_counting_http_server(0, false).await;
         let dir = temp_test_dir("disk-resilience-and-gc");
 
-        write_attested_tool(
+        write_tool(
             &dir,
             "create_durable",
             &format!(
