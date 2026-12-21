@@ -5758,6 +5758,10 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
             voice_persona_prompt: None,
             voice_profile: Some(ConfinedVoiceProfile {
                 language: Some("pt-BR".into()),
