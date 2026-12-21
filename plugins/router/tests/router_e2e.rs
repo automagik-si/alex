@@ -582,7 +582,7 @@ async fn coding_verifier_cascade_and_math_maj3_escalation_e2e() {
 }
 
 fn primary_url_for_sec_check(rt: &AlexRouterRuntime) -> String {
-    rt.config.primary_engine.base_url.clone()
+    rt.config().primary_engine.base_url.clone()
 }
 
 #[test]
@@ -956,7 +956,10 @@ async fn fix_first_security_utf8_sse_inline_think_and_verifier_bounds() {
     );
     drop(seen);
 
-    // 3. Large (>128 KiB) verifier stdin write + immediate-exit child (no deadlock) & timeout bound.
+    // 3. Large (>128 KiB) verifier stdin write:
+    //    (a) Full stdin consumer completes cleanly with no deadlock (`local_attempts == 1`).
+    //    (b) Immediate-exit child (broken pipe / short write) does NOT deadlock AND fails
+    //        verification so broken verifiers cannot falsely pass (`local_attempts == 2`).
     let mut cfg_ver = RouterConfig::preset(
         "R3",
         primary_url,
@@ -969,7 +972,7 @@ async fn fix_first_security_utf8_sse_inline_think_and_verifier_bounds() {
     cfg_ver.cascade.code_verifier_cmd = Some(vec![
         "python3".into(),
         "-c".into(),
-        "import sys; sys.exit(0)".into(),
+        "import sys; data = sys.stdin.read(); sys.exit(0 if len(data) >= 160 * 1024 else 1)".into(),
     ]);
     let rt_ver = AlexRouterRuntime::new(cfg_ver.clone(), None, None, false).unwrap();
     let big_res = rt_ver
@@ -984,6 +987,29 @@ async fn fix_first_security_utf8_sse_inline_think_and_verifier_bounds() {
         .await
         .unwrap();
     assert_eq!(big_res.receipt.local_attempts, 1);
+
+    let mut cfg_broken_pipe = cfg_ver.clone();
+    cfg_broken_pipe.cascade.code_verifier_cmd = Some(vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys; sys.exit(0)".into(),
+    ]);
+    let rt_broken_pipe = AlexRouterRuntime::new(cfg_broken_pipe, None, None, false).unwrap();
+    let bp_res = rt_broken_pipe
+        .route_chat_completion(
+            json!({
+                "messages": [{"role": "user", "content": "Implement `def solve():` for pytest BIG_VERIFIER_OUT"}]
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bp_res.receipt.local_attempts, 2,
+        "broken-pipe short stdin write must fail verifier pass and trigger retry"
+    );
 
     // Hanging verifier MUST time out cleanly inside verifier_timeout_secs (1s) instead of hanging!
     let mut cfg_hang = cfg_ver;
@@ -1015,4 +1041,742 @@ async fn fix_first_security_utf8_sse_inline_think_and_verifier_bounds() {
 
     router_task.abort();
     srv_handle.abort();
+}
+
+fn parse_sse_data_events(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter_map(|line| line.strip_prefix("data:").map(|d| d.trim().to_string()))
+        .filter(|d| !d.is_empty())
+        .collect()
+}
+
+#[tokio::test]
+async fn sse_stream_includes_tool_call_index_created_timestamp_and_separate_usage_chunk() {
+    let (primary_url, _, srv_handle) = spawn_mock_engine(|_idx, _req| {
+        MockResponse::SseChunks(vec![
+            json!({
+                "id": "chatcmpl-tc-1",
+                "created": 1730000123u64,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "call_a", "type": "function", "function": {"name": "get_", "arguments": "{\"k\":"}},
+                            {"index": 1, "id": "call_b", "type": "function", "function": {"name": "add", "arguments": "[1,"}}
+                        ]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            })
+            .to_string(),
+            json!({
+                "id": "chatcmpl-tc-1",
+                "created": 1730000123u64,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"name": "weather", "arguments": "\"nyc\"}"}},
+                            {"index": 1, "function": {"arguments": "2]"}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+            .to_string(),
+            json!({
+                "id": "chatcmpl-tc-1",
+                "created": 1730000123u64,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 55,
+                    "completion_tokens": 19,
+                    "total_tokens": 74,
+                    "prompt_tokens_details": { "cached_tokens": 40 }
+                }
+            })
+            .to_string(),
+            "[DONE]".into(),
+        ])
+    })
+    .await;
+
+    let cfg = RouterConfig::preset(
+        "R2",
+        primary_url,
+        "qwen4-35b-a3b-nvfp4".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = Arc::new(AlexRouterRuntime::new(cfg, None, None, false).unwrap());
+    let server = RouterHttpServer::bind("127.0.0.1:0", Arc::clone(&runtime))
+        .await
+        .unwrap();
+    let router_addr = server.local_addr();
+    let router_task = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. stream: true WITHOUT stream_options.include_usage -> 2 chunks + [DONE], NO usage field,
+    //    `created` on every chunk, and `index` on every delta.tool_calls[i].
+    let resp_no_usage = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "messages": [{"role": "user", "content": "Weather in NYC and add 1+2."}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_no_usage.status(), 200);
+    let events = parse_sse_data_events(&resp_no_usage.text().await.unwrap());
+    assert_eq!(events.len(), 3, "expected 2 chunks + [DONE], got: {events:?}");
+    assert_eq!(events[2], "[DONE]");
+
+    let c1: Value = serde_json::from_str(&events[0]).unwrap();
+    let c2: Value = serde_json::from_str(&events[1]).unwrap();
+    assert_eq!(c1["created"], json!(1730000123u64));
+    assert_eq!(c2["created"], json!(1730000123u64));
+    assert!(c1.get("usage").is_none(), "chunk1 must not include usage");
+    assert!(
+        c2.get("usage").is_none(),
+        "chunk2 must not include usage when stream_options.include_usage is absent"
+    );
+    assert_eq!(c2["choices"][0]["finish_reason"], json!("tool_calls"));
+    assert!(c2.get("alex_receipt").is_some());
+
+    let tcs = c1["choices"][0]["delta"]["tool_calls"].as_array().unwrap();
+    assert_eq!(tcs.len(), 2);
+    assert_eq!(tcs[0]["index"], json!(0));
+    assert_eq!(tcs[0]["id"], json!("call_a"));
+    assert_eq!(tcs[0]["function"]["name"], json!("get_weather"));
+    assert_eq!(tcs[0]["function"]["arguments"], json!("{\"k\":\"nyc\"}"));
+    assert_eq!(tcs[1]["index"], json!(1));
+    assert_eq!(tcs[1]["id"], json!("call_b"));
+    assert_eq!(tcs[1]["function"]["name"], json!("add"));
+    assert_eq!(tcs[1]["function"]["arguments"], json!("[1,2]"));
+
+    // 2. stream: true WITH stream_options.include_usage: true -> separate final usage chunk
+    //    with `choices: []`, `created`, and `usage` right before `[DONE]`.
+    let resp_with_usage = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "messages": [{"role": "user", "content": "Weather in NYC and add 1+2."}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_with_usage.status(), 200);
+    let events_u = parse_sse_data_events(&resp_with_usage.text().await.unwrap());
+    assert_eq!(
+        events_u.len(),
+        4,
+        "expected 2 completion chunks + 1 usage chunk + [DONE], got: {events_u:?}"
+    );
+    assert_eq!(events_u[3], "[DONE]");
+
+    let u1: Value = serde_json::from_str(&events_u[0]).unwrap();
+    let u2: Value = serde_json::from_str(&events_u[1]).unwrap();
+    let u3: Value = serde_json::from_str(&events_u[2]).unwrap();
+    assert_eq!(u1["created"], json!(1730000123u64));
+    assert_eq!(u2["created"], json!(1730000123u64));
+    assert_eq!(u3["created"], json!(1730000123u64));
+    assert!(u1.get("usage").is_none());
+    assert!(u2.get("usage").is_none());
+    assert_eq!(u3["object"], json!("chat.completion.chunk"));
+    assert_eq!(u3["choices"], json!([]));
+    assert_eq!(u3["usage"]["prompt_tokens"], json!(55));
+    assert_eq!(u3["usage"]["completion_tokens"], json!(19));
+    assert_eq!(u3["usage"]["total_tokens"], json!(74));
+
+    router_task.abort();
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn downstream_write_timeout_releases_permit_and_bounds_503_overload() {
+    let huge_payload = "Z".repeat(16 * 1024 * 1024);
+    let (primary_url, _, srv_handle) = spawn_mock_engine(move |_idx, req| {
+        let last = req["messages"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        let text = if last.contains("STALL_HUGE") {
+            huge_payload.clone()
+        } else {
+            "FAST_OK".to_string()
+        };
+        MockResponse::Json(json!({
+            "id": "chatcmpl-wt",
+            "object": "chat.completion",
+            "created": 1730000500u64,
+            "model": "qwen4-35b-a3b-nvfp4",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": text },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        }))
+    })
+    .await;
+
+    let cfg = RouterConfig::preset(
+        "R2",
+        primary_url,
+        "qwen4-35b-a3b-nvfp4".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let runtime = Arc::new(AlexRouterRuntime::new(cfg, None, None, false).unwrap());
+    let server = RouterHttpServer::bind("127.0.0.1:0", Arc::clone(&runtime))
+        .await
+        .unwrap()
+        .with_max_concurrent_conns(1)
+        .with_write_timeout(std::time::Duration::from_millis(200));
+    let router_addr = server.local_addr();
+    let router_task = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    // 1. Open stalled client socket #1, send complete request for 16 MiB body, and NEVER read!
+    let t0 = std::time::Instant::now();
+    let mut stalled_sock = tokio::net::TcpStream::connect(router_addr).await.unwrap();
+    let req_body = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": "STALL_HUGE"}]
+    }))
+    .unwrap();
+    let raw_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        req_body.len()
+    );
+    stalled_sock.write_all(raw_req.as_bytes()).await.unwrap();
+    stalled_sock.write_all(&req_body).await.unwrap();
+    stalled_sock.flush().await.unwrap();
+
+    // Give server a moment to acquire the sole permit and start writing the 16 MiB response.
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    // 2. While stalled client holds the permit, a concurrent request receives 503 overload cleanly.
+    let mut overload_sock = tokio::net::TcpStream::connect(router_addr).await.unwrap();
+    let _ = overload_sock
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await;
+    let mut overload_buf = Vec::new();
+    overload_sock.read_to_end(&mut overload_buf).await.unwrap();
+    let overload_str = String::from_utf8_lossy(&overload_buf);
+    assert!(
+        overload_str.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "concurrent request while sole permit is occupied must receive 503, got: {overload_str}"
+    );
+    assert!(overload_str.contains("server_overload"));
+
+    // 3. Even though `stalled_sock` is STILL OPEN and never read from, the 200ms write timeout
+    //    must terminate the stalled write and release the permit promptly!
+    let http = reqwest::Client::new();
+    let mut recovered = false;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut probe_sock = tokio::net::TcpStream::connect(router_addr).await.unwrap();
+        let _ = probe_sock
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut probe_buf = Vec::new();
+        probe_sock.read_to_end(&mut probe_buf).await.unwrap();
+        if String::from_utf8_lossy(&probe_buf).starts_with("HTTP/1.1 200 OK") {
+            let fast_resp = http
+                .post(format!("http://{router_addr}/v1/chat/completions"))
+                .json(&json!({ "messages": [{"role": "user", "content": "FAST"}] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(fast_resp.status(), 200);
+            let body: Value = fast_resp.json().await.unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], json!("FAST_OK"));
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "stalled client write must time out and release MAX_CONCURRENT_HTTP_CONNS permit"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "write timeout recovery took too long: {:?}",
+        t0.elapsed()
+    );
+    drop(stalled_sock);
+
+    router_task.abort();
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn upstream_sse_robustness_bounds_eof_choices_n_and_usage_distinction() {
+    let (primary_url, _, srv_handle) = spawn_mock_engine(|_idx, req| {
+        let last = req["messages"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        let thinking = req["chat_template_kwargs"]["enable_thinking"]
+            .as_bool()
+            .unwrap_or(true);
+
+        if last.contains("HUGE_TC_INDEX") {
+            return MockResponse::SseChunks(vec![
+                json!({
+                    "id": "chatcmpl-huge-tc",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 999_999_999u64,
+                                "id": "call_oom",
+                                "function": { "name": "boom", "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+                .to_string(),
+                "[DONE]".into(),
+            ]);
+        }
+
+        if last.contains("UNMARKED_EOF") {
+            // Sends partial delta with finish_reason: null and drops connection (no [DONE]).
+            return MockResponse::SseChunks(vec![
+                json!({
+                    "id": "chatcmpl-trunc",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "truncated mid-sentence" },
+                        "finish_reason": Value::Null
+                    }]
+                })
+                .to_string(),
+            ]);
+        }
+
+        if last.contains("EMPTY_EOF") {
+            return MockResponse::SseChunks(vec![]);
+        }
+
+        if last.contains("FINISH_WITHOUT_DONE") {
+            return MockResponse::SseChunks(vec![
+                json!({
+                    "id": "chatcmpl-fin-only",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "complete without done" },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string(),
+            ]);
+        }
+
+        if last.contains("MULTI_CHOICE_SSE") {
+            return MockResponse::SseChunks(vec![
+                json!({
+                    "id": "chatcmpl-multi",
+                    "choices": [{
+                        "index": 1,
+                        "delta": { "content": "alt-A-" },
+                        "finish_reason": Value::Null
+                    }]
+                })
+                .to_string(),
+                json!({
+                    "id": "chatcmpl-multi",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "main-A-" },
+                        "finish_reason": Value::Null
+                    }]
+                })
+                .to_string(),
+                json!({
+                    "id": "chatcmpl-multi",
+                    "choices": [
+                        { "index": 1, "delta": { "content": "alt-B" }, "finish_reason": "stop" },
+                        { "index": 0, "delta": { "content": "main-B" }, "finish_reason": "stop" }
+                    ]
+                })
+                .to_string(),
+                "[DONE]".into(),
+            ]);
+        }
+
+        if last.contains("MEASURED_ZERO_USAGE") {
+            return MockResponse::SseChunks(vec![
+                json!({
+                    "id": "chatcmpl-zero",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "Measured zero token payload" },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string(),
+                json!({
+                    "id": "chatcmpl-zero",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0
+                    }
+                })
+                .to_string(),
+                "[DONE]".into(),
+            ]);
+        }
+
+        if !thinking && last.contains("Provide your concise final answer") {
+            return MockResponse::Json(json!({
+                "id": "chatcmpl-spin-fin",
+                "object": "chat.completion",
+                "model": "qwen4-35b-a3b-nvfp4",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "Finalized 7" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 110, "completion_tokens": 8, "total_tokens": 118 }
+            }));
+        }
+
+        if last.contains("SPIN_NO_USAGE") {
+            let loop_unit = "Wait let me recheck modulo 13 arithmetic for k=7 again because maybe I miscounted the remainder step when dividing by 13. ";
+            let mut chunks = Vec::new();
+            for _ in 0..20 {
+                chunks.push(
+                    json!({
+                        "id": "chatcmpl-spin",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "reasoning_content": loop_unit },
+                            "finish_reason": Value::Null
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            chunks.push("[DONE]".into());
+            return MockResponse::SseChunks(chunks);
+        }
+
+        MockResponse::Json(json!({
+            "id": "chatcmpl-default",
+            "object": "chat.completion",
+            "model": "qwen4-35b-a3b-nvfp4",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "ok" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6 }
+        }))
+    })
+    .await;
+
+    let mut cfg = RouterConfig::preset(
+        "R2",
+        primary_url.clone(),
+        "qwen4-35b-a3b-nvfp4".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    cfg.spin_loop.window_chars = 120;
+    cfg.spin_loop.min_think_chars = 240;
+    cfg.spin_loop.consecutive_hits = 2;
+
+    let runtime = Arc::new(AlexRouterRuntime::new(cfg.clone(), None, None, false).unwrap());
+    let server = RouterHttpServer::bind("127.0.0.1:0", Arc::clone(&runtime))
+        .await
+        .unwrap();
+    let router_addr = server.local_addr();
+    let router_task = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+    let http = reqwest::Client::new();
+
+    // 3a. Out-of-bounds tool_calls[].index rejected fail-closed (no OOM).
+    let tc_err = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({"messages": [{"role": "user", "content": "HUGE_TC_INDEX"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tc_err.status(), 502);
+    let tc_body: Value = tc_err.json().await.unwrap();
+    assert!(
+        tc_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds maximum"),
+        "unexpected error: {tc_body}"
+    );
+
+    // 3b. Unmarked upstream EOF (partial & empty) rejected; explicit finish_reason accepted.
+    for marker in ["UNMARKED_EOF", "EMPTY_EOF"] {
+        let eof_resp = http
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .json(&json!({"messages": [{"role": "user", "content": marker}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(eof_resp.status(), 502, "{marker} must fail as upstream error");
+        let eof_body: Value = eof_resp.json().await.unwrap();
+        assert!(
+            eof_body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("EOF without finish_reason or [DONE]"),
+            "unexpected EOF error for {marker}: {eof_body}"
+        );
+    }
+    let fin_only = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({"messages": [{"role": "user", "content": "FINISH_WITHOUT_DONE"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fin_only.status(), 200);
+    let fin_body: Value = fin_only.json().await.unwrap();
+    assert_eq!(
+        fin_body["choices"][0]["message"]["content"],
+        json!("complete without done")
+    );
+
+    // 3c. Request n > 1 and n == 0 rejected with 400; interleaved choice.index SSE stays separated.
+    for bad_n in [json!(2), json!(0), json!("2")] {
+        let bad_n_resp = http
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .json(&json!({
+                "n": bad_n,
+                "messages": [{"role": "user", "content": "hello"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_n_resp.status(), 400, "n={bad_n} must return 400");
+    }
+    assert!(
+        runtime
+            .route_chat_completion(
+                json!({"n": 2, "messages": [{"role": "user", "content": "hello"}]}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    let multi_resp = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({"messages": [{"role": "user", "content": "MULTI_CHOICE_SSE"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_resp.status(), 200);
+    let multi_body: Value = multi_resp.json().await.unwrap();
+    assert_eq!(multi_body["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(multi_body["choices"][0]["index"], json!(0));
+    assert_eq!(multi_body["choices"][0]["message"]["content"], json!("main-A-main-B"));
+    assert_eq!(multi_body["choices"][1]["index"], json!(1));
+    assert_eq!(multi_body["choices"][1]["message"]["content"], json!("alt-A-alt-B"));
+
+    // 3d. Measured 0 tokens vs missing first-pass usage on spin-loop cut.
+    let zero_done = runtime
+        .route_chat_completion(
+            json!({"messages": [{"role": "user", "content": "MEASURED_ZERO_USAGE"}]}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_done.receipt.prompt_tokens, 0);
+    assert_eq!(zero_done.receipt.completion_tokens, 0);
+    assert!(!zero_done.receipt.usage_incomplete);
+    assert!(!zero_done.receipt.first_pass_usage_missing);
+    assert!(!zero_done.receipt.usage_estimated);
+    assert!(zero_done.response_json["usage"].get("usage_incomplete").is_none());
+    assert!(zero_done.response_json["usage"].get("first_pass_usage_missing").is_none());
+
+    // Spin-loop cut (`cut_and_finalize`): pass 1 aborted before upstream sent usage!
+    let spin_fin_done = runtime
+        .route_chat_completion(
+            json!({"messages": [{"role": "user", "content": "Find modulo 13. SPIN_NO_USAGE"}]}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(spin_fin_done.receipt.spin_loop_cut);
+    assert!(spin_fin_done.receipt.usage_incomplete);
+    assert!(spin_fin_done.receipt.first_pass_usage_missing);
+    assert!(spin_fin_done.receipt.usage_estimated);
+    assert_eq!(
+        spin_fin_done.response_json["usage"]["first_pass_usage_missing"],
+        json!(true)
+    );
+    assert_eq!(
+        spin_fin_done.response_json["usage"]["usage_incomplete"],
+        json!(true)
+    );
+
+    // Spin-loop cut (`abort_only`): missing usage distinguished cleanly from measured 0 tokens!
+    let mut cfg_abort = cfg;
+    cfg_abort.spin_loop.action = "abort_only".into();
+    let rt_abort = AlexRouterRuntime::new(cfg_abort, None, None, false).unwrap();
+    let spin_abort_done = rt_abort
+        .route_chat_completion(
+            json!({"messages": [{"role": "user", "content": "Find modulo 13. SPIN_NO_USAGE"}]}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(spin_abort_done.receipt.spin_loop_cut);
+    assert_eq!(spin_abort_done.receipt.prompt_tokens, 0);
+    assert!(spin_abort_done.receipt.usage_incomplete);
+    assert!(spin_abort_done.receipt.first_pass_usage_missing);
+    assert!(spin_abort_done.receipt.usage_estimated);
+    assert_eq!(
+        spin_abort_done.response_json["usage"]["first_pass_usage_missing"],
+        json!(true)
+    );
+
+    router_task.abort();
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn rolling_escalation_cap_and_readonly_runtime_accessors_e2e() {
+    let (primary_url, _, primary_srv) = spawn_mock_engine(|_idx, req| {
+        let seed = req.get("seed").and_then(Value::as_u64).unwrap_or(1);
+        MockResponse::Json(json!({
+            "id": "chatcmpl-p",
+            "object": "chat.completion",
+            "model": "qwen4-35b-a3b-nvfp4",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": format!("\\boxed{{{}}}", seed * 100) },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25 }
+        }))
+    })
+    .await;
+
+    let (heavy_url, heavy_captured, heavy_srv) = spawn_mock_engine(|_idx, _req| {
+        MockResponse::Json(json!({
+            "id": "chatcmpl-h",
+            "object": "chat.completion",
+            "model": "heavy-open-weight",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "\\boxed{42}" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35 }
+        }))
+    })
+    .await;
+
+    // 1. 0.0% cap blocks heavy escalation immediately; read-only accessors match frozen SHA-256.
+    let mut cfg_zero = RouterConfig::preset(
+        "R3",
+        primary_url.clone(),
+        "qwen4-35b-a3b-nvfp4".into(),
+        Some(heavy_url.clone()),
+        Some("heavy-open-weight".into()),
+    )
+    .unwrap();
+    cfg_zero.cascade.hard_tail_escalation_cap_pct = 0.0;
+    let expected_sha = cfg_zero.canonical_sha256().unwrap();
+    let rt_zero = AlexRouterRuntime::new(cfg_zero, Some(&expected_sha), None, false).unwrap();
+    assert_eq!(rt_zero.config_sha256(), expected_sha);
+    assert_eq!(rt_zero.config().arm_id, "R3");
+    assert!(!rt_zero.allow_request_verifier_cmd());
+    assert_eq!(rt_zero.receipt_log_failures(), 0);
+
+    let capped = rt_zero
+        .route_chat_completion(
+            json!({"messages": [{"role": "user", "content": "Find the remainder modulo 99."}]}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!capped.receipt.escalated);
+    assert_eq!(capped.receipt.heavy_attempts, 0);
+    assert_eq!(
+        capped.receipt.escalation_reason.as_deref(),
+        Some("hard_tail_escalation_cap_reached")
+    );
+    assert_eq!(heavy_captured.lock().await.len(), 0);
+
+    // 2. 1.0% cap (1 per 100 rolling window) allows 1st escalation and caps 2nd.
+    let mut cfg_one = RouterConfig::preset(
+        "R3",
+        primary_url,
+        "qwen4-35b-a3b-nvfp4".into(),
+        Some(heavy_url),
+        Some("heavy-open-weight".into()),
+    )
+    .unwrap();
+    cfg_one.cascade.hard_tail_escalation_cap_pct = 1.0;
+    let rt_one = AlexRouterRuntime::new(cfg_one, None, None, false).unwrap();
+
+    let first = rt_one
+        .route_chat_completion(
+            json!({"messages": [{"role": "user", "content": "Find the remainder modulo 99."}]}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(first.receipt.escalated);
+    assert_eq!(first.receipt.heavy_attempts, 1);
+
+    let second = rt_one
+        .route_chat_completion(
+            json!({"messages": [{"role": "user", "content": "Find the remainder modulo 99."}]}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!second.receipt.escalated);
+    assert_eq!(second.receipt.heavy_attempts, 0);
+    assert_eq!(
+        second.receipt.escalation_reason.as_deref(),
+        Some("hard_tail_escalation_cap_reached")
+    );
+    assert_eq!(heavy_captured.lock().await.len(), 1);
+
+    primary_srv.abort();
+    heavy_srv.abort();
 }
