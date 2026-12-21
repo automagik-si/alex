@@ -330,6 +330,8 @@ export function XRayDrawer({
   onClose,
 }: XRayDrawerProps) {
   const blind = mode === 'blind';
+  const [advanced, setAdvanced] = useState(false);
+  useEffect(() => setAdvanced(false), [mode, runId, episodeId, reviewItemId]);
   const [loadedRun, setLoadedRun] = useState<SimRun | null>(null);
   const [item, setItem] = useState<BlindReviewItem | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -589,6 +591,10 @@ export function XRayDrawer({
             )}
           </div>
           <div className="xr-head-tools">
+            {!blind && convo?.turns.some(tr => tr.trace) && (
+              <button type="button" className="st-seg-btn" aria-pressed={advanced}
+                onClick={() => setAdvanced(value => !value)}>Avançado</button>
+            )}
             {position && position.total > 1 && (
               <div className="xr-nav">
                 <button type="button" aria-label="Conversa anterior" disabled={!onPrev} onClick={onPrev}>
@@ -665,7 +671,7 @@ export function XRayDrawer({
                       <span data-content="">{tr.failReason}</span>
                     </p>
                   )}
-                  {tr.trace && <TraceBlock trace={tr.trace} text={tr.text} />}
+                  {!blind && advanced && tr.trace && <TraceBlock trace={tr.trace} text={tr.text} />}
                 </div>
               </div>
             );

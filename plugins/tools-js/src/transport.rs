@@ -74,6 +74,17 @@ impl SecretResolver {
         }
     }
 
+    /// Strict host-only resolver for editable `repo/` plugins: reads ONLY from explicit
+    /// host-managed secret files or host overrides, with ambient environment-variable
+    /// fallback unconditionally disabled (`allow_env_fallback = false`).
+    pub fn strict_no_env(dir: PathBuf) -> Self {
+        Self {
+            secrets_dir: dir,
+            allow_env_fallback: false,
+            overrides: BTreeMap::new(),
+        }
+    }
+
     /// Resolve a validated secret name strictly on the host side.
     pub fn resolve(&self, name: &str) -> Result<String> {
         if !is_valid_secret_name(name) {

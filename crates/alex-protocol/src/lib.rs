@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod dataguard;
 pub mod deploy;
+pub mod event_sink;
 pub mod evolution;
 pub mod fractal_cx;
 #[cfg(feature = "io")]

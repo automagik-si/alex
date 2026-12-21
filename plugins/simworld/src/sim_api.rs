@@ -590,25 +590,23 @@ pub struct TruthRecord {
 
 /// Per-episode deterministic API state (seeded PRNG + issued entities + idempotency ledger
 /// + session-scoped fault queue).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeApiState {
     pub session_id: String,
     pub scenario_id: String,
     pub seed: u64,
     pub generation: u64,
     pub call_seq: u64,
-    #[serde(skip)]
     prng: SplitMix64,
     pub entities: BTreeMap<String, BTreeMap<String, Value>>,
     pub idempotency_cache: BTreeMap<String, (u16, Value)>,
     pub state_deltas: Vec<Value>,
-    #[serde(skip)]
     pub session_faults: VecDeque<ArmedFault>,
 }
 
 /// Complete session-isolated checkpoint snapshot of `EpisodeApiState` (including its
 /// session-scoped fault queue) so restoring session A never mutates session B.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionApiCheckpoint {
     pub state: EpisodeApiState,
 }
@@ -1035,8 +1033,20 @@ impl SimulatedApiRuntime {
 
     pub fn session_state_snapshot(&self, session_id: &str) -> Option<Value> {
         let map = self.sessions.lock().unwrap();
-        map.get(session_id)
-            .and_then(|s| serde_json::to_value(s).ok())
+        let mut view = serde_json::to_value(map.get(session_id)?).ok()?;
+        let fields = view.as_object_mut()?;
+        fields.remove("prng");
+        fields.remove("session_faults");
+        Some(view)
+    }
+
+    // Only used by campaign engines with a single world and no shared runtime.
+    pub(crate) fn campaign_faults(&self) -> VecDeque<ArmedFault> {
+        self.fault_queue.lock().unwrap().clone()
+    }
+
+    pub(crate) fn restore_campaign_faults(&self, faults: VecDeque<ArmedFault>) {
+        *self.fault_queue.lock().unwrap() = faults;
     }
 
     /// Capture an immutable deep clone of `EpisodeApiState` (including its session-scoped
@@ -1565,10 +1575,22 @@ impl SimulatedApiRuntime {
             .unwrap_or_else(|| ep.fallback_response.clone());
         overlay_fact_fields(&mut base_fallback, &truth.fact_fields);
 
-        let use_llm_shell = !truth.is_core_rejection
-            && ep.tier == EndpointTier::HybridLlm
+        let slm_available = !truth.is_core_rejection
             && self.config.telescope_mode != TelescopeMode::D0
-            && self.config.router_base_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+            && self
+                .config
+                .router_base_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let tier1_match = if !truth.is_core_rejection && ep.tier == EndpointTier::DeterministicTable
+        {
+            evaluate_tier1_table_match(ep, request_payload, &truth.fact_fields)
+        } else {
+            None
+        };
+        let use_llm_shell = slm_available
+            && (ep.tier == EndpointTier::HybridLlm
+                || (ep.tier == EndpointTier::DeterministicTable && tier1_match.is_none()));
 
         let (
             mut final_payload,
@@ -1614,8 +1636,7 @@ impl SimulatedApiRuntime {
                 0.0,
                 "off".to_string(),
             )
-        } else if ep.tier == EndpointTier::DeterministicTable {
-            let det = evaluate_tier1_table(ep, request_payload, &base_fallback, &truth.fact_fields);
+        } else if let Some(det) = tier1_match {
             let check = validate_candidate_payload(
                 &det,
                 active_schema,
@@ -1699,7 +1720,42 @@ impl SimulatedApiRuntime {
             );
             let ref_responses: Vec<&Value> = sel.examples.iter().map(|e| &e.response).collect();
             let resolved_effort = resolve_effort_for_endpoint(&self.config.effort, ep, &truth);
-            let inlined_schema = inline_truth_into_schema(active_schema, &truth.fact_fields);
+            // Sanitize caller request payload ONCE before both schema identity pinning and prompt
+            // construction so raw sensitive/PII request values can NEVER bypass redaction via
+            // inlined schema `const` literals!
+            let sanitized_request = sanitize_request_for_slm_prompt(request_payload);
+
+            // For Tier-1 DeterministicTable misses falling through to SLM Telescope, pin sanitized
+            // request identity keys (including dotted/JSON-Pointer paths like `customer.branch` ->
+            // `/customer/branch`) into sanitized truth facts so raw sensitive values can NEVER
+            // bypass redaction via `pin_request_fields`, `pinned_facts`, or schema `const` literals!
+            // Re-derive any `pin_request_fields` mappings from `sanitized_request` FIRST so a
+            // sensitive source key name (e.g. `api_token` -> `/reference`) still triggers redaction!
+            let mut prompt_truth_facts = truth.fact_fields.clone();
+            for (resp_ptr, req_key) in &ep.state_rules.pin_request_fields {
+                if is_sensitive_path(req_key) {
+                    prompt_truth_facts.insert(resp_ptr.clone(), Value::String("[REDACTED]".into()));
+                } else if let Some(sanitized_v) = get_by_path(&sanitized_request, req_key) {
+                    prompt_truth_facts.insert(resp_ptr.clone(), sanitized_v.clone());
+                }
+            }
+            if ep.tier == EndpointTier::DeterministicTable && !truth.is_error {
+                for row in &ep.table_rows {
+                    for match_key in row.match_fields.keys() {
+                        if let Some(req_val) = get_by_path(&sanitized_request, match_key) {
+                            let pointer = normalize_to_json_pointer(match_key);
+                            if schema_has_pointer_property(active_schema, &pointer) {
+                                prompt_truth_facts
+                                    .entry(pointer)
+                                    .or_insert_with(|| req_val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            // Sanitize & enforce aggregate <= 16 KiB cap across the ENTIRE pinned_facts map!
+            let effective_fact_fields = sanitize_fact_fields(&prompt_truth_facts);
+            let inlined_schema = inline_truth_into_schema(active_schema, &effective_fact_fields);
 
             let mut total_pt = 0u64;
             let mut total_ct_cached = 0u64;
@@ -1739,9 +1795,10 @@ impl SimulatedApiRuntime {
                         temp,
                         &inlined_schema,
                         &sel.examples,
-                        request_payload,
+                        &sanitized_request,
                         &state_slice,
                         &truth,
+                        &effective_fact_fields,
                         feedback.as_deref(),
                     )
                     .await
@@ -1760,16 +1817,53 @@ impl SimulatedApiRuntime {
                         last_raw_sha = Some(llm_res.raw_body_sha256);
 
                         // Independent validation of RAW LLM output BEFORE any overlay!
-                        let check = validate_candidate_payload(
+                        let mut check = validate_candidate_payload(
                             &llm_res.parsed_json,
                             active_schema,
-                            &truth.fact_fields,
+                            &effective_fact_fields,
                             if truth.is_error {
                                 None
                             } else {
                                 ep.distribution_bounds.as_ref()
                             },
                         );
+                        // Enforce numeric minor/decimal consistency when band_pricing defines both paths!
+                        if ep.tier == EndpointTier::DeterministicTable && !truth.is_error {
+                            for bp in ep.table_rows.iter().filter_map(|r| r.band_pricing.as_ref()) {
+                                if let Some(minor_v) = get_by_path(&llm_res.parsed_json, &bp.total_minor_path)
+                                    .and_then(Value::as_i64)
+                                {
+                                    if minor_v < 0 {
+                                        check.distribution_ok = false;
+                                        check.errors.push("negative_minor_total".into());
+                                    }
+                                    if let Some(dec_path) = &bp.total_decimal_path
+                                        && let Some(dec_raw) =
+                                            get_by_path(&llm_res.parsed_json, dec_path)
+                                    {
+                                        let parsed_dec = match dec_raw {
+                                            Value::Number(n) => n.as_f64(),
+                                            Value::String(s) => s.trim().parse::<f64>().ok(),
+                                            _ => None,
+                                        };
+                                        let expected_dec = (minor_v as f64) / 100.0;
+                                        match parsed_dec {
+                                            Some(dec_v)
+                                                if dec_v.is_finite()
+                                                    && ((dec_v * 100.0).round() as i64)
+                                                        == minor_v
+                                                    && (dec_v - expected_dec).abs() <= 1e-6 => {}
+                                            _ => {
+                                                check.distribution_ok = false;
+                                                check.errors.push(
+                                                    "inconsistent_minor_decimal_total".into(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         raw_schema_ok = check.schema_valid;
                         pinned_ok = check.pinned_truth_ok;
                         dist_ok = check.distribution_ok;
@@ -1780,16 +1874,21 @@ impl SimulatedApiRuntime {
                         }
                         last_errors = check.errors;
                     }
-                    Err(e) => {
+                    Err(_e) => {
                         raw_schema_ok = false;
                         pinned_ok = false;
                         dist_ok = false;
-                        last_errors = vec![format!("llm shell call failed: {e:#}")];
+                        // Closed category only: never echo raw upstream HTTP/transport text into retry prompts or logs.
+                        last_errors = vec!["llm_shell_call_failed".into()];
                     }
                 }
             }
 
-            if let Some(valid_val) = accepted {
+            if let Some(mut valid_val) = accepted {
+                // Reconcile authoritative local truth facts AFTER raw SLM validation so a
+                // correctly redacted pinned fact (e.g. `api_token` -> `/reference`) passes both
+                // SLM validation and local `post_check` without false rollback!
+                overlay_fact_fields(&mut valid_val, &truth.fact_fields);
                 let copy_rate = compute_verbatim_copy_rate(&valid_val, &ref_responses);
                 (
                     valid_val,
@@ -1894,7 +1993,12 @@ impl SimulatedApiRuntime {
             effort: resolved_effort,
             temperature: self.config.temperature,
             model: if use_llm_shell {
-                self.config.model.clone()
+                Some(
+                    self.config
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".into()),
+                )
             } else {
                 None
             },
@@ -1996,6 +2100,7 @@ impl SimulatedApiRuntime {
         request_payload: &Value,
         state_slice: &Value,
         truth: &TruthRecord,
+        effective_fact_fields: &BTreeMap<String, Value>,
         retry_feedback: Option<&str>,
     ) -> Result<LlmShellResponse> {
         let base_url = self
@@ -2068,13 +2173,17 @@ impl SimulatedApiRuntime {
             }
         }
 
+        // `request_payload` and `effective_fact_fields` are already sanitized before schema
+        // pinning & prompt assembly; defensively sanitize here too so direct callers stay protected.
+        let safe_request_data = sanitize_request_for_slm_prompt(request_payload);
+        let safe_pinned_facts = sanitize_fact_fields(effective_fact_fields);
         let mut user_data = json!({
             "endpoint_id": ep.id,
             "http_status": truth.http_status,
             "error_class": truth.error_class,
-            "pinned_facts": truth.fact_fields,
+            "pinned_facts": safe_pinned_facts,
             "state_summary": state_slice,
-            "request_data": request_payload,
+            "request_data": safe_request_data,
         });
         if let Some(fb) = retry_feedback {
             user_data["previous_validation_errors"] = json!(fb);
@@ -2148,11 +2257,8 @@ impl SimulatedApiRuntime {
             resp_bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            bail!(
-                "LLM shell HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&resp_bytes)
-            );
+            // Never echo raw upstream error body text into logs, receipts, or retry prompts.
+            bail!("LLM shell HTTP {}", status.as_u16());
         }
         let resp_json: Value =
             serde_json::from_slice(&resp_bytes).context("parsing LLM shell HTTP JSON")?;
@@ -2348,6 +2454,10 @@ impl SimulatedApiRuntime {
             m.total_calls += 1;
             if receipt.replayed_from_cache {
                 m.replayed_cache_calls += 1;
+            } else if receipt.model.is_some() {
+                // Tier-2 HybridLlm OR Tier-1 table-miss calls that actually invoked the SLM
+                // are accounted strictly under SLM inference calls, never deterministic table hits.
+                m.tier2_llm_calls += 1;
             } else {
                 match receipt.tier.as_str() {
                     "deterministic_table" => m.tier1_deterministic_calls += 1,
@@ -2692,12 +2802,13 @@ fn evaluate_deterministic_state_core(
 }
 
 /// Evaluate Tier-1 deterministic table + optional exact integer minor-unit band pricing.
-fn evaluate_tier1_table(
+/// Returns `Some(payload)` on a deterministic row match, or `None` on table miss so callers
+/// with an active SLM Telescope backend can fall through cleanly to dynamic generation.
+fn evaluate_tier1_table_match(
     ep: &EndpointSpec,
     req: &Value,
-    fallback: &Value,
     fact_fields: &BTreeMap<String, Value>,
-) -> Value {
+) -> Option<Value> {
     for row in &ep.table_rows {
         let matched = row
             .match_fields
@@ -2744,11 +2855,25 @@ fn evaluate_tier1_table(
             overlay_fact_fields(&mut resp, &price_facts);
         }
         overlay_fact_fields(&mut resp, fact_fields);
-        return resp;
+        return Some(resp);
     }
-    let mut out = fallback.clone();
-    overlay_fact_fields(&mut out, fact_fields);
-    out
+    None
+}
+
+/// Evaluate Tier-1 deterministic table + optional exact integer minor-unit band pricing,
+/// falling back to `fallback` with overlaid facts when no table row matches.
+#[cfg_attr(not(test), allow(dead_code))]
+fn evaluate_tier1_table(
+    ep: &EndpointSpec,
+    req: &Value,
+    fallback: &Value,
+    fact_fields: &BTreeMap<String, Value>,
+) -> Value {
+    evaluate_tier1_table_match(ep, req, fact_fields).unwrap_or_else(|| {
+        let mut out = fallback.clone();
+        overlay_fact_fields(&mut out, fact_fields);
+        out
+    })
 }
 
 fn resolve_effort_for_endpoint(
@@ -2964,6 +3089,309 @@ fn hash_canonical_value(val: &Value, h: &mut Sha256) {
 fn sha256_prefixed(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     format!("sha256:{}", hex::encode(digest))
+}
+
+/// Returns `true` when `schema` defines an object property reachable at JSON Pointer `pointer`
+/// (supporting both top-level `/branch` and nested `/customer/branch` object paths).
+fn schema_has_pointer_property(schema: &Value, pointer: &str) -> bool {
+    let trimmed = pointer.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut cur = schema;
+    for seg in trimmed.split('/') {
+        let key = seg.replace("~1", "/").replace("~0", "~");
+        let Some(next) = cur
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|props| props.get(&key))
+        else {
+            return false;
+        };
+        cur = next;
+    }
+    true
+}
+
+/// Normalize dotted (`customer.branch`) or RFC 6901 JSON Pointer (`/customer/branch`) paths into
+/// a canonical JSON Pointer for schema lookup and truth pinning.
+fn normalize_to_json_pointer(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!(
+            "/{}",
+            trimmed
+                .split('.')
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| seg.replace('~', "~0").replace('/', "~1"))
+                .collect::<Vec<_>>()
+                .join("/")
+        )
+    }
+}
+
+fn is_sensitive_atom(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("authorization")
+        || lower.contains("secret")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("cookie")
+        || lower.contains("credential")
+        || lower == "cpf"
+        || lower.ends_with("_cpf")
+        || lower == "email"
+        || lower.ends_with("_email")
+        || lower == "e_mail"
+}
+
+fn is_sensitive_path(path: &str) -> bool {
+    is_sensitive_atom(path)
+        || path
+            .split(|c| c == '/' || c == '.')
+            .filter(|seg| !seg.is_empty())
+            .any(is_sensitive_atom)
+}
+
+/// Sanitize every entry inside `fact_fields` AND enforce an aggregate `<= 16 KiB` serialized cap
+/// across the ENTIRE `pinned_facts` map without mutating/truncating JSON Pointer destinations
+/// (oversized pointer keys `> 128 B` are omitted cleanly instead of corrupted).
+fn sanitize_fact_fields(facts: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    const MAX_FACT_POINTER_BYTES: usize = 128;
+    const MAX_FACT_MAP_BYTES: usize = 16 * 1024;
+    let mut out = BTreeMap::new();
+    let mut used_bytes = 2usize; // `{}`
+    for (ptr, val) in facts {
+        if ptr.is_empty() || ptr.len() > MAX_FACT_POINTER_BYTES {
+            continue;
+        }
+        let clean_val = if is_sensitive_path(ptr) {
+            Value::String("[REDACTED]".into())
+        } else {
+            sanitize_request_for_slm_prompt(val)
+        };
+        let key_bytes = serde_json::to_string(ptr)
+            .map(|s| s.len())
+            .unwrap_or(ptr.len() + 2);
+        let val_bytes = serde_json::to_vec(&clean_val)
+            .map(|b| b.len())
+            .unwrap_or(MAX_FACT_MAP_BYTES);
+        let entry_bytes = key_bytes.saturating_add(val_bytes).saturating_add(2); // `:` + `,`
+        if used_bytes.saturating_add(entry_bytes) > MAX_FACT_MAP_BYTES {
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(entry_bytes);
+        out.insert(ptr.clone(), clean_val);
+    }
+    while serde_json::to_vec(&out)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+        > MAX_FACT_MAP_BYTES
+    {
+        if out.pop_last().is_none() {
+            break;
+        }
+    }
+    out
+}
+
+/// Sanitize caller request payloads before embedding them into SLM Telescope prompts or inlined
+/// schema constants:
+/// - Redacts sensitive/PII keys (`token`, `password`, `authorization`, `secret`, `api_key`, `cpf`, `email`, `cookie`, `credential`).
+/// - Masks email addresses and long digit runs (`>= 9` digits, e.g. phone/tax/card numbers) inside string values.
+/// - Enforces strict bounds: string length `<= 256 B`, key length `<= 64 B`, recursion depth `<= 8`,
+///   object keys `<= 64`, array items `<= 64`, JSON-escaped byte charging, and a final serialized
+///   `<= 16 KiB` post-check.
+fn sanitize_request_for_slm_prompt(val: &Value) -> Value {
+    const MAX_STR_BYTES: usize = 256;
+    const MAX_DEPTH: usize = 8;
+    const MAX_KEYS: usize = 64;
+    const MAX_ARRAY_ITEMS: usize = 64;
+    const MAX_TOTAL_BUDGET_BYTES: usize = 16 * 1024;
+    fn is_sensitive_key(k: &str) -> bool {
+        is_sensitive_path(k)
+    }
+    fn sanitize_str(s: &str) -> String {
+        // Mask email-like tokens and >=9-digit numeric spans across separators.
+        let mut out = String::with_capacity(s.len().min(MAX_STR_BYTES));
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            // Check for email token starting at `i` (non-whitespace span containing '@' and '.' after '@').
+            if !chars[i].is_whitespace() {
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let token: String = chars[start..i].iter().collect();
+                let is_email = token
+                    .split_once('@')
+                    .is_some_and(|(l, r)| !l.is_empty() && r.contains('.'));
+                let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
+                if is_email {
+                    out.push_str("[REDACTED_EMAIL]");
+                } else if digit_count >= 9 {
+                    out.push_str("[REDACTED_NUM]");
+                } else {
+                    out.push_str(&token);
+                }
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        // Also collapse spaced digit runs (e.g. "+55 11 98765 4321" -> >= 9 digits separated by spaces/punctuation).
+        let total_digits = out.chars().filter(|c| c.is_ascii_digit()).count();
+        if total_digits >= 9 {
+            let mut scrubbed = String::with_capacity(out.len());
+            let mut run_start: Option<usize> = None;
+            let mut run_digits = 0usize;
+            let mut last_digit_end = 0usize;
+            let flush = |buf: &mut String, src: &str, start: usize, end: usize, digits: usize| {
+                if digits >= 9 {
+                    buf.push_str("[REDACTED_NUM]");
+                } else {
+                    buf.push_str(&src[start..end]);
+                }
+            };
+            for (idx, ch) in out.char_indices() {
+                let ch_end = idx + ch.len_utf8();
+                if ch.is_ascii_digit() {
+                    if run_start.is_none() {
+                        run_start = Some(idx);
+                    }
+                    run_digits += 1;
+                    last_digit_end = ch_end;
+                } else if run_start.is_some()
+                    && matches!(ch, ' ' | '-' | '.' | '/' | '(' | ')' | '+')
+                {
+                    // Keep scanning potential separator inside digit run.
+                } else {
+                    if let Some(st) = run_start.take() {
+                        flush(&mut scrubbed, &out, st, last_digit_end, run_digits);
+                        if last_digit_end < idx {
+                            scrubbed.push_str(&out[last_digit_end..idx]);
+                        }
+                        run_digits = 0;
+                    }
+                    scrubbed.push(ch);
+                }
+            }
+            if let Some(st) = run_start.take() {
+                flush(&mut scrubbed, &out, st, last_digit_end, run_digits);
+                if last_digit_end < out.len() {
+                    scrubbed.push_str(&out[last_digit_end..]);
+                }
+            }
+            out = scrubbed;
+        }
+        if out.len() > MAX_STR_BYTES {
+            let mut cut = MAX_STR_BYTES;
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("...[truncated]");
+        }
+        out
+    }
+    fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+        if s.len() <= max_bytes {
+            return s.to_string();
+        }
+        let mut cut = max_bytes;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s[..cut].to_string()
+    }
+    fn json_encoded_len(s: &str) -> usize {
+        serde_json::to_string(s)
+            .map(|encoded| encoded.len())
+            .unwrap_or_else(|_| s.len().saturating_add(2))
+    }
+    fn walk(v: &Value, depth: usize, budget: &mut usize) -> Value {
+        if *budget == 0 {
+            return Value::String("[TRUNCATED_BUDGET]".into());
+        }
+        if depth >= MAX_DEPTH {
+            *budget = budget.saturating_sub(18);
+            return Value::String("[TRUNCATED_DEPTH]".into());
+        }
+        match v {
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (count, (k, child)) in map.iter().enumerate() {
+                    if count >= MAX_KEYS || *budget == 0 {
+                        out.insert("_truncated".into(), Value::Bool(true));
+                        break;
+                    }
+                    let sensitive = is_sensitive_key(k);
+                    let safe_key = truncate_utf8_bytes(k, 64);
+                    let key_cost = json_encoded_len(&safe_key).saturating_add(2);
+                    if key_cost > *budget {
+                        *budget = 0;
+                        out.insert("_truncated".into(), Value::Bool(true));
+                        break;
+                    }
+                    *budget -= key_cost;
+                    if sensitive {
+                        *budget = budget.saturating_sub(12);
+                        out.insert(safe_key, Value::String("[REDACTED]".into()));
+                    } else {
+                        out.insert(safe_key, walk(child, depth + 1, budget));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len().min(MAX_ARRAY_ITEMS));
+                for (count, item) in arr.iter().enumerate() {
+                    if count >= MAX_ARRAY_ITEMS || *budget == 0 {
+                        out.push(Value::String("[TRUNCATED_ARRAY]".into()));
+                        break;
+                    }
+                    *budget = budget.saturating_sub(2);
+                    out.push(walk(item, depth + 1, budget));
+                }
+                Value::Array(out)
+            }
+            Value::String(s) => {
+                let clean = sanitize_str(s);
+                let cost = json_encoded_len(&clean);
+                if cost > *budget {
+                    *budget = 0;
+                    Value::String("[TRUNCATED_BUDGET]".into())
+                } else {
+                    *budget -= cost;
+                    Value::String(clean)
+                }
+            }
+            other => {
+                let cost = serde_json::to_string(other)
+                    .map(|s| s.len())
+                    .unwrap_or(8);
+                *budget = budget.saturating_sub(cost);
+                other.clone()
+            }
+        }
+    }
+    let mut budget = MAX_TOTAL_BUDGET_BYTES.saturating_sub(64);
+    let result = walk(val, 0, &mut budget);
+    if serde_json::to_vec(&result)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+        > MAX_TOTAL_BUDGET_BYTES
+    {
+        json!({ "_truncated": true, "reason": "budget_exceeded" })
+    } else {
+        result
+    }
 }
 
 #[cfg(test)]
@@ -3349,5 +3777,586 @@ mod tests {
         // 27900 + 18950 + 2 * 2590 = 52030 minor units (520.30)
         assert_eq!(out["total_minor"], json!(52030));
         assert_eq!(out["total_decimal"], json!(520.3));
+    }
+
+    #[tokio::test]
+    async fn tier1_table_miss_falls_through_to_slm_telescope_while_hit_stays_deterministic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let slm_calls = Arc::new(AtomicUsize::new(0));
+        let slm_calls_srv = Arc::clone(&slm_calls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&slm_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = sock.read(&mut buf).await;
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "choices": [{
+                            "message": {
+                                "content": "{\"branch\":\"216\",\"total_minor\":34500,\"total_decimal\":345.0}"
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 24
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let ep = EndpointSpec {
+            id: "quote_plans".into(),
+            tool_name: Some("quote".into()),
+            http_method: Some("POST".into()),
+            http_path: Some("/v1/plans/quote".into()),
+            tier: EndpointTier::DeterministicTable,
+            adaptive_effort: Some("off".into()),
+            description: "Deterministic age-band pricing with SLM long-tail fallback".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["branch", "total_minor", "total_decimal"],
+                "properties": {
+                    "branch": { "type": "string" },
+                    "total_minor": { "type": "integer" },
+                    "total_decimal": { "type": "number" }
+                }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"branch": "000", "total_minor": 0, "total_decimal": 0.0}),
+            distribution_bounds: None,
+            table_rows: vec![DeterministicTableRow {
+                match_fields: BTreeMap::from([("branch".into(), json!("001"))]),
+                response: json!({"branch": "001", "total_minor": 0, "total_decimal": 0.0}),
+                band_pricing: Some(BandPricingRule {
+                    ages_field: "ages".into(),
+                    addon_flag_field: Some("include_dental".into()),
+                    addon_per_life_minor: 2590,
+                    bands: vec![
+                        AgeBandPrice { min_age: 0, max_age: 18, price_minor: 18950 },
+                        AgeBandPrice { min_age: 19, max_age: 35, price_minor: 27900 },
+                    ],
+                    total_minor_path: "/total_minor".into(),
+                    total_decimal_path: Some("/total_decimal".into()),
+                }),
+            }],
+            state_rules: EndpointStateRules::default(),
+            examples: vec![ApiExample {
+                example_id: "ex-quote-1".into(),
+                source_scenario_id: None,
+                source_family: None,
+                latent_key: None,
+                request: json!({"branch": "001", "ages": [30]}),
+                response: json!({"branch": "001", "total_minor": 27900, "total_decimal": 279.0}),
+                error_class: Some("ok".into()),
+            }],
+        };
+
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "test-tier1-slm-fallback".into(),
+            endpoints: vec![ep],
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "simworld-tier1-slm-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let bundle_path = tmp_dir.join("bundle.json");
+        fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        // 1. Live Telescope mode (`t1_static`) + router_base_url:
+        let cfg = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::T1Static,
+            telescope_k: 1,
+            router_base_url: Some(format!("http://{addr}")),
+            model: Some("mock-slm".into()),
+            ..SimulatedApiConfig::default()
+        };
+        let runtime = SimulatedApiRuntime::new(cfg, &tmp_dir, &BTreeSet::new()).unwrap();
+
+        // Hit on known branch "001" MUST stay deterministic (0ms, 0 SLM calls, model=None).
+        let hit = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "sess-1",
+                "sc-1",
+                None,
+                1,
+                &json!({"branch": "001", "ages": [30, 8], "include_dental": true}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit.http_status, 200);
+        assert_eq!(hit.json_payload["total_minor"], json!(52030));
+        assert!(hit.receipt.model.is_none());
+        assert_eq!(slm_calls.load(Ordering::SeqCst), 0);
+
+        // Miss on unknown branch "216" MUST fall through to dynamic SLM Telescope!
+        let miss = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "sess-1",
+                "sc-1",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss.http_status, 200);
+        assert_eq!(miss.json_payload["branch"], json!("216"));
+        assert_eq!(miss.json_payload["total_minor"], json!(34500));
+        assert_eq!(miss.receipt.model.as_deref(), Some("mock-slm"));
+        assert!(miss.receipt.raw_schema_valid);
+        assert_eq!(slm_calls.load(Ordering::SeqCst), 1);
+
+        // 2. D0 mode MUST NOT invoke SLM on table miss (returns static fallback_response).
+        let cfg_d0 = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::D0,
+            router_base_url: Some(format!("http://{addr}")),
+            model: Some("mock-slm".into()),
+            ..SimulatedApiConfig::default()
+        };
+        let runtime_d0 = SimulatedApiRuntime::new(cfg_d0, &tmp_dir, &BTreeSet::new()).unwrap();
+        let d0 = runtime_d0
+            .invoke_endpoint(
+                "quote_plans",
+                "sess-2",
+                "sc-2",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(d0.http_status, 200);
+        assert_eq!(d0.json_payload["branch"], json!("000"));
+        assert!(d0.receipt.model.is_none());
+        assert_eq!(slm_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Metrics accounting: Tier-1 hit counts under tier1_deterministic_calls; Tier-1 miss
+        //    that invoked the SLM counts under tier2_llm_calls (NOT tier1_deterministic_calls)!
+        let m_live = runtime.metrics.lock().unwrap().clone();
+        assert_eq!(m_live.tier1_deterministic_calls, 1, "known branch hit must count as Tier-1 deterministic");
+        assert_eq!(m_live.tier2_llm_calls, 1, "Tier-1 table miss routed to SLM must count as Tier-2 LLM");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn tier1_table_miss_slm_negative_controls_identity_pricing_error_sanitization_and_prompt_redaction() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mode = Arc::new(StdMutex::new("wrong_branch".to_string()));
+        let captured_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let mode_srv = Arc::clone(&mode);
+        let prompts_srv = Arc::clone(&captured_prompts);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_c = Arc::clone(&mode_srv);
+                let prompts_c = Arc::clone(&prompts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    prompts_c.lock().unwrap().push(raw);
+                    let m = mode_c.lock().unwrap().clone();
+                    let (status_line, body) = match m.as_str() {
+                        "wrong_branch" => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "choices": [{ "message": { "content": r#"{"branch":"999","total_minor":34500,"total_decimal":345.0}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        "bad_decimal" => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                // 1-cent boundary mismatch (34500 minor != 345.01 decimal) MUST be rejected!
+                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":345.01}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        "upstream_500" => (
+                            "HTTP/1.1 500 Internal Server Error",
+                            json!({ "error": "INTERNAL_SECRET_UPSTREAM_STACK_TRACE_XYZ" }).to_string(),
+                        ),
+                        "bad_decimal_str" => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":"345.01"}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        _ => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":345.0}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let ep = EndpointSpec {
+            id: "quote_plans".into(),
+            tool_name: Some("quote_plans".into()),
+            http_method: Some("POST".into()),
+            http_path: Some("/v1/quotes".into()),
+            tier: EndpointTier::DeterministicTable,
+            adaptive_effort: None,
+            description: "Tier-1 quote".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["branch", "total_minor", "total_decimal"],
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string" },
+                    "total_minor": { "type": "integer", "minimum": 0 },
+                    "total_decimal": { "type": "number" }
+                }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"branch": "000", "total_minor": 19900, "total_decimal": 199.0}),
+            distribution_bounds: None,
+            table_rows: vec![DeterministicTableRow {
+                match_fields: BTreeMap::from([("branch".into(), json!("001"))]),
+                response: json!({"branch": "001", "total_minor": 0, "total_decimal": 0.0}),
+                band_pricing: Some(BandPricingRule {
+                    ages_field: "ages".into(),
+                    addon_flag_field: None,
+                    addon_per_life_minor: 0,
+                    bands: vec![AgeBandPrice { min_age: 0, max_age: 99, price_minor: 20000 }],
+                    total_minor_path: "/total_minor".into(),
+                    total_decimal_path: Some("/total_decimal".into()),
+                }),
+            }],
+            state_rules: EndpointStateRules::default(),
+            examples: vec![ApiExample {
+                example_id: "ex-1".into(),
+                source_scenario_id: None,
+                source_family: None,
+                latent_key: None,
+                request: json!({"branch": "001", "ages": [30]}),
+                response: json!({"branch": "001", "total_minor": 20000, "total_decimal": 200.0}),
+                error_class: Some("ok".into()),
+            }],
+        };
+
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "test-tier1-slm-neg".into(),
+            endpoints: vec![ep],
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "simworld-tier1-slm-neg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let bundle_path = tmp_dir.join("bundle.json");
+        fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        let cfg = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::T1Static,
+            telescope_k: 1,
+            max_retries: 0,
+            router_base_url: Some(format!("http://{addr}")),
+            model: Some("mock-slm".into()),
+            ..SimulatedApiConfig::default()
+        };
+        let runtime = SimulatedApiRuntime::new(cfg, &tmp_dir, &BTreeSet::new()).unwrap();
+
+        // A. Wrong request identity ("branch": "999" != "216") MUST be rejected -> fail-closed fallback!
+        let r_wrong_id = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({
+                    "branch": "216",
+                    "ages": [30],
+                    "api_token": "tok_sensitive_val",
+                    "email": "user@example.test",
+                    "note": "call +55 11 98765 4321"
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_wrong_id.receipt.validator_fallback, "wrong branch identity must trigger fallback");
+        assert!(!r_wrong_id.receipt.pinned_truth_ok);
+        assert_eq!(r_wrong_id.json_payload["branch"], json!("000"));
+        // Verify prompt request sanitization redacted sensitive key, email, and spaced phone!
+        let prompt_sent = captured_prompts.lock().unwrap().last().unwrap().clone();
+        assert!(!prompt_sent.contains("tok_sensitive_val"), "prompt leaked api_token");
+        assert!(!prompt_sent.contains("user@example.test"), "prompt leaked email");
+        assert!(!prompt_sent.contains("98765"), "prompt leaked spaced phone digits");
+
+        // B. Inconsistent total_minor (34500) vs total_decimal (999.99) MUST be rejected -> fallback!
+        *mode.lock().unwrap() = "bad_decimal".into();
+        let r_bad_dec = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_bad_dec.receipt.validator_fallback, "inconsistent minor/decimal must trigger fallback");
+        assert!(
+            r_bad_dec
+                .receipt
+                .validation_errors
+                .iter()
+                .any(|e| e == "inconsistent_minor_decimal_total"),
+            "expected inconsistent_minor_decimal_total, got {:?}",
+            r_bad_dec.receipt.validation_errors
+        );
+
+        // C. Upstream HTTP 500 body MUST NEVER leak into receipt validation_errors!
+        *mode.lock().unwrap() = "upstream_500".into();
+        let r_500 = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_500.receipt.validator_fallback);
+        assert_eq!(r_500.receipt.validation_errors, vec!["llm_shell_call_failed".to_string()]);
+        assert!(
+            !r_500
+                .receipt
+                .validation_errors
+                .iter()
+                .any(|e| e.contains("INTERNAL_SECRET_UPSTREAM")),
+            "raw upstream error body leaked into receipt!"
+        );
+
+        // D. `cfg.model: None` MUST still record resolved default model & count under `tier2_llm_calls`!
+        *mode.lock().unwrap() = "ok".into();
+        let cfg_default_model = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::T1Static,
+            telescope_k: 1,
+            max_retries: 0,
+            router_base_url: Some(format!("http://{addr}")),
+            model: None,
+            ..SimulatedApiConfig::default()
+        };
+        let rt_default_model =
+            SimulatedApiRuntime::new(cfg_default_model, &tmp_dir, &BTreeSet::new()).unwrap();
+        let r_def = rt_default_model
+            .invoke_endpoint(
+                "quote_plans",
+                "s-def",
+                "sc-def",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_def.receipt.model.is_some(), "resolved default model must be recorded on receipt");
+        let m_def = rt_default_model.metrics.lock().unwrap().clone();
+        assert_eq!(m_def.tier2_llm_calls, 1, "model=None SLM call must still count under tier2_llm_calls");
+        assert_eq!(m_def.tier1_deterministic_calls, 0);
+
+        // E. Nested match_fields schema pointer helper + bounded sanitizer (depth, keys, array, budget).
+        let nested_schema = json!({
+            "type": "object",
+            "properties": {
+                "customer": {
+                    "type": "object",
+                    "properties": { "branch": { "type": "string" } }
+                }
+            }
+        });
+        assert!(schema_has_pointer_property(&nested_schema, "/customer/branch"));
+        assert!(!schema_has_pointer_property(&nested_schema, "/customer/unknown"));
+        assert_eq!(normalize_to_json_pointer("customer.branch"), "/customer/branch");
+        assert_eq!(normalize_to_json_pointer("/customer/branch"), "/customer/branch");
+
+        // R4: sanitize_fact_fields redacts sensitive keys & PII inside pinned facts, AND
+        // adversarial escaped-character / long-key payloads stay strictly <= 16 KiB!
+        let dirty_facts = BTreeMap::from([
+            ("/customer/email".into(), json!("alice@example.com")),
+            ("/note".into(), json!("Contact 123.456.789-01 now")),
+        ]);
+        let clean_facts = sanitize_fact_fields(&dirty_facts);
+        assert_eq!(clean_facts["/customer/email"], json!("[REDACTED]"));
+        assert!(!clean_facts["/note"].as_str().unwrap().contains("123.456"));
+
+        // R5/R6: Literal slash-bearing sensitive request key (`api_token/value`) MUST be redacted,
+        // aggregate <= 16 KiB cap MUST hold across 100 DISTINCT <=64B pointer keys without
+        // corrupting/truncating valid pointer destinations, and oversized pointer keys (>128B) are omitted!
+        let slash_req = sanitize_request_for_slm_prompt(&json!({
+            "api_token/value": "raw-val-must-redact",
+            "customer": { "branch": "216" }
+        }));
+        assert_eq!(slash_req["api_token/value"], json!("[REDACTED]"));
+
+        let mut huge_facts = BTreeMap::new();
+        for i in 0..100 {
+            huge_facts.insert(
+                format!("/field_{i:03}_payload"),
+                Value::String("y".repeat(250)),
+            );
+        }
+        let exact_64b_prop = format!("/{}", "a".repeat(64)); // 65B pointer to valid 64B property
+        huge_facts.insert(exact_64b_prop.clone(), json!("ok"));
+        let oversized_ptr = format!("/{}", "z".repeat(200));
+        huge_facts.insert(oversized_ptr.clone(), json!("drop-me"));
+
+        let clean_huge_facts = sanitize_fact_fields(&huge_facts);
+        let huge_facts_len = serde_json::to_vec(&clean_huge_facts).unwrap().len();
+        assert!(
+            huge_facts_len <= 16 * 1024,
+            "aggregate pinned_facts map MUST stay <= 16 KiB, got {huge_facts_len}B"
+        );
+        assert!(
+            clean_huge_facts.len() > 40 && clean_huge_facts.len() < 100,
+            "aggregate cap must keep distinct valid entries up to 16 KiB (not collapse keys), got {}",
+            clean_huge_facts.len()
+        );
+        assert_eq!(
+            clean_huge_facts.get(&exact_64b_prop),
+            Some(&json!("ok")),
+            "valid 65B pointer to 64B property MUST NOT be truncated/corrupted"
+        );
+        assert!(
+            !clean_huge_facts.contains_key(&oversized_ptr),
+            "oversized >128B pointer key must be omitted cleanly without truncation"
+        );
+        assert!(is_sensitive_path("api_token/value"));
+        assert!(is_sensitive_path("auth.api_token"));
+        assert!(!is_sensitive_path("customer.branch"));
+
+        let mut escaped_wide = Map::new();
+        for i in 0..64 {
+            escaped_wide.insert(
+                format!("{}_{i}", "k".repeat(200)),
+                Value::String("\x01".repeat(200)),
+            );
+        }
+        let sanitized_escaped = sanitize_request_for_slm_prompt(&Value::Object(escaped_wide));
+        let escaped_len = serde_json::to_vec(&sanitized_escaped).unwrap().len();
+        assert!(
+            escaped_len <= 16 * 1024,
+            "adversarial long-key + escaped-char payload MUST stay <= 16 KiB, got {escaped_len}B"
+        );
+        if let Some(obj) = sanitized_escaped.as_object() {
+            assert!(obj.keys().all(|k| k.len() <= 64), "all keys must be truncated <= 64B");
+        }
+
+        // R4: string-encoded decimal mismatch ("345.01" vs minor 34500) MUST also be rejected!
+        *mode.lock().unwrap() = "bad_decimal_str".into();
+        let r_bad_dec_str = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_bad_dec_str.receipt.validator_fallback);
+        assert!(
+            r_bad_dec_str
+                .receipt
+                .validation_errors
+                .iter()
+                .any(|e| e == "inconsistent_minor_decimal_total"),
+            "string-encoded decimal mismatch must be rejected, got {:?}",
+            r_bad_dec_str.receipt.validation_errors
+        );
+
+        let mut deep = json!("leaf");
+        for _ in 0..16 {
+            deep = json!({ "n": deep });
+        }
+        let mut wide = Map::new();
+        for i in 0..120 {
+            wide.insert(format!("k{i:03}"), Value::String("x".repeat(220)));
+        }
+        let sanitized_wide = sanitize_request_for_slm_prompt(&json!({
+            "deep": deep,
+            "wide": Value::Object(wide),
+            "big_arr": vec![json!("a"); 120],
+        }));
+        let serialized_len = serde_json::to_vec(&sanitized_wide).unwrap().len();
+        assert!(
+            serialized_len <= 18 * 1024,
+            "sanitized prompt payload must stay strictly bounded, got {serialized_len}B"
+        );
+        assert!(serde_json::to_string(&sanitized_wide).unwrap().contains("[TRUNCATED_DEPTH]"));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

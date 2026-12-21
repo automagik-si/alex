@@ -7,11 +7,11 @@
 
 mod drivers;
 mod living_box;
-mod os_guard;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use alex_sandbox::os_guard::{GuardConfig, Tier1Backend, run_tier1};
 use anyhow::{Result, anyhow, bail};
 use serde_json::json;
 
@@ -20,7 +20,6 @@ use crate::living_box::{
     BoxLifecycle, BoxTopology, DEFAULT_OCI_IMAGE_REF, boxes_root_dir, export_box, import_box,
     init_box, list_boxes, load_box_meta, remove_box, verify_bundle,
 };
-use crate::os_guard::{GuardConfig, Tier1Backend, run_tier1};
 
 fn main() -> ExitCode {
     match run_cli() {
@@ -153,6 +152,7 @@ fn cmd_run(args: &[String]) -> Result<i32> {
         env_overrides,
         clean_env,
         home_dir: std::env::var_os("HOME").map(PathBuf::from),
+        alex_runtime_isolation: None,
         command,
     };
     run_tier1(&cfg, backend, dry_run, as_json)
@@ -177,7 +177,7 @@ fn cmd_box(args: &[String]) -> Result<i32> {
     }
 }
 
-fn cmd_box_init(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_init(root: &Path, args: &[String]) -> Result<i32> {
     let mut name: Option<String> = None;
     let mut image = DEFAULT_OCI_IMAGE_REF.to_string();
     let mut topology = BoxTopology::Solo;
@@ -236,7 +236,7 @@ fn cmd_box_init(root: &PathBuf, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_box_list(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_list(root: &Path, args: &[String]) -> Result<i32> {
     let as_json = args.iter().any(|a| a == "--json");
     let boxes = list_boxes(root)?;
     if as_json {
@@ -257,7 +257,7 @@ fn cmd_box_list(root: &PathBuf, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_box_status(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_status(root: &Path, args: &[String]) -> Result<i32> {
     let as_json = args.iter().any(|a| a == "--json");
     let name = args
         .iter()
@@ -279,7 +279,7 @@ fn cmd_box_status(root: &PathBuf, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_box_export(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_export(root: &Path, args: &[String]) -> Result<i32> {
     let mut name: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut force_gzip = false;
@@ -324,7 +324,7 @@ fn cmd_box_export(root: &PathBuf, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_box_import(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_import(root: &Path, args: &[String]) -> Result<i32> {
     let mut bundle_dir: Option<PathBuf> = None;
     let mut rename_to: Option<String> = None;
     let mut force = false;
@@ -389,7 +389,7 @@ fn cmd_box_verify(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_box_run(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_run(root: &Path, args: &[String]) -> Result<i32> {
     let mut name: Option<String> = None;
     let mut driver = BoxDriver::Auto;
     let mut no_net = false;
@@ -443,7 +443,7 @@ fn cmd_box_run(root: &PathBuf, args: &[String]) -> Result<i32> {
     run_box(root, &name, driver, no_net, peer.as_deref(), dry_run, as_json, command)
 }
 
-fn cmd_box_rm(root: &PathBuf, args: &[String]) -> Result<i32> {
+fn cmd_box_rm(root: &Path, args: &[String]) -> Result<i32> {
     let as_json = args.iter().any(|a| a == "--json");
     let name = args
         .iter()

@@ -1,0 +1,534 @@
+/* RFC 0008 PR 8C — Diagnostic UI Cards honoring active RFC 0007 identity palette (WCAG 2.2 AA). */
+
+.diag-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--text) 16%, transparent);
+  background: color-mix(in srgb, var(--surface, var(--ground)) 94%, var(--text) 6%);
+  color: var(--text);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--ground) 40%, transparent);
+}
+
+.diag-card[data-status='fault'],
+.diag-card[data-outcome='privacy_blocked'],
+.diag-card[data-outcome='publish_failed'],
+.diag-card[data-outcome='timed_out'] {
+  border-color: color-mix(in srgb, #e05a47 55%, var(--text) 20%);
+}
+
+.diag-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.diag-head-left {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.diag-kicker {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.diag-title code,
+.diag-foot-note code,
+.diag-repo-slug code,
+.diag-local-note code,
+.diag-incident-banner code {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.88em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.diag-head-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.diag-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+  background: color-mix(in srgb, var(--text) 8%, var(--ground));
+  color: var(--text);
+}
+
+.diag-pill[data-tone='healthy'] {
+  border-color: color-mix(in srgb, #2e8b57 55%, var(--text) 15%);
+  background: color-mix(in srgb, #2e8b57 16%, var(--ground));
+}
+
+.diag-pill[data-tone='slow'] {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--text) 15%);
+  background: color-mix(in srgb, var(--accent) 18%, var(--ground));
+}
+
+.diag-pill[data-tone='fault'] {
+  border-color: color-mix(in srgb, #d94c3d 65%, var(--text) 15%);
+  background: color-mix(in srgb, #d94c3d 18%, var(--ground));
+}
+
+/* Six-stage overlapping Gantt waterfall */
+.diag-gantt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diag-gantt-row {
+  display: grid;
+  grid-template-columns: minmax(98px, 130px) 1fr minmax(72px, 118px);
+  align-items: center;
+  gap: 10px;
+}
+
+.diag-gantt-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.diag-gantt-meta {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-gantt-track {
+  position: relative;
+  height: 18px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+.diag-gantt-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 4px;
+  background: var(--accent);
+  min-width: 4px;
+}
+
+.diag-gantt-bar[data-status='healthy'] {
+  background: color-mix(in srgb, var(--accent) 85%, #2e8b57 15%);
+}
+
+.diag-gantt-bar[data-status='slow'] {
+  background: color-mix(in srgb, var(--accent) 70%, #d4891c 30%);
+}
+
+.diag-gantt-bar[data-status='fault'] {
+  background: #d94c3d;
+}
+
+.diag-na-chip {
+  margin-left: 8px;
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-gantt-summary {
+  text-align: right;
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: color-mix(in srgb, var(--text) 88%, var(--ground));
+}
+
+.diag-metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.diag-metric-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 12%, transparent);
+}
+
+.diag-metric-chip[data-muted='true'] {
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-metric-key {
+  font-size: 10.5px;
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-incident-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--ground));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.diag-fp-chip {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: color-mix(in srgb, var(--text) 88%, var(--ground));
+}
+
+/* DiagnosticRunCard stepper & budget */
+.diag-stepper {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.diag-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-step[data-state='active'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--ground));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.diag-step[data-state='done'] {
+  border-color: color-mix(in srgb, var(--text) 28%, transparent);
+  color: var(--text);
+}
+
+.diag-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.65;
+}
+
+.diag-step[data-state='active'] .diag-step-dot {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.diag-budget-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.diag-budget-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--text) 88%, var(--ground));
+}
+
+.diag-budget-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  overflow: hidden;
+}
+
+.diag-budget-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+.diag-budget-fill[data-warn='true'] {
+  background: #d94c3d;
+}
+
+.diag-terminal-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--ground) 96%, var(--text) 4%);
+}
+
+.diag-terminal-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diag-terminal-caption {
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--text) 88%, var(--ground));
+}
+
+.diag-terminal-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.diag-terminal-preview {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--ground);
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  overflow-x: auto;
+}
+
+.diag-terminal-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rfc7-terminal-pane.is-embedded {
+  border-radius: 10px;
+  min-height: 180px;
+  max-height: 280px;
+}
+
+/* GitHubIssueCard */
+.diag-sanitization-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.diag-sanitization-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 11.5px;
+  border: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+}
+
+.diag-sanitization-badge[data-passed='true'] {
+  border-color: color-mix(in srgb, #2e8b57 60%, var(--text) 15%);
+  background: color-mix(in srgb, #2e8b57 15%, var(--ground));
+}
+
+.diag-sanitization-badge[data-passed='false'] {
+  border-color: color-mix(in srgb, #d94c3d 65%, var(--text) 15%);
+  background: color-mix(in srgb, #d94c3d 16%, var(--ground));
+}
+
+.diag-locations {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.diag-loc-chip {
+  display: inline-flex;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+}
+
+.diag-diff-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.diag-diff-pre {
+  margin: 0;
+  width: 100%;
+  max-height: 220px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 9px;
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: var(--ground);
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+}
+
+.diag-local-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+  overflow-wrap: anywhere;
+}
+
+.diag-approval-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--text) 15%);
+  background: color-mix(in srgb, var(--accent) 12%, var(--ground));
+}
+
+.diag-approval-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.diag-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.diag-error-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid color-mix(in srgb, #d94c3d 55%, var(--text) 15%);
+  background: color-mix(in srgb, #d94c3d 14%, var(--ground));
+}
+
+.diag-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.diag-foot-note {
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--text) 86%, var(--ground));
+}
+
+.diag-foot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.diag-btn-accent,
+.diag-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.diag-btn-accent {
+  border: 1px solid var(--gold);
+  background: var(--gold);
+  color: var(--rfc7-btn-ink, #171209);
+}
+
+.diag-btn-accent:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.diag-btn-ghost {
+  border: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
+  background: transparent;
+  color: var(--text);
+}
+
+.diag-btn-ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 520px) {
+  .diag-card {
+    padding: 12px;
+  }
+
+  .diag-gantt-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+
+  .diag-gantt-summary {
+    text-align: left;
+  }
+}

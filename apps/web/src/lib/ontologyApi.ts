@@ -239,6 +239,7 @@ async function requestJson<T>(method: 'GET' | 'POST' | 'DELETE', path: string, b
   const res = await fetch(`${ONTOLOGY_BASE}${path}`, {
     method,
     cache: 'no-store',
+    credentials: 'same-origin',
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });

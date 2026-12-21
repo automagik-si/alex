@@ -9,6 +9,7 @@ export interface PersistedUiSession {
   rev: number;
   updatedAt: string;
   purpose: string | null;
+  trainer?: Record<string, unknown>;
   origin: string | null;
   originChosen: boolean;
   stepTwo: 'none' | 'open' | 'done' | 'later';
@@ -117,6 +118,9 @@ function sanitizeSession(raw: unknown): PersistedUiSession | null {
     rev,
     updatedAt: new Date().toISOString(),
     purpose: typeof o.purpose === 'string' ? o.purpose.slice(0, 32) : null,
+    ...(o.trainer && typeof o.trainer === 'object' && !Array.isArray(o.trainer)
+      ? { trainer: stripSensitive(o.trainer) as Record<string, unknown> }
+      : {}),
     origin: typeof o.origin === 'string' ? o.origin.slice(0, 64) : null,
     originChosen: Boolean(o.originChosen),
     stepTwo,

@@ -1,6 +1,6 @@
 # `@automagik/alex-harness-dsh`
 
-Unified **Alex Harness** plugin for Automagik / DeepSeek Harness (`DSH >= 0.2.2-rc.2`).
+Unified **Alex Harness** plugin for Automagik / DeepSeek Harness (`DSH >= 0.3.0-rc.1`).
 
 Revamps and unifies the full Unfold DSH plugin surface onto **`automagik-si/alex`** with zero duplicate copies and zero legacy Desktop preload lock-in:
 

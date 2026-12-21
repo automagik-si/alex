@@ -1,0 +1,55 @@
+.sw-page[data-view="arena"] .sw-bar { justify-content:flex-end }
+.arena { width:100%; max-width:1480px; margin:0 auto; padding:12px 0 52px; color:var(--text); font:400 .9rem/1.45 var(--interface) }
+.arena header, .ar-note, .ar-queue, .ar-detail, .ar-legend { display:flex; flex-wrap:wrap; gap:12px; align-items:center }
+.arena h2, .arena h3 { margin:0 auto 0 0; font:500 2.1rem/1.2 var(--display); overflow-wrap:anywhere }
+.arena h3 { font-size:1.5rem }
+.arena h3 span { font:400 .85rem var(--mono); color:var(--text-muted) }
+.arena p, .ar-note, .ar-detail, .ar-legend { color:var(--text-muted); font-size:.83rem; margin:10px 0 18px }
+.ar-note { padding-bottom:20px; border-bottom:1px solid var(--line-strong); margin-bottom:25px }
+.ar-note strong { color:var(--gold-ink); font-weight:500; padding:3px 9px; background:rgb(var(--gold-rgb) / .09); border-radius:var(--radius-pill) }
+.ar-layout { display:grid; grid-template-columns:minmax(390px, 5fr) minmax(360px, 6fr); gap:clamp(26px,4vw,68px) }
+.ar-layout > * { min-width:0 }
+.ar-scroll { overflow:auto; margin-bottom:32px }
+.arena table { width:100%; border-collapse:collapse; font-size:.825rem; font-variant-numeric:tabular-nums }
+.arena :is(th,td) { padding:10px 8px; text-align:right; border-bottom:1px solid var(--line); white-space:nowrap }
+.arena th { color:var(--text-muted); font-size:.77rem; font-weight:500 }
+.arena th:first-child { text-align:left }
+.arena td:first-child { padding:0; text-align:left }
+.arena tr { position:relative }
+.arena tr[data-active=true], .ar-draft { background:rgb(var(--gold-rgb) / .075) }
+.arena tr[data-active=true] { box-shadow:inset 2px 0 var(--gold) }
+.arena tr:has(button):hover { background:var(--bt-hover) }
+.arena td button { display:flex; gap:9px; text-align:left; padding:14px 8px; align-items:center; border:0; background:none; color:inherit; font:inherit; cursor:pointer }
+.arena td button::after { content:''; position:absolute; inset:0 }
+.arena small { display:block; margin-top:3px; font:400 .72rem/1.3 var(--interface); color:var(--text-muted) }
+.arena tr[data-veto=true] :is(.ar-rank,td:first-child small,td:last-child) { color:var(--warning) }
+.ar-rank { display:block; width:20px; color:var(--gold-ink); text-align:center; font:500 1rem var(--mono) }
+.ar-queue { padding:14px 0; justify-content:space-between; border-bottom:1px solid var(--line) }
+.ar-draft { padding:16px; margin-top:12px; border-radius:12px }
+.ar-draft label { display:grid; grid-template-columns:96px minmax(0,1fr); align-items:center; margin:8px 0; font-size:.84rem }
+.ar-draft input { border:1px solid var(--line-strong); border-radius:7px; padding:8px; color:var(--text); background:var(--surface) }
+.ar-draft header { margin-top:15px }
+.ar-legend span { display:inline-flex; align-items:center; gap:6px; font-size:.76rem }
+.ar-grid { display:grid; grid-template-columns:repeat(40,minmax(0,1fr)); gap:clamp(2px,.22vw,4px); margin:20px 0; padding:4px }
+.ar-grid button, .ar-legend i { display:block; width:100%; aspect-ratio:1; border:none; border-radius:32%; padding:0 }
+.ar-legend i { width:10px }
+.ar-grid button { cursor:pointer }
+.arena [data-tone=won] { background:var(--verified) }
+.arena [data-tone=tie] { background:var(--text-faint) }
+.arena [data-tone=lost] { background:var(--gold-ink); border-radius:50% }
+.arena [data-tone=veto] { background:linear-gradient(45deg, var(--warning) 43%, var(--ground) 44% 55%, var(--warning) 56%); border-radius:1px }
+.ar-grid :is(button:hover,button:focus-visible,button[aria-pressed=true]) { outline:2px solid var(--text); outline-offset:1px; z-index:1 }
+.ar-detail { padding:14px 0; border-top:1px solid var(--line-strong) }
+.ar-detail b { color:var(--text); font:500 .8rem var(--mono) }
+@media (max-width:1000px) {
+  .ar-layout { grid-template-columns:minmax(0,1fr) }
+  .ar-map { max-width:700px; width:100%; margin:auto }
+}
+@media (max-width:620px) {
+  .ar-grid { grid-template-columns:repeat(20,minmax(0,1fr)); gap:3px }
+  .ar-legend { gap:8px }
+  .sw-views .st-seg-btn { padding-inline:6px; font-size:.74rem }
+  .arena h2 { width:100% }
+  .arena .sw-run select { max-width:185px }
+}
+.arena progress { display:block; width:min(100%, 520px); margin-top:14px; accent-color:var(--verified) }

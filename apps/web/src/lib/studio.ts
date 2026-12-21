@@ -70,7 +70,7 @@ export async function fetchDatasets(): Promise<{
   datasets: DatasetRecord[];
   skippedFailedCount: number;
 }> {
-  const res = await fetch('/_alex/connect/datasets', { cache: 'no-store' });
+  const res = await fetch('/_alex/connect/datasets', { cache: 'no-store', credentials: 'same-origin' });
   if (!res.ok) throw new Error('Não foi possível carregar os conjuntos de dados.');
   const data = (await res.json()) as {
     folders?: DatasetFolder[];
@@ -87,6 +87,7 @@ export async function fetchDatasets(): Promise<{
 export async function createDatasetFolder(name: string): Promise<{ folder: DatasetFolder; folders: DatasetFolder[] }> {
   const res = await fetch('/_alex/connect/datasets/folders', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ name }),
   });
@@ -98,6 +99,7 @@ export async function createDatasetFolder(name: string): Promise<{ folder: Datas
 export async function moveDatasetFolder(datasetId: string, folderId: string): Promise<void> {
   const res = await fetch('/_alex/connect/datasets/move', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ datasetId, folderId }),
   });
@@ -107,7 +109,7 @@ export async function moveDatasetFolder(datasetId: string, folderId: string): Pr
 export async function fetchDatasetPreview(
   id: string,
 ): Promise<{ items: DatasetPreviewItem[]; buckets: Record<string, number> }> {
-  const res = await fetch(`/_alex/connect/datasets/${encodeURIComponent(id)}/preview`, { cache: 'no-store' });
+  const res = await fetch(`/_alex/connect/datasets/${encodeURIComponent(id)}/preview`, { cache: 'no-store', credentials: 'same-origin' });
   if (!res.ok) return { items: [], buckets: {} };
   const data = (await res.json()) as { items?: DatasetPreviewItem[]; buckets?: Record<string, number> };
   return { items: data.items ?? [], buckets: data.buckets ?? {} };

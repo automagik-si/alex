@@ -1,0 +1,18 @@
+[package]
+name = "alex-mount-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generic, tenant-free hot-mountable Rust plugin ABI (alex.mount.v1 / alex.organ.rpc.v1) over 64 KiB NDJSON JSON-RPC 2.0 stdio pipes"
+
+[lib]
+name = "alex_mount_abi"
+path = "src/lib.rs"
+
+[dependencies]
+alex-protocol.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["io-std", "sync", "time", "macros"] }

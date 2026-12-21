@@ -11,6 +11,7 @@ import {
 import type { SimRun } from '../lib/simworldContract';
 import { readUrlParam, replaceUrlParams } from '../lib/cityApi';
 import { buildBoardModel, GaltonBoard, OutcomeJars, type BoardView } from './GaltonBoard';
+import { ThesisArena } from './ThesisArena';
 import { SimCityView } from './SimCityView';
 import { XRayDrawer } from './XRayDrawer';
 
@@ -18,11 +19,12 @@ const SPEEDS = [1, 4, 16] as const;
 const COMPACT_QUERY = '(max-width: 760px)';
 
 /** As duas leituras da execução e a Cidade, que mostra a população em vez de uma execução. */
-type RoomView = BoardView | 'city';
+type RoomView = BoardView | 'city' | 'arena';
 
 /** `?view=city` (ou um `?citizen=` direto) abre a Cidade; `?view=cascade` abre a Cascata. */
 function initialView(): RoomView {
   const wanted = readUrlParam('view');
+  if (wanted === 'arena') return 'arena';
   if (wanted === 'city' || readUrlParam('citizen')) return 'city';
   return wanted === 'cascade' ? 'cascade' : 'matrix';
 }
@@ -95,7 +97,7 @@ export function SimWorldView({
   useEffect(() => {
     const onPop = () => {
       const next = initialView();
-      if (next === 'city') setPlaying(false);
+      if (next === 'city' || next === 'arena') setPlaying(false);
       setView(next);
     };
     window.addEventListener('popstate', onPop);
@@ -103,9 +105,9 @@ export function SimWorldView({
   }, []);
 
   const selectView = (next: RoomView) => {
-    if (next === 'city') setPlaying(false);
+    if (next === 'city' || next === 'arena') setPlaying(false);
     setView(next);
-    replaceUrlParams(next === 'city' ? { view: 'city' } : { view: next === 'cascade' ? 'cascade' : null, citizen: null });
+    replaceUrlParams(next === 'city' ? { view: 'city' } : { view: next === 'matrix' ? null : next, citizen: null });
   };
 
   useEffect(() => {
@@ -249,8 +251,20 @@ export function SimWorldView({
       <button type="button" className="st-seg-btn" aria-pressed={view === 'city'} onClick={() => selectView('city')}>
         Cidade
       </button>
+      <button type="button" className="st-seg-btn" aria-pressed={view === 'arena'} onClick={() => selectView('arena')}>
+        Arena
+      </button>
     </div>
   );
+
+  if (view === 'arena') {
+    return (
+      <section className="sw-page" aria-label="SimWorld" data-view="arena">
+        <div className="sw-bar">{viewSwitch}</div>
+        <ThesisArena />
+      </section>
+    );
+  }
 
   // A Cidade não depende da execução: abre mesmo sem simulação carregada e dispensa a reprodução.
   if (view === 'city') {

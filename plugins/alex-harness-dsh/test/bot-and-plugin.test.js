@@ -13,6 +13,7 @@ import { EventWindow } from '../src/window.js'
 import { computeMap, loadRegistry } from '../src/capmap.js'
 import { applyLoopbackBridge } from '../src/loopback-bridge.js'
 import { applySession } from '../src/session.js'
+import { projectionDefinition } from '../src/projection.js'
 import { createWatch } from '../src/bridge/watch.js'
 import { bundleClient } from '../scripts/build-client.mjs'
 
@@ -255,4 +256,79 @@ test('applySession logs and counts dropped voice items when agent.followup fails
   } finally {
     for (const d of disposers) d()
   }
+})
+
+test('HostClient.mountsStatus reads redacted GET /v1/mounts/status and exposes no mount mutation methods', async () => {
+  const { HostClient } = await import('../src/host-client.js')
+  const http = await import('node:http')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+
+  assert.equal(typeof HostClient.prototype.mountsStatus, 'function')
+  assert.equal(HostClient.prototype.mount, undefined)
+  assert.equal(HostClient.prototype.unmount, undefined)
+  assert.equal(HostClient.prototype.reloadMount, undefined)
+
+  const dir = mkdtempSync(join(tmpdir(), 'alex-dsh-mounts-'))
+  const sock = join(dir, 'control.sock')
+  const seen = []
+  const srv = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, auth: req.headers.authorization })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        schema: 'alex.mount.v1',
+        active_generation: 3,
+        shadow_mode: false,
+        mount_count: 1,
+        egress_guard_active: true,
+        mounts: [
+          {
+            id: 'sample-plugin',
+            organ_id: 'sample-organ',
+            publisher: 'sample-pub',
+            release_sequence: 3,
+            generation: 3,
+            alive: true,
+            draining: false,
+            capabilities: ['tools', 'egress_guard'],
+            tool_count: 2,
+            route_count: 1,
+            subject_count: 1,
+            worker_count: 1,
+            inflight: 0,
+          },
+        ],
+      }),
+    )
+  })
+  await new Promise((resolve) => srv.listen(sock, resolve))
+  try {
+    const client = new HostClient({ channel: () => ({ socket: sock, token: 'tok-test' }) })
+    const res = await client.mountsStatus()
+    assert.equal(res.ok, true)
+    assert.equal(res.status, 200)
+    assert.equal(res.body.schema, 'alex.mount.v1')
+    assert.equal(res.body.active_generation, 3)
+    assert.equal(res.body.egress_guard_active, true)
+    assert.equal(res.body.mounts.length, 1)
+    assert.deepEqual(seen, [{ method: 'GET', url: '/v1/mounts/status', auth: 'Bearer tok-test' }])
+  } finally {
+    await new Promise((resolve) => srv.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('projectionDefinition and package engines satisfy DSH 0.3.0-rc.1 contract', () => {
+  const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'package.json'), 'utf8'))
+  assert.equal(pkg.engines?.dsh, '>=0.3.0-rc.1 <0.4.0-0')
+
+  const def = projectionDefinition({ catalog: loadCatalog() })
+  assert.equal(typeof def.key, 'string')
+  assert.equal(Number.isSafeInteger(def.stateVersion) && def.stateVersion >= 0, true)
+  const initial = def.init()
+  assert.deepEqual(def.stateSchema.parse(initial), initial)
+  assert.deepEqual(def.wire.viewSchema.parse(def.wire.view(initial)), initial)
+  // Uninterested events must return the exact same state reference (DSH 0.3.0-rc.1 invariant).
+  assert.equal(def.apply(initial, { type: 'other/event', data: {} }), initial)
 })

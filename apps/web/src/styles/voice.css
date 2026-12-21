@@ -1,0 +1,191 @@
+.bt-voice-stage.owl-stage {
+  overflow-y: auto;
+  justify-content: safe center;
+  font: 400 0.9rem/1.45 var(--interface);
+  color: var(--text-muted);
+}
+.owl-stage .bt-voice-orb {
+  width: 148px;
+  height: 148px;
+}
+.owl-stage p {
+  margin: 3px 0;
+  max-width: 46ch;
+}
+.owl-stage .bt-voice-name {
+  color: var(--text);
+}
+.owl-sprite {
+  display: block;
+  width: 86%;
+  aspect-ratio: 108/107;
+  background: url('/alex-expressions-2x.webp') no-repeat 83.333% 0/700% 100%;
+  position: relative;
+}
+.owl-stage[data-phase='speaking'] .owl-sprite {
+  background: url('/alex-speak-2x.webp') no-repeat var(--owl-frame, 0%) 0/400% 100%;
+}
+.owl-stage[data-phase='paused'] .owl-sprite {
+  background-position-x: 100%;
+}
+.owl-stage[data-phase='thinking'] .owl-sprite {
+  background-position-x: 50%;
+}
+.owl-vote,
+.owl-controls {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.turn .owl-vote {
+  justify-content: flex-start;
+}
+.owl-vote button,
+.owl-vote input {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  padding: 5px 10px;
+  border-radius: 20px;
+  color: var(--text-muted);
+  cursor: pointer;
+  font: 500 0.78rem/1.4 var(--interface);
+}
+.owl-vote input {
+  cursor: text;
+  width: min(100%, 290px);
+}
+.owl-vote button:hover,
+.owl-vote button[aria-pressed='true'],
+.owl-stage .bt-voice-pill[aria-pressed='true'] {
+  color: var(--gold-ink);
+  border-color: var(--gold-line);
+  background: rgb(var(--gold-rgb) / 0.1);
+}
+.owl-heard,
+.owl-reply {
+  max-height: 18vh;
+  overflow: auto;
+  flex: none;
+  overflow-wrap: anywhere;
+}
+.owl-reply {
+  font: 400 1.15rem/1.45 var(--display);
+  color: var(--text);
+}
+.owl-diagnostics {
+  padding: 10px;
+  background: var(--surface);
+  text-align: left;
+  font: 400 0.76rem/1.55 var(--mono);
+  border-radius: 10px;
+}
+.owl-diagnostics p {
+  margin: 5px 0;
+}
+.owl-stage .bt-voice-pill {
+  flex: none;
+}
+
+/* Single-screen inline Owl call companion right above main chat composer */
+.owl-inline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: min(100%, 740px);
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+  border-radius: 18px;
+  border: 1px solid var(--gold-line, var(--line-strong));
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.14);
+  font: 400 0.86rem/1.4 var(--interface);
+}
+.owl-inline-presence {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.owl-inline-avatar {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: rgb(var(--gold-rgb, 217 180 90) / 0.14);
+  border: 1px solid rgb(var(--gold-rgb, 217 180 90) / 0.35);
+}
+.owl-inline-avatar .owl-sprite {
+  width: 34px;
+}
+.owl-inline-bar[data-phase='speaking'] .owl-sprite {
+  background: url('/alex-speak-2x.webp') no-repeat var(--owl-frame, 0%) 0/400% 100%;
+}
+.owl-inline-bar[data-phase='paused'] .owl-sprite {
+  background-position-x: 100%;
+}
+.owl-inline-bar[data-phase='thinking'] .owl-sprite {
+  background-position-x: 50%;
+}
+.owl-inline-copy {
+  min-width: 0;
+  flex: 1;
+}
+.owl-inline-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 0.86rem;
+}
+.owl-inline-dot {
+  color: var(--text-muted);
+}
+.owl-inline-status {
+  color: var(--text-muted);
+}
+.owl-inline-caption {
+  margin: 2px 0 0;
+  color: var(--text);
+  font-size: 0.82rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.owl-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.owl-inline-bar .bt-voice-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: 500 0.8rem/1.2 var(--interface);
+}
+.owl-inline-bar .bt-voice-pill svg {
+  width: 14px;
+  height: 14px;
+}
+.owl-inline-bar .bt-voice-pill[aria-pressed='true'] {
+  color: var(--gold-ink);
+  border-color: var(--gold-line);
+  background: rgb(var(--gold-rgb, 217 180 90) / 0.14);
+}
+.owl-inline-bar .owl-inline-end {
+  border-color: rgb(220 80 80 / 0.45);
+  color: var(--danger, #e57373);
+}

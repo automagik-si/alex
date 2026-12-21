@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import type { RuntimeStatus } from '../lib/runtime';
 import type { RoomId } from '../lib/studio';
 import { AlexandriaEmblem } from './AlexandriaDrawer';
-import { BracesIcon, MoonIcon, SunIcon } from './icons';
 
 export type Theme = 'night' | 'day';
 
@@ -18,9 +17,11 @@ interface StatusProps {
   started: boolean;
   /** O que o Alex está fazendo neste instante. */
   doing: string;
+  /** Nome ativo da identidade (`alex.identity.v1`, padrão "Alex"). */
+  identityName?: string;
 }
 
-function Status({ runtime, started, doing }: StatusProps) {
+function Status({ runtime, started, doing, identityName = 'Alex' }: StatusProps) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -54,7 +55,7 @@ function Status({ runtime, started, doing }: StatusProps) {
         <span className="status-seat" data-orb-anchor="dock" aria-hidden="true" />
         <span className="status-dot" aria-hidden="true" />
         <span className="status-text" key={started ? 'docked' : 'arrival'}>
-          {started ? <b>Alex</b> : <span>Um primeiro começo</span>}
+          {started ? <b>{identityName}</b> : <span>Um primeiro começo</span>}
           <span className="status-sub" key={started && doing ? doing : where}>{started && doing ? doing : where}</span>
         </span>
       </button>
@@ -99,6 +100,12 @@ interface TopChromeProps extends StatusProps {
   onToggleStream: () => void;
   theme: Theme;
   onToggleTheme: () => void;
+  activeJobsCount?: number;
+  jobsOpen?: boolean;
+  onToggleJobs?: () => void;
+  onOpenIdentity?: () => void;
+  /** When false (e.g. Curator everyday workspace), hides technical JSON stream & Studio chrome. */
+  allowTechnicalChrome?: boolean;
 }
 
 /** A linha do topo: emblema da Alexandria, estado do motor ou as salas do estúdio, e o seletor de tema. */
@@ -106,34 +113,41 @@ export function TopChrome({
   runtime,
   started,
   doing,
+  identityName = 'Alex',
   room,
   activeVersion,
   menuOpen,
   onToggleMenu,
   onSelectRoom,
-  streamOpen,
-  onToggleStream,
-  theme,
-  onToggleTheme,
+  activeJobsCount = 0,
+  jobsOpen = false,
+  onToggleJobs,
+  allowTechnicalChrome = true,
 }: TopChromeProps) {
-  const other = theme === 'day' ? 'Noite' : 'Dia';
-  const inStudio = room !== 'conversation';
+  const inStudio = allowTechnicalChrome && room !== 'conversation';
 
   return (
     <header className="top" data-studio={inStudio ? '' : undefined}>
-      <button
-        type="button"
-        className="wordmark alex-menu-btn"
-        aria-expanded={menuOpen}
-        aria-controls="alexandria-menu"
-        aria-label={menuOpen ? 'Fechar salas da Alexandria' : 'Abrir salas da Alexandria'}
-        title="Salas da Alexandria"
-        onClick={onToggleMenu}
-      >
-        <AlexandriaEmblem />
-        <span>Alex</span>
-        {inStudio && activeVersion && <em className="wordmark-room">{activeVersion}</em>}
-      </button>
+      {allowTechnicalChrome ? (
+        <button
+          type="button"
+          className="wordmark alex-menu-btn"
+          aria-expanded={menuOpen}
+          aria-controls="alexandria-menu"
+          aria-label={menuOpen ? 'Fechar salas da Alexandria' : 'Abrir salas da Alexandria'}
+          title="Salas da Alexandria"
+          onClick={onToggleMenu}
+        >
+          <AlexandriaEmblem />
+          <span>{identityName}</span>
+          {inStudio && activeVersion && <em className="wordmark-room">{activeVersion}</em>}
+        </button>
+      ) : (
+        <span className="wordmark">
+          <AlexandriaEmblem />
+          <span>{identityName}</span>
+        </span>
+      )}
 
       {inStudio ? (
         <nav className="studio-tabs" aria-label="Salas do estúdio">
@@ -155,32 +169,24 @@ export function TopChrome({
           })}
         </nav>
       ) : (
-        <Status runtime={runtime} started={started} doing={doing} />
+        <Status runtime={runtime} started={started} doing={doing} identityName={identityName} />
       )}
 
       <div className="top-tools">
-        {room === 'conversation' && (
+        {onToggleJobs && activeJobsCount > 0 && (
           <button
             type="button"
-            className="tool stream-toggle"
-            aria-pressed={streamOpen}
-            aria-controls="stream"
-            title="Mostrar fluxo de alterações (J)"
-            onClick={onToggleStream}
+            className="tool rfc-jobs-pill has-active"
+            aria-pressed={jobsOpen}
+            aria-controls="rfc-jobs-drawer"
+            title="Jobs em andamento e agentes de código"
+            onClick={onToggleJobs}
           >
-            <BracesIcon />
-            <span className="wide">Fluxo JSON</span>
+            <span className="rfc-jobs-dot" aria-hidden="true" />
+            <span>Jobs</span>
+            <strong className="rfc-jobs-count">· {activeJobsCount}</strong>
           </button>
         )}
-        <button
-          type="button"
-          className="tool theme-sw"
-          aria-label={`Alternar para o tema ${other}`}
-          title={`Tema ${other}`}
-          onClick={onToggleTheme}
-        >
-          {theme === 'day' ? <MoonIcon /> : <SunIcon />}
-        </button>
       </div>
     </header>
   );

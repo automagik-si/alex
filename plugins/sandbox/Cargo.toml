@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Alex two-tier sandbox plugin: 0ms OS guardrails (Bubblewrap/Landlock, Seatbelt) + Arca-compatible portable Living Box export/import"
 
+[lib]
+name = "alex_sandbox"
+path = "src/lib.rs"
+
 [[bin]]
 name = "alex-sandbox"
 path = "src/main.rs"
