@@ -228,6 +228,8 @@ pub struct TuiApp {
     pub modal: Option<ModalPicker>,
 
     pub busy: bool,
+    /// How the last run ended (drives the Herdr `done` / `error` report).
+    pub last_run_outcome: Option<crate::herdr_status::RunOutcome>,
     pub active_turn: u64,
     pub active_phase: String,
     pub turn_started_at: Option<Instant>,
@@ -265,6 +267,7 @@ impl TuiApp {
             popup_selected: 0,
             modal: None,
             busy: false,
+            last_run_outcome: None,
             active_turn: 0,
             active_phase: "Idle".into(),
             turn_started_at: None,
@@ -582,6 +585,7 @@ impl TuiApp {
         self.pending_scrollback.push(Line::default());
 
         self.busy = true;
+        self.last_run_outcome = None;
         self.active_turn = 0;
         self.active_phase = "Working".into();
         self.turn_started_at = Some(Instant::now());
@@ -791,6 +795,7 @@ impl TuiApp {
             TuiEvent::TurnStart { agent, turn } => {
                 if agent == "orchestrator" {
                     self.busy = true;
+                    self.last_run_outcome = None;
                     self.active_turn = turn;
                     self.active_phase = "Thinking".into();
                     self.turn_started_at = Some(Instant::now());
@@ -967,6 +972,7 @@ impl TuiApp {
                 ]));
             }
             TuiEvent::RunComplete { .. } => {
+                self.last_run_outcome = Some(crate::herdr_status::RunOutcome::Completed);
                 let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
@@ -978,6 +984,7 @@ impl TuiApp {
                 self.pending_scrollback.push(Line::default());
             }
             TuiEvent::RunCancelled => {
+                self.last_run_outcome = Some(crate::herdr_status::RunOutcome::Cancelled);
                 let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
@@ -993,6 +1000,7 @@ impl TuiApp {
                 self.pending_scrollback.push(Line::default());
             }
             TuiEvent::RunError(err) => {
+                self.last_run_outcome = Some(crate::herdr_status::RunOutcome::Failed(err.clone()));
                 self.stream.clear();
                 self.busy = false;
                 self.status_flash = None;
