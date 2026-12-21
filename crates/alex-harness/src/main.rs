@@ -106,8 +106,74 @@ async fn main() -> Result<()> {
         Some(cmd) if is_safe_plugin_name(cmd) && resolve_plugin_binary(cmd).is_some() => {
             return run_plugin_subcommand(cmd, &args[1..]).await;
         }
+        // Advertised by `alex plugins` ("just run `alex <plugin>`"): unlock instead of prompting the model.
+        Some(cmd) if lookup_official_plugin(cmd).is_some() => {
+            return run_plugin_subcommand(cmd, &args[1..]).await;
+        }
+        Some(cmd) if let Some(meant) = mistyped_command(cmd, args.len()) => {
+            bail!(
+                "unknown command `{cmd}`. Did you mean `alex {meant}`?\n\
+                 To send it to Alex as a prompt: alex -p \"{}\"",
+                args.join(" ")
+            );
+        }
         _ => return run_headless(&args).await,
     }
+}
+
+/// Command a bare first word was probably meant to be, or `None` when it reads as a prompt.
+fn mistyped_command(word: &str, argc: usize) -> Option<&'static str> {
+    const COMMANDS: &[&str] = &[
+        "login", "whoami", "logout", "models", "update", "plugins", "serve", "daemon", "bridges",
+        "claude", "voice", "bench", "workflow", "sandbox",
+    ];
+    match word {
+        "plugin" => return Some("plugins"),
+        "model" if argc == 1 => return Some("models"),
+        "doctor" | "status" if argc == 1 => return Some("whoami"),
+        _ => {}
+    }
+    // Several words are a prompt; only a lone word can be a typo.
+    if argc != 1 {
+        return None;
+    }
+    COMMANDS.iter().copied().find(|c| is_one_typo_away(word, c))
+}
+
+/// True when one insertion, deletion, substitution or adjacent swap turns `a` into `b`.
+fn is_one_typo_away(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (ra, rb) = (&a[start..], &b[start..]);
+    match ra.len().cmp(&rb.len()) {
+        std::cmp::Ordering::Less => ra == &rb[1..],
+        std::cmp::Ordering::Greater => &ra[1..] == rb,
+        std::cmp::Ordering::Equal => {
+            ra[1..] == rb[1..]
+                || (ra.len() >= 2 && ra[0] == rb[1] && ra[1] == rb[0] && ra[2..] == rb[2..])
+        }
+    }
+}
+
+/// The hosted gateway always needs a key; custom endpoints may not, so they are left alone.
+fn needs_sign_in(llm: &AlexLlmConfig) -> bool {
+    llm.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+        && llm.base_url.trim_end_matches('/') == DEFAULT_BASE_URL
+}
+
+/// Explain a failed run: the cause, plus the next step when the gateway rejected the credentials.
+fn headless_failure_message(status: &str, final_answer: &str) -> String {
+    if status != "llm_error" {
+        return format!("alex run ended with non-completed status `{status}`");
+    }
+    let mut msg = final_answer.trim().to_string();
+    if final_answer.contains("HTTP 401") {
+        msg.push_str("\n\nYour Alex token was rejected. Run `alex login` to sign in again.");
+    }
+    msg
 }
 
 /// Progressive, self-driving help tree (RFC 0001 §4): concatenate words to drill into any topic
@@ -1114,6 +1180,10 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         llm.context_window = cw;
     }
 
+    if needs_sign_in(&llm) {
+        bail!("you're not signed in. Run `alex login` first, then try again.");
+    }
+
     let view_mode = if parsed.events_jsonl {
         ViewMode::EventsJsonl
     } else if parsed.quiet {
@@ -1162,7 +1232,7 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         std::fs::write(&path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
     if exit_code_for_headless_status(&report.status) != 0 {
-        bail!("alex run ended with non-completed status `{}`", report.status);
+        bail!("{}", headless_failure_message(&report.status, &report.final_answer));
     }
     Ok(())
 }
@@ -1244,6 +1314,12 @@ async fn run_tui(args: &[String]) -> Result<()> {
     }
     if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
         llm.context_window = cw;
+    }
+
+    if needs_sign_in(&llm) {
+        println!("Welcome to Alex. Sign in once to start.");
+        run_login(&[]).await?;
+        llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
     }
 
     launch_interactive_tui(TuiSessionOptions {
@@ -1385,6 +1461,44 @@ mod cli_tests {
 
         let unknown = render_help(&["does", "not", "exist"]);
         assert!(unknown.contains("Available topics:"));
+    }
+
+    #[test]
+    fn mistyped_commands_are_caught_and_prompts_are_not() {
+        for (word, argc, meant) in [
+            ("lgoin", 1, "login"),
+            ("logn", 1, "login"),
+            ("update", 1, ""),
+            ("plugin", 2, "plugins"),
+            ("doctor", 1, "whoami"),
+            ("hello", 1, ""),
+            ("Fix the failing test", 1, ""),
+            ("model", 4, ""),
+            ("bencj", 3, ""),
+        ] {
+            assert_eq!(mistyped_command(word, argc).unwrap_or(""), meant, "{word}");
+        }
+    }
+
+    #[test]
+    fn sign_in_is_required_only_for_the_hosted_gateway_without_a_key() {
+        let cfg = |url: &str, key: Option<&str>| {
+            let mut c = AlexLlmConfig::new(url.to_string(), DEFAULT_MODEL.to_string(), ThinkingLevel::High);
+            c.api_key = key.map(String::from);
+            c
+        };
+        assert!(needs_sign_in(&cfg(DEFAULT_BASE_URL, None)));
+        assert!(!needs_sign_in(&cfg(DEFAULT_BASE_URL, Some("k"))));
+        assert!(!needs_sign_in(&cfg("http://127.0.0.1:8001/v1", None)));
+    }
+
+    #[test]
+    fn failed_run_reports_the_cause_and_points_rejected_tokens_to_login() {
+        let rejected = headless_failure_message("llm_error", "LLM error on turn 1: LLM fatal HTTP 401: no");
+        assert!(rejected.contains("HTTP 401") && rejected.contains("alex login"));
+        let down = headless_failure_message("llm_error", "LLM error on turn 1: HTTP 503");
+        assert!(down.contains("503") && !down.contains("alex login"));
+        assert!(headless_failure_message("gate_failed", "x").contains("gate_failed"));
     }
 
     #[test]
