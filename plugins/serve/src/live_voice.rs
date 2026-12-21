@@ -29,9 +29,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{ensure_rustls_provider, resolve_api_key_with_source};
+use alex_voice::gate::GateAction;
 use alex_voice::resample::Resampler;
-use alex_voice::vad::{Vad, VadConfig, VadEvent};
+// `Vad` stays imported for the studio.voice.v2 pipeline (`live_voice::studio`, via `super::*`).
+use alex_voice::vad::{Vad, VadConfig};
 use alex_voice::{le_from_samples, samples_from_le, wav};
+use alex_voice_plugin::audio_gate::{
+    BlindAbSwapper, CascadedAudioGate, ModelLicensePolicy, OpaqueArmAssignment, VoiceGateProfile,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
@@ -236,6 +241,14 @@ pub struct LiveVoiceConfig {
     pub voice_dir: Option<PathBuf>,
     /// Target mono PCM16 sample rate emitted on `output_audio.delta` (default 24_000 Hz).
     pub output_sample_rate: u32,
+    /// Optional Tier 1–3 audio gate profile (when `None`, runs pure-Rust Tier 0 FlatlineGuard + Tier 1 energy VAD).
+    pub audio_gate_profile: Option<VoiceGateProfile>,
+    /// Model license policy for Tier 1–3 audio gate models (default: permissive-only fail-closed).
+    pub audio_gate_policy: ModelLicensePolicy,
+    /// Optional Blind A/B swapper JSON config path (`ALEX_LIVE_AB_CONFIG`).
+    pub blind_ab_config_path: Option<PathBuf>,
+    /// Optional Blind A/B sealed JSONL receipt log path (`ALEX_LIVE_AB_LOG`).
+    pub blind_ab_log_path: Option<PathBuf>,
     /// Optional confined organ spoken-persona prompt loaded generically from workspace/alex_dir.
     pub voice_persona_prompt: Option<String>,
     /// Optional confined repo voice profile loaded generically from `.alex/voice.json`.
@@ -310,6 +323,35 @@ impl LiveVoiceConfig {
         let voice_dir = env_non_empty("ALEX_LIVE_VOICE_DIR")
             .map(PathBuf::from)
             .or_else(discover_default_voice_dir);
+        let allow_internal = env_non_empty("ALEX_LIVE_ALLOW_INTERNAL_BENCH_MODELS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let audio_gate_policy = if allow_internal {
+            ModelLicensePolicy::internal_bench_opt_in()
+        } else {
+            ModelLicensePolicy::default()
+        };
+        let audio_gate_profile = env_non_empty("ALEX_LIVE_GATE_URL").map(|url| {
+            let models: Vec<String> = env_non_empty("ALEX_LIVE_GATE_MODELS")
+                .map(|s| {
+                    s.split(',')
+                        .map(|m| m.trim().to_string())
+                        .filter(|m| !m.is_empty())
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec!["istupakov/firered-vad-onnx".into()]);
+            VoiceGateProfile {
+                profile_id: "env-sidecar-gate".into(),
+                gate_stack: format!("tier0+{}", models.join("+")),
+                model_ids: models,
+                sidecar_url: Some(url),
+                sidecar_timeout_ms: 250,
+                voice: None,
+                flatline: Default::default(),
+            }
+        });
+        let blind_ab_config_path = env_non_empty("ALEX_LIVE_AB_CONFIG").map(PathBuf::from);
+        let blind_ab_log_path = env_non_empty("ALEX_LIVE_AB_LOG").map(PathBuf::from);
 
         Self {
             llm_base_url,
@@ -321,6 +363,10 @@ impl LiveVoiceConfig {
             stt_model,
             voice_dir,
             output_sample_rate: DEFAULT_LIVE_OUTPUT_SAMPLE_RATE,
+            audio_gate_profile,
+            audio_gate_policy,
+            blind_ab_config_path,
+            blind_ab_log_path,
             voice_persona_prompt: None,
             voice_profile: None,
         }
@@ -2607,7 +2653,13 @@ struct LiveSessionState {
     output_sample_rate: u32,
     history: Arc<Mutex<Vec<Value>>>,
     expression_inertia: Arc<Mutex<ExpressionInertia>>,
-    vad: Vad,
+    gate: CascadedAudioGate,
+    blind_ab: Option<(BlindAbSwapper, OpaqueArmAssignment, VoiceGateProfile)>,
+    blind_voice_locked: bool,
+    ab_vote_recorded: bool,
+    utterance_accepted: bool,
+    last_barge_in_ms: Option<u64>,
+    last_ttft_ms: Arc<std::sync::atomic::AtomicU64>,
     in_resampler: Resampler,
     speech_buf_16k: Vec<i16>,
     vad_speech_start_ms: Option<u64>,
@@ -2643,23 +2695,66 @@ fn resolve_default_native_voice(
 }
 
 impl LiveSessionState {
-    fn new(cfg: &LiveVoiceConfig) -> Self {
+    fn new(cfg: &LiveVoiceConfig) -> Result<Self, String> {
         let input_sample_rate = DEFAULT_LIVE_OUTPUT_SAMPLE_RATE;
-        let default_voice = resolve_default_native_voice(cfg, |k| std::env::var(k).ok());
-        Self {
-            session_id: format!("live_{}", uuid::Uuid::new_v4().simple()),
+        let session_id = format!("live_{}", uuid::Uuid::new_v4().simple());
+        let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
+        let mut voice = resolve_default_native_voice(cfg, |k| std::env::var(k).ok());
+        let mut blind_voice_locked = false;
+
+        let blind_ab = match cfg.blind_ab_config_path.as_deref() {
+            Some(p) => {
+                let swapper = BlindAbSwapper::load_from_path(p, cfg.blind_ab_log_path.clone())
+                    .map_err(|_| {
+                        "blind A/B audio gate configuration failed validation".to_string()
+                    })?;
+                let (opaque, prof) = swapper.assign(&session_id, &call_id);
+                if let Some(v) = prof.voice.as_deref()
+                    && is_safe_voice_id(v)
+                {
+                    voice = v.to_string();
+                    blind_voice_locked = true;
+                }
+                Some((swapper, opaque, prof))
+            }
+            None => None,
+        };
+
+        let gate_profile = blind_ab
+            .as_ref()
+            .map(|(_, _, p)| p.clone())
+            .or_else(|| cfg.audio_gate_profile.clone())
+            .unwrap_or_else(VoiceGateProfile::energy_default);
+        let gate_policy = match blind_ab.as_ref() {
+            Some((sw, _, _)) => ModelLicensePolicy::strictest(cfg.audio_gate_policy, sw.policy()),
+            None => cfg.audio_gate_policy,
+        };
+        let is_blind = blind_ab.is_some();
+        let gate = CascadedAudioGate::new(gate_profile, gate_policy).map_err(|err| {
+            if is_blind {
+                "audio gate initialization failed".to_string()
+            } else {
+                format!("audio gate initialization failed: {err:#}")
+            }
+        })?;
+
+        Ok(Self {
+            session_id,
             instructions: "You are Alex, a warm, concise voice-first assistant.".into(),
-            voice: default_voice,
+            voice,
             allow_delegation: true,
             ack_filler: true,
             input_sample_rate,
             output_sample_rate: cfg.output_sample_rate,
             history: Arc::new(Mutex::new(Vec::new())),
             expression_inertia: Arc::new(Mutex::new(ExpressionInertia::default())),
-            vad: Vad::new(VadConfig {
-                sample_rate: VAD_SAMPLE_RATE,
-                ..VadConfig::default()
-            }),
+            gate,
+            blind_ab,
+            blind_voice_locked,
+            ab_vote_recorded: false,
+            utterance_accepted: false,
+            last_barge_in_ms: None,
+            last_ttft_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             in_resampler: Resampler::new(input_sample_rate, VAD_SAMPLE_RATE),
             speech_buf_16k: Vec::new(),
             vad_speech_start_ms: None,
@@ -2670,6 +2765,16 @@ impl LiveSessionState {
             pending_completion: None,
             active_cancel: None,
             active_task: None,
+        })
+    }
+
+    /// Client-visible voice identifier: kept neutral (`"blind"`) during Blind A/B sessions so
+    /// distinct arm voice slugs never unblind the listener before voting.
+    fn visible_voice(&self) -> &str {
+        if self.blind_ab.is_some() {
+            "blind"
+        } else {
+            &self.voice
         }
     }
 
@@ -2750,6 +2855,9 @@ async fn speak_and_emit(
     output_sample_rate: u32,
     out_tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &watch::Receiver<bool>,
+    is_blind: bool,
+    ttft_slot: &Arc<std::sync::atomic::AtomicU64>,
+    turn_started: std::time::Instant,
     turn_id: Option<&str>,
     telemetry: Option<&VoiceTelemetrySink>,
 ) -> (TtsStage, Option<Value>) {
@@ -2761,6 +2869,7 @@ async fn speak_and_emit(
     if normalized.is_empty() || looks_unspeakable_raw_output(&normalized) {
         return (TtsStage::default(), None);
     }
+    let mut recorded_ttft = false;
     if let Some(expr) = expression {
         let update = ExpressionUpdate::some(expr, intensity, ExpressionSource::Voice);
         let _ = out_tx.send(update.to_frameless_event());
@@ -2787,10 +2896,18 @@ async fn speak_and_emit(
         }
         spoken_all.push_str(sentence);
 
-        let _ = out_tx.send(json!({
-            "type": "output_transcript.added",
-            "item": { "text": sentence },
-        }));
+        if out_tx
+            .send(json!({
+                "type": "output_transcript.added",
+                "item": { "text": sentence },
+            }))
+            .is_ok()
+            && !recorded_ttft
+        {
+            let elapsed_ms = (turn_started.elapsed().as_millis() as u64).max(1);
+            ttft_slot.store(elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+            recorded_ttft = true;
+        }
 
         if let Some(tts_url) = cfg.tts_url.as_deref() {
             // Apply subtle Drama 3 delivery tag on the opening sentence only if the text lacks one.
@@ -2857,9 +2974,14 @@ async fn speak_and_emit(
                             )
                             .await;
                     }
+                    let msg = if is_blind {
+                        "tts backend error".to_string()
+                    } else {
+                        err
+                    };
                     let _ = out_tx.send(json!({
                         "type": "error",
-                        "message": err,
+                        "message": msg,
                     }));
                 }
             }
@@ -2937,8 +3059,11 @@ fn spawn_voice_brain_turn(
     let ack_filler = state.ack_filler;
     let voice_id = state.voice.clone();
     let out_rate = state.output_sample_rate;
+    let is_blind = state.blind_ab.is_some();
+    let ttft_slot = Arc::clone(&state.last_ttft_ms);
 
     let handle = tokio::spawn(async move {
+        let turn_started = std::time::Instant::now();
         let voice_ref = load_inline_voice_reference(cfg.voice_dir.as_deref(), &voice_id);
         let mut history_snap = history_shared.lock().await.clone();
         let caller_utterance_raw = history_snap
@@ -3065,7 +3190,12 @@ fn spawn_voice_brain_turn(
                         })
                         .await;
                 }
-                let _ = out_tx.send(json!({ "type": "error", "message": e }));
+                let msg = if is_blind {
+                    "voice brain error".to_string()
+                } else {
+                    e
+                };
+                let _ = out_tx.send(json!({ "type": "error", "message": msg }));
                 return;
             }
         };
@@ -3111,6 +3241,9 @@ fn spawn_voice_brain_turn(
                         out_rate,
                         &out_tx,
                         &cancel_rx,
+                        is_blind,
+                        &ttft_slot,
+                        turn_started,
                         Some(&turn_id),
                         telemetry.as_ref(),
                     )
@@ -3167,6 +3300,9 @@ fn spawn_voice_brain_turn(
                             out_rate,
                             &out_tx,
                             &cancel_rx,
+                            is_blind,
+                            &ttft_slot,
+                            turn_started,
                             Some(&turn_id),
                             telemetry.as_ref(),
                         )
@@ -3267,17 +3403,32 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
         .map(|(k, _)| k)
         .filter(|k| !k.is_empty());
 
-    let mut state = LiveSessionState::new(&cfg);
+    let mut state = match LiveSessionState::new(&cfg) {
+        Ok(s) => s,
+        Err(msg) => {
+            let _ = out_tx.send(json!({
+                "type": "error",
+                "message": msg,
+            }));
+            return;
+        }
+    };
 
+    let mut session_payload = json!({
+        "id": state.session_id,
+        "voice": state.visible_voice(),
+        "sample_rate": state.output_sample_rate,
+        "stt_enabled": cfg.stt_url.is_some(),
+        "tts_enabled": cfg.tts_url.is_some(),
+    });
+    // Blind A/B: expose ONLY opaque arm_label (NEVER revealed_profile_id, voice slug, or model_ids!).
+    if let Some((_, opaque, _)) = &state.blind_ab {
+        session_payload["ab_arm_label"] = json!(opaque.arm_label);
+        session_payload["ab_call_id"] = json!(opaque.call_id);
+    }
     let _ = out_tx.send(json!({
         "type": "session.started",
-        "session": {
-            "id": state.session_id,
-            "voice": state.voice,
-            "sample_rate": state.output_sample_rate,
-            "stt_enabled": cfg.stt_url.is_some(),
-            "tts_enabled": cfg.tts_url.is_some(),
-        }
+        "session": session_payload,
     }));
 
     loop {
@@ -3362,7 +3513,8 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                     {
                         state.instructions = inst.to_string();
                     }
-                    if let Some(v) = sess.get("voice").and_then(Value::as_str)
+                    if !state.blind_voice_locked
+                        && let Some(v) = sess.get("voice").and_then(Value::as_str)
                         && is_safe_voice_id(v)
                     {
                         state.voice = v.to_string();
@@ -3407,7 +3559,7 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                     "type": "session.updated",
                     "session": {
                         "id": state.session_id,
-                        "voice": state.voice,
+                        "voice": state.visible_voice(),
                         "sample_rate": state.output_sample_rate,
                         "stt_enabled": cfg.stt_url.is_some(),
                         "tts_enabled": cfg.tts_url.is_some(),
@@ -3561,23 +3713,114 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                 let raw_samples = samples_from_le(&pcm_bytes);
                 let mut resampled_16k = Vec::new();
                 state.in_resampler.process_i16(&raw_samples, &mut resampled_16k);
-                let vad_events = state.vad.push(&resampled_16k);
+                let assistant_speaking = state.is_speech_active();
+                let decisions = match state
+                    .gate
+                    .evaluate_16k(&state.session_id, &resampled_16k, assistant_speaking)
+                    .await
+                {
+                    Ok(ds) => ds,
+                    Err(err) => {
+                        let msg = if state.blind_ab.is_some() {
+                            "audio gate rejected frame".to_string()
+                        } else {
+                            format!("audio gate failed closed: {err:#}")
+                        };
+                        let _ = out_tx.send(json!({
+                            "type": "error",
+                            "message": msg,
+                        }));
+                        continue;
+                    }
+                };
 
-                let mut speech_ended = false;
-                for ev in vad_events {
-                    match ev {
-                        VadEvent::SpeechStart { .. } => {
-                            // True instant barge-in on user voice onset!
-                            state.cancel_active_speech(&out_tx, true);
+                // Replay resolved decisions in exact order (matching `CascadedAudioGate::speaking`)
+                // so mixed sequences like `[SpeechEnd, FloorTake]` and `[SpeechStart, SpeechEnd]`
+                // maintain identical utterance state while passive overrides never trigger barge-in
+                // or enter the STT buffer.
+                let chunk_is_passive = decisions.iter().any(|d| d.action.is_passive_override());
+                let mut buffered_chunk = false;
+                let mut barge_in_done = false;
+                // (utterance PCM, server-side onset t0) pairs closed by `SpeechEnd` in this chunk.
+                let mut completed_utts: Vec<(Vec<i16>, Option<u64>)> = Vec::new();
+
+                for (idx, d) in decisions.iter().enumerate() {
+                    // Emit opaque gate decision telemetry: when Blind A/B is active, omit
+                    // tier, latency_us, model_id, and license_class so CPU vs GPU arms cannot
+                    // be unblinded during the call!
+                    if d.action != GateAction::Silence {
+                        let ev = if let Some((_, opaque, _)) = &state.blind_ab {
+                            json!({
+                                "type": "gate.decision",
+                                "action": d.action.as_str(),
+                                "speech_prob": d.speech_prob,
+                                "arm_label": opaque.arm_label,
+                            })
+                        } else {
+                            json!({
+                                "type": "gate.decision",
+                                "tier": d.tier,
+                                "action": d.action.as_str(),
+                                "speech_prob": d.speech_prob,
+                                "latency_us": d.latency_us,
+                                "model_id": d.model_id,
+                                "license_class": d.license_class.as_str(),
+                            })
+                        };
+                        let _ = out_tx.send(ev);
+                    }
+                    if !chunk_is_passive && d.action.triggers_barge_in() {
+                        // Server-side speech onset (mic_vad t0) is stamped once per accepted
+                        // utterance, not on every onset-class decision.
+                        if !state.utterance_accepted {
                             state.vad_speech_start_ms =
                                 telemetry.as_ref().map(|t| t.recorder.monotonic_ms());
                         }
-                        VadEvent::SpeechEnd { .. } => {
-                            speech_ended = true;
+                        state.utterance_accepted = true;
+                        if !barge_in_done {
+                            barge_in_done = true;
+                            if assistant_speaking {
+                                state.last_barge_in_ms = Some(d.latency_us / 1000);
+                            }
+                            // True instant barge-in ONLY on SpeechStart/FloorTake/Act/Speak —
+                            // Backchannel / IgnoreSideTalk / ListenPassively NEVER interrupt!
+                            state.cancel_active_speech(&out_tx, true);
+                        }
+                        if !buffered_chunk {
+                            let room =
+                                MAX_STT_UTT_SAMPLES.saturating_sub(state.speech_buf_16k.len());
+                            if room > 0 {
+                                state.speech_buf_16k.extend_from_slice(
+                                    &resampled_16k[..resampled_16k.len().min(room)],
+                                );
+                            }
+                            buffered_chunk = true;
+                        }
+                    } else if d.action == GateAction::SpeechEnd {
+                        let was_accepted = std::mem::take(&mut state.utterance_accepted);
+                        let has_later_onset = !chunk_is_passive
+                            && decisions[idx + 1..]
+                                .iter()
+                                .any(|later| later.action.triggers_barge_in());
+                        if was_accepted && !chunk_is_passive && !buffered_chunk && !has_later_onset
+                        {
+                            let room =
+                                MAX_STT_UTT_SAMPLES.saturating_sub(state.speech_buf_16k.len());
+                            if room > 0 {
+                                state.speech_buf_16k.extend_from_slice(
+                                    &resampled_16k[..resampled_16k.len().min(room)],
+                                );
+                            }
+                            buffered_chunk = true;
+                        }
+                        let utt = std::mem::take(&mut state.speech_buf_16k);
+                        let utt_t0 = state.vad_speech_start_ms.take();
+                        if was_accepted && !utt.is_empty() {
+                            completed_utts.push((utt, utt_t0));
                         }
                     }
                 }
-                if state.vad.speaking() || speech_ended {
+                if !buffered_chunk && !chunk_is_passive && state.utterance_accepted {
                     let room = MAX_STT_UTT_SAMPLES.saturating_sub(state.speech_buf_16k.len());
                     if room > 0 {
                         state
@@ -3585,11 +3828,10 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                             .extend_from_slice(&resampled_16k[..resampled_16k.len().min(room)]);
                     }
                 }
-                if speech_ended && !state.speech_buf_16k.is_empty() {
-                    let utt = std::mem::take(&mut state.speech_buf_16k);
+                for (utt, utt_t0) in completed_utts {
                     let audio_ms = ((utt.len() as u64) * 1000) / (VAD_SAMPLE_RATE as u64).max(1);
                     let now_mono = telemetry.as_ref().map(|t| t.recorder.monotonic_ms()).unwrap_or(0);
-                    let t0 = state.vad_speech_start_ms.take().unwrap_or(now_mono);
+                    let t0 = utt_t0.unwrap_or(now_mono);
                     let stt_start_rel = now_mono.saturating_sub(t0);
                     let mic_vad_stage = MicVadStage {
                         start_ms: Some(0),
@@ -3632,21 +3874,27 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                                 empty_transcript: Some(false),
                                 model_alias: Some(cfg.stt_model.clone()),
                             };
-                            spawn_voice_brain_turn(
-                                &mut state,
-                                Arc::clone(&cfg),
-                                http.clone(),
-                                out_tx.clone(),
-                                api_key.clone(),
-                                None,
-                                telemetry.clone(),
-                                mic_vad_stage,
-                                stt_stage,
-                                t0,
-                                tid,
-                            );
+                            // If a later onset in the same batch already gave the user the floor
+                            // (e.g. `[SpeechEnd, FloorTake]`), suppress the stale reply to the
+                            // closed utterance while the user is actively speaking.
+                            if !state.utterance_accepted {
+                                spawn_voice_brain_turn(
+                                    &mut state,
+                                    Arc::clone(&cfg),
+                                    http.clone(),
+                                    out_tx.clone(),
+                                    api_key.clone(),
+                                    None,
+                                    telemetry.clone(),
+                                    mic_vad_stage,
+                                    stt_stage,
+                                    t0,
+                                    tid,
+                                );
+                            }
                         }
                         Ok(_) => {
+                            state.gate.record_false_trigger();
                             if let Some(sink) = &telemetry {
                                 sink.recorder
                                     .record_voice_turn(VoiceTurnRecord {
@@ -3723,7 +3971,69 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                                     })
                                     .await;
                             }
-                            let _ = out_tx.send(json!({ "type": "error", "message": err }));
+                            let msg = if state.blind_ab.is_some() {
+                                "stt backend error".to_string()
+                            } else {
+                                err
+                            };
+                            let _ = out_tx.send(json!({ "type": "error", "message": msg }));
+                        }
+                    }
+                }
+            }
+            "ab.vote" => {
+                if let Some((swapper, opaque, prof)) = &state.blind_ab {
+                    if state.ab_vote_recorded {
+                        let _ = out_tx.send(json!({
+                            "type": "error",
+                            "message": "blind A/B vote already recorded for this call",
+                        }));
+                        continue;
+                    }
+                    let Some(vote) = frame
+                        .get("preference_vote")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        let _ = out_tx.send(json!({
+                            "type": "error",
+                            "message": "missing or blank blind A/B preference_vote",
+                        }));
+                        continue;
+                    };
+                    if !swapper.is_valid_vote_for_config(&vote) {
+                        let _ = out_tx.send(json!({
+                            "type": "error",
+                            "message": "invalid blind A/B preference_vote for configured arms",
+                        }));
+                        continue;
+                    }
+                    // Strictly server-measured telemetry (never trust client-supplied counters or ttft_ms!).
+                    let raw_ttft = state.last_ttft_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    let ttft_ms = (raw_ttft > 0).then_some(raw_ttft);
+                    let rec = swapper.build_receipt(
+                        opaque,
+                        prof,
+                        ttft_ms,
+                        state.last_barge_in_ms,
+                        state.gate.false_trigger_count(),
+                        Some(vote),
+                    );
+                    match swapper.record_receipt(&rec) {
+                        Ok(()) => {
+                            state.ab_vote_recorded = true;
+                            let _ = out_tx.send(json!({
+                                "type": "ab.vote.recorded",
+                                "arm_label": opaque.arm_label,
+                                "call_id": opaque.call_id,
+                            }));
+                        }
+                        Err(_) => {
+                            let _ = out_tx.send(json!({
+                                "type": "error",
+                                "message": "failed to persist blind A/B vote",
+                            }));
                         }
                     }
                 }
@@ -3869,7 +4179,12 @@ pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
                                     })
                                     .await;
                             }
-                            let _ = out_tx.send(json!({ "type": "error", "message": err }));
+                            let msg = if state.blind_ab.is_some() {
+                                "stt backend error".to_string()
+                            } else {
+                                err
+                            };
+                            let _ = out_tx.send(json!({ "type": "error", "message": msg }));
                         }
                     }
                 }
@@ -4247,6 +4562,10 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: Some(tmp.clone()),
             output_sample_rate: 24_000,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
             voice_persona_prompt: None,
             voice_profile: None,
         };
@@ -4365,6 +4684,10 @@ mod tests {
                 stt_model: "whisper-1".into(),
                 voice_dir: None,
                 output_sample_rate: 24_000,
+                audio_gate_profile: None,
+                audio_gate_policy: ModelLicensePolicy::default(),
+                blind_ab_config_path: None,
+                blind_ab_log_path: None,
                 voice_persona_prompt: None,
                 voice_profile: None,
             };
@@ -4416,6 +4739,10 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
             voice_persona_prompt: None,
             voice_profile: None,
         };
@@ -4536,12 +4863,17 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
             voice_persona_prompt: None,
             voice_profile: None,
         };
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
 
+        let ttft_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (_, done_ev) = speak_and_emit(
             &http,
             &cfg,
@@ -4552,6 +4884,9 @@ mod tests {
             24_000,
             &out_tx,
             &cancel_rx,
+            false,
+            &ttft_slot,
+            std::time::Instant::now(),
             None,
             None,
         )
@@ -4627,6 +4962,10 @@ mod tests {
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -4984,6 +5323,10 @@ mod tests {
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -5232,6 +5575,10 @@ mod tests {
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         };
         cfg.apply_confined_voice_profile_with_env(loaded.clone(), |_| None);
         assert_eq!(
@@ -5271,6 +5618,10 @@ mod tests {
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         };
         cfg_disabled.apply_confined_voice_profile_with_env(loaded.clone(), |k| match k {
             "ALEX_LIVE_TTS_URL" => Some("off".into()),
@@ -5297,6 +5648,10 @@ mod tests {
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         };
         cfg_opt_out.apply_confined_voice_profile_with_env(opt_out, |_| None);
         assert_eq!(cfg_opt_out.stt_url, None);

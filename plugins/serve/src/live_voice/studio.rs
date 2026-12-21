@@ -2478,6 +2478,10 @@ mod gateway_tests {
             output_sample_rate: RATE,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         }
     }
 
@@ -2504,6 +2508,10 @@ mod gateway_tests {
             output_sample_rate: RATE,
             voice_persona_prompt: None,
             voice_profile: None,
+            audio_gate_profile: None,
+            audio_gate_policy: ModelLicensePolicy::default(),
+            blind_ab_config_path: None,
+            blind_ab_log_path: None,
         };
         cfg.apply_confined_voice_profile_with_env(vp, |_| None);
 

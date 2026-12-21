@@ -11,6 +11,7 @@
 //! - [`resample::Resampler`] and [`wav`]: format plumbing.
 
 pub mod echo;
+pub mod gate;
 pub mod mic;
 pub mod owner;
 pub mod queue;
