@@ -1149,7 +1149,7 @@ impl Daemon {
 
         let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
         let cmd_gen = self.command_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let turn_id = format!("alex-cmd-{seq}");
+        let turn_id = format!("alex-cmd-{}-{seq}", self.boot_id);
         let response_id = format!("{}-r{seq}", self.boot_id);
         let decision_id = format!("{}-d{seq}", self.boot_id);
         // Never allow EndUser turns to read or mutate the Owner's persisted session history.
@@ -1298,7 +1298,7 @@ impl Daemon {
 
         let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
         let cmd_gen = self.command_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let turn_id = format!("alex-cmd-{seq}");
+        let turn_id = format!("alex-cmd-{}-{seq}", self.boot_id);
         let response_id = format!("{}-r{seq}", self.boot_id);
         let decision_id = format!("{}-d{seq}", self.boot_id);
 
@@ -1481,7 +1481,7 @@ impl Daemon {
 
         let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
         let cmd_gen = self.command_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let turn_id = format!("alex-cmd-{seq}");
+        let turn_id = format!("alex-cmd-{}-{seq}", self.boot_id);
         let response_id = format!("{}-r{seq}", self.boot_id);
         let decision_id = format!("{}-d{seq}", self.boot_id);
 
@@ -1602,7 +1602,10 @@ impl Daemon {
         Ok((canonical_sid, turn_id, response_id))
     }
 
-    async fn reset_canonical_session(&self) -> crate::canonical_session::CanonicalSessionSnapshot {
+    async fn reset_canonical_session(&self) -> Result<crate::canonical_session::CanonicalSessionSnapshot> {
+        // Persist and commit canonical session reset BEFORE mutating in-memory daemon state
+        // so a disk write failure leaves the active session intact (fail-closed).
+        let snap = self.canonical_session.reset()?;
         let _ = self.cancel_active().await;
         let fresh_sys = resolve_system_prompt_with_alex_dir(
             &self.cfg.cwd,
@@ -1627,7 +1630,7 @@ impl Daemon {
         }
         *self.cancel_tx.lock().await = None;
         self.ui_connect.reset_session();
-        self.canonical_session.reset()
+        Ok(snap)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2855,7 +2858,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         bus,
         attachments: AtomicU64::new(0),
         command_gen: AtomicU64::new(0),
-        turn_seq: AtomicU64::new(1),
+        turn_seq: AtomicU64::new(canonical_session.next_turn_seq_hint()),
         session: Mutex::new(SessionState {
             model: start_model.clone(),
             thinking: start_thinking,
@@ -6347,10 +6350,16 @@ where
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nevent: session.snapshot\ndata: {snap_json}\n\n"
             );
-            if stream.write_all(header.as_bytes()).await.is_err() {
+            let sse_write_timeout = Duration::from_secs(5);
+            if tokio::time::timeout(sse_write_timeout, async {
+                stream.write_all(header.as_bytes()).await?;
+                stream.flush().await
+            })
+            .await
+            .map_or(true, |r| r.is_err())
+            {
                 return;
             }
-            let _ = stream.flush().await;
             let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -6370,29 +6379,29 @@ where
                             None => std::future::pending::<()>().await,
                         }
                     } => {
-                        let _ = stream
-                            .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_expired\"}\n\n")
-                            .await;
-                        let _ = stream.flush().await;
+                        let _ = tokio::time::timeout(sse_write_timeout, async {
+                            stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_expired\"}\n\n").await?;
+                            stream.flush().await
+                        }).await;
                         break;
                     }
                     rev = revocations.recv() => {
                         match rev {
                             Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
-                                let _ = stream
-                                    .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                    .await;
-                                let _ = stream.flush().await;
+                                let _ = tokio::time::timeout(sse_write_timeout, async {
+                                    stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                    stream.flush().await
+                                }).await;
                                 break;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 if let Some(ref d) = bound_cookie_digest
                                     && !daemon.sessions.is_digest_active(d).await
                                 {
-                                    let _ = stream
-                                        .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                        .await;
-                                    let _ = stream.flush().await;
+                                    let _ = tokio::time::timeout(sse_write_timeout, async {
+                                        stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                        stream.flush().await
+                                    }).await;
                                     break;
                                 }
                             }
@@ -6404,16 +6413,21 @@ where
                         if let Some(ref d) = bound_cookie_digest
                             && !daemon.sessions.is_digest_active(d).await
                         {
-                            let _ = stream
-                                .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                .await;
-                            let _ = stream.flush().await;
+                            let _ = tokio::time::timeout(sse_write_timeout, async {
+                                stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                stream.flush().await
+                            }).await;
                             break;
                         }
-                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                        if tokio::time::timeout(sse_write_timeout, async {
+                            stream.write_all(b": keepalive\n\n").await?;
+                            stream.flush().await
+                        })
+                        .await
+                        .map_or(true, |r| r.is_err())
+                        {
                             break;
                         }
-                        let _ = stream.flush().await;
                     }
                     ev = rx.recv() => {
                         match ev {
@@ -6424,19 +6438,24 @@ where
                                 if let Some(ref d) = bound_cookie_digest
                                     && !daemon.sessions.is_digest_active(d).await
                                 {
-                                    let _ = stream
-                                        .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                        .await;
-                                    let _ = stream.flush().await;
+                                    let _ = tokio::time::timeout(sse_write_timeout, async {
+                                        stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                        stream.flush().await
+                                    }).await;
                                     break;
                                 }
                                 last_seq = sess_ev.seq;
                                 if let Ok(data) = serde_json::to_string(&sess_ev) {
                                     let frame = format!("event: {}\ndata: {data}\n\n", sess_ev.event);
-                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                    if tokio::time::timeout(sse_write_timeout, async {
+                                        stream.write_all(frame.as_bytes()).await?;
+                                        stream.flush().await
+                                    })
+                                    .await
+                                    .map_or(true, |r| r.is_err())
+                                    {
                                         break;
                                     }
-                                    let _ = stream.flush().await;
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -6596,8 +6615,20 @@ where
                     return;
                 }
             }
-            let snap = daemon.reset_canonical_session().await;
-            let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "session": snap })).await;
+            match daemon.reset_canonical_session().await {
+                Ok(snap) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "session": snap })).await;
+                }
+                Err(err) => {
+                    eprintln!("warn: POST /_alex/session/reset failed: {err:#}");
+                    let _ = write_http_json(
+                        &mut stream,
+                        500,
+                        &json!({ "ok": false, "error": "Failed to persist canonical session reset" }),
+                    )
+                    .await;
+                }
+            }
         }
         ("GET", "/health") => {
             let _ = write_http_json(
@@ -13742,6 +13773,25 @@ mod tests {
         assert!(r1_buf.contains(&orig_session_id), "restart must preserve session_id: {r1_buf}");
         assert!(r1_buf.contains("From Attached TUI!"), "restart must preserve TUI turn: {r1_buf}");
         assert!(r1_buf.contains("From API!"), "restart must preserve API turn: {r1_buf}");
+
+        // 6b. Submitting a new message AFTER restart MUST mint a unique turn_id (never collide with daemon #1's IDs!).
+        let first_boot_turn_id = msg_json["turn_id"].as_str().unwrap().to_string();
+        let post_restart_msg = json!({ "message": "ping from api", "source": "web" });
+        let (c_post, b_post) =
+            tcp_http_raw(addr2, "POST", "/_alex/session/message", &secret2, Some(post_restart_msg)).await;
+        assert_eq!(c_post, 202, "post-restart message failed: {b_post}");
+        let post_json: Value = serde_json::from_str(&b_post).unwrap();
+        let post_turn_id = post_json["turn_id"].as_str().unwrap().to_string();
+        assert!(
+            post_turn_id.starts_with("alex-cmd-"),
+            "post-restart turn_id must retain alex-cmd- prefix: {post_turn_id}"
+        );
+        assert_ne!(
+            post_turn_id, first_boot_turn_id,
+            "post-restart turn_id MUST NOT collide with pre-restart turn_id"
+        );
+        read_sse_until(&mut rsub1, &mut r1_buf, &post_turn_id).await;
+        read_sse_until(&mut rsub1, &mut r1_buf, "event: turn.done").await;
 
         // 7. POST /_alex/session/reset (via bearer token, simulating TUI `/new`) clears BOTH subscribers with event: session.reset!
         let (c_rst, b_rst) =

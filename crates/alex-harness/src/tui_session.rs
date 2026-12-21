@@ -612,6 +612,26 @@ pub fn normalize_attach_base_url(raw: &str) -> Result<String> {
     if after_scheme.is_empty() || after_scheme.starts_with('/') {
         bail!("--attach URL is missing a host (got `{trimmed}`)");
     }
+    if base.starts_with("http://") {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let host_lower = host.to_ascii_lowercase();
+        let is_loopback = host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower == "::1"
+            || host_lower
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            bail!(
+                "plaintext http:// --attach is only permitted for loopback hosts (localhost, *.localhost, 127.0.0.0/8, ::1); use https:// for `{host}`"
+            );
+        }
+    }
     Ok(base)
 }
 
@@ -886,6 +906,9 @@ pub struct CanonicalTuiBridge {
     base_url: String,
     session_id: Option<String>,
     last_seq: u64,
+    last_snapshot_rev: u64,
+    last_snapshot_turns_len: usize,
+    last_snapshot_busy: bool,
     replayed_snapshot: bool,
     turn_counter: u64,
     active_turn_id: Option<String>,
@@ -960,7 +983,7 @@ impl CanonicalTuiBridge {
             "turn.child_tool_finished" | "child_tool_finished" => self.handle_child_tool_finished(payload),
             "turn.child_finished" | "child_finished" => self.handle_child_finished(payload),
             "turn.done" | "turn_finished" => self.handle_turn_done(payload),
-            "turn.stopped" => self.handle_turn_stopped(),
+            "turn.stopped" => self.handle_turn_stopped(payload),
             "session.reset" | "reset" => self.handle_reset(payload),
             _ => Vec::new(),
         };
@@ -970,25 +993,49 @@ impl CanonicalTuiBridge {
     fn handle_snapshot(&mut self, snap: &Value) -> Vec<TuiEvent> {
         let mut out = Vec::new();
         let sid = snap["session_id"].as_str().unwrap_or("canonical").to_string();
+        let prev_seq = self.last_seq;
         let seq = snap["seq"].as_u64().unwrap_or(0);
+        let rev = snap["rev"].as_u64().unwrap_or(0);
+        let busy = snap["busy"].as_bool().unwrap_or(false);
+        let turns_len = snap["turns"].as_array().map_or(0, Vec::len);
         let session_changed = self.session_id.as_deref() != Some(sid.as_str());
+        let state_unchanged = self.replayed_snapshot
+            && !session_changed
+            && seq == prev_seq
+            && rev == self.last_snapshot_rev
+            && turns_len == self.last_snapshot_turns_len
+            && busy == self.last_snapshot_busy
+            && self.active_turn_id.is_some() == busy;
+
         self.session_id = Some(sid.clone());
         self.last_seq = seq;
+        self.last_snapshot_rev = rev;
+        self.last_snapshot_turns_len = turns_len;
+        self.last_snapshot_busy = busy;
 
-        if self.replayed_snapshot && !session_changed {
+        if state_unchanged {
             return out;
         }
+        let is_reconnect = self.replayed_snapshot;
         self.replayed_snapshot = true;
+        let had_active_or_history = self.active_turn_id.is_some() || self.turn_counter > 0 || is_reconnect;
         self.active_turn_id = None;
 
-        if session_changed && self.turn_counter > 0 {
-            out.push(TuiEvent::SessionReset { notice: None });
+        if is_reconnect && had_active_or_history {
+            let notice = if session_changed {
+                None
+            } else {
+                Some("Reconnected — synced latest canonical session".to_string())
+            };
+            out.push(TuiEvent::SessionReset { notice });
         }
 
-        out.push(TuiEvent::SystemNotice(format!(
-            "Attached to canonical session `{sid}` ({})",
-            self.base_url
-        )));
+        if !is_reconnect || session_changed {
+            out.push(TuiEvent::SystemNotice(format!(
+                "Attached to canonical session `{sid}` ({})",
+                self.base_url
+            )));
+        }
 
         if let Some(turns) = snap["turns"].as_array() {
             for turn in turns {
@@ -1088,6 +1135,11 @@ impl CanonicalTuiBridge {
 
         self.turn_counter += 1;
         self.active_turn_id = (!turn_id.is_empty()).then_some(turn_id);
+        if let Some(rev) = payload["rev"].as_u64() {
+            self.last_snapshot_rev = rev;
+        }
+        self.last_snapshot_turns_len = self.last_snapshot_turns_len.saturating_add(2);
+        self.last_snapshot_busy = true;
         out.push(TuiEvent::TurnStart {
             agent: "orchestrator".into(),
             turn: self.turn_counter,
@@ -1237,6 +1289,10 @@ impl CanonicalTuiBridge {
 
     fn handle_turn_done(&mut self, payload: &Value) -> Vec<TuiEvent> {
         self.active_turn_id = None;
+        if let Some(rev) = payload["rev"].as_u64() {
+            self.last_snapshot_rev = rev;
+        }
+        self.last_snapshot_busy = payload["busy"].as_bool().unwrap_or(false);
         let turn_obj = payload.get("turn").unwrap_or(payload);
         let status = turn_obj["status"].as_str().unwrap_or("done");
         let err = turn_obj["error"].as_str().map(str::to_string);
@@ -1265,8 +1321,12 @@ impl CanonicalTuiBridge {
         out
     }
 
-    fn handle_turn_stopped(&mut self) -> Vec<TuiEvent> {
+    fn handle_turn_stopped(&mut self, payload: &Value) -> Vec<TuiEvent> {
         self.active_turn_id = None;
+        if let Some(rev) = payload["rev"].as_u64() {
+            self.last_snapshot_rev = rev;
+        }
+        self.last_snapshot_busy = payload["busy"].as_bool().unwrap_or(false);
         vec![TuiEvent::RunCancelled]
     }
 
@@ -1274,6 +1334,10 @@ impl CanonicalTuiBridge {
         self.active_turn_id = None;
         self.local_turn_ids.clear();
         self.pending_local_user_text = None;
+        self.turn_counter = 0;
+        self.last_snapshot_rev = payload["rev"].as_u64().unwrap_or(1);
+        self.last_snapshot_turns_len = 0;
+        self.last_snapshot_busy = false;
         if let Some(new_sid) = payload["session_id"].as_str() {
             self.session_id = Some(new_sid.to_string());
         }
@@ -2216,6 +2280,12 @@ mod tests {
             normalize_attach_base_url("  http://localhost:8080/_alex/session/  ").unwrap(),
             "http://localhost:8080"
         );
+        assert_eq!(
+            normalize_attach_base_url("http://alex-hands.localhost:18088").unwrap(),
+            "http://alex-hands.localhost:18088"
+        );
+        assert!(normalize_attach_base_url("http://example.com:8080").is_err());
+        assert!(normalize_attach_base_url("https://example.com:8080").is_ok());
         assert!(normalize_attach_base_url("").is_err());
         assert!(normalize_attach_base_url("ws://localhost:8080").is_err());
         assert!(normalize_attach_base_url("http://").is_err());
@@ -2365,6 +2435,76 @@ mod tests {
         });
         assert!(exit);
         assert!(evs.iter().any(|e| matches!(e, TuiEvent::SessionRevoked(_))));
+    }
+
+    #[test]
+    fn canonical_tui_bridge_reconciles_same_session_reconnect_after_missed_completion() {
+        let mut bridge = CanonicalTuiBridge::new("http://127.0.0.1:4190");
+
+        // Initial attach with one streaming turn in flight.
+        let initial = CanonicalSseFrame {
+            event: "session.snapshot".into(),
+            id: None,
+            data: json!({
+                "session_id": "canon-same",
+                "rev": 2,
+                "seq": 5,
+                "busy": true,
+                "turns": [
+                    { "role": "user", "turn_id": "t-1", "text": "hello", "source": "web", "status": "done" },
+                    { "role": "alex", "turn_id": "t-1", "text": "partial", "status": "streaming" }
+                ]
+            })
+            .to_string(),
+        };
+        let (evs, exit) = bridge.apply_frame(&initial);
+        assert!(!exit);
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::TurnStart { .. })));
+
+        // Reconnect with identical state (no missed events) -> no spurious SessionReset.
+        let (evs_noop, _) = bridge.apply_frame(&initial);
+        assert!(evs_noop.is_empty(), "unchanged reconnect snapshot must be a no-op");
+
+        // Reconnect to SAME session_id after turn completed + another turn ran while disconnected.
+        let reconciled = CanonicalSseFrame {
+            event: "session.snapshot".into(),
+            id: None,
+            data: json!({
+                "session_id": "canon-same",
+                "rev": 4,
+                "seq": 12,
+                "busy": false,
+                "turns": [
+                    { "role": "user", "turn_id": "t-1", "text": "hello", "source": "web", "status": "done" },
+                    { "role": "alex", "turn_id": "t-1", "text": "partial complete!", "status": "done" },
+                    { "role": "user", "turn_id": "t-2", "text": "second question", "source": "web", "status": "done" },
+                    { "role": "alex", "turn_id": "t-2", "text": "second answer", "status": "done" }
+                ]
+            })
+            .to_string(),
+        };
+        let (evs_sync, exit) = bridge.apply_frame(&reconciled);
+        assert!(!exit);
+        assert!(
+            evs_sync.iter().any(|e| matches!(e, TuiEvent::SessionReset { .. })),
+            "same-session reconnect with newer state must reset & replay authoritative snapshot"
+        );
+        assert!(
+            evs_sync.iter().any(|e| matches!(e, TuiEvent::HistoryAssistant { text, .. } if text == "partial complete!")),
+            "must replay completed text of previously streaming turn"
+        );
+        assert!(
+            evs_sync.iter().any(|e| matches!(e, TuiEvent::RemoteUserMessage { text, .. } if text == "second question")),
+            "must replay missed remote user message"
+        );
+        assert!(
+            evs_sync.iter().any(|e| matches!(e, TuiEvent::HistoryAssistant { text, .. } if text == "second answer")),
+            "must replay missed assistant reply"
+        );
+        assert!(
+            !evs_sync.iter().any(|e| matches!(e, TuiEvent::TurnStart { .. })),
+            "completed reconnect snapshot must not leave TUI stuck streaming"
+        );
     }
 
     #[tokio::test]

@@ -176,6 +176,25 @@ export type Turn = UserTurn | AlexTurn;
 export function isResetSessionCommand(text: string): boolean {
   return /^\/(?:new|reset)(?:\s|$)/i.test(text.trim());
 }
+
+/**
+ * Strip previously synced or server-originated canonical turns before applying an
+ * authoritative `session.snapshot` (including an empty snapshot after a remote `/new`),
+ * while preserving purely local turns (e.g. onboarding greeting cards).
+ */
+export function stripStaleCanonicalTurns(
+  prev: Turn[],
+  nextCanonicalIds: ReadonlySet<string>,
+  prevCanonicalIds: ReadonlySet<string>,
+): Turn[] {
+  return prev.filter((t) => {
+    if (nextCanonicalIds.has(t.id)) return false;
+    if (prevCanonicalIds.has(t.id)) return false;
+    if (t.role === 'alex' && t.canonicalTurnId) return false;
+    if (t.id.startsWith('user-alex-cmd-') || t.id.startsWith('alex-alex-cmd-')) return false;
+    return true;
+  });
+}
 /** One applied patch, serialized at the moment it was applied. */
 export interface WireLine { n: number; op: string; path: string; value?: string }
 /** ready is calm; thinking waits on the runtime; streaming is Alex answering or drawing. */
@@ -781,6 +800,8 @@ export function useAlex(
   const canonicalStreams = useRef<
     Map<string, { mixed: MixedResponseStream; channel: SpecChannel; consumed: number; flushed: boolean }>
   >(new Map());
+  const canonicalSessionIdRef = useRef<string | null>(null);
+  const canonicalTurnIdsRef = useRef<Set<string>>(new Set());
 
   const materializeCanonicalTurn = useCallback(
     (ct: CanonicalTurn, existingLocal?: Turn): Turn => {
@@ -874,25 +895,29 @@ export function useAlex(
 
   const applyCanonicalSnapshotToUi = useCallback(
     (snap: CanonicalSessionSnapshot) => {
-      if (snap.turns.length === 0) {
-        counters.current.busy = false;
-        setPresence(READY);
-        return;
+      const prevSid = canonicalSessionIdRef.current;
+      const sessionChanged = prevSid !== null && prevSid !== snap.session_id;
+      canonicalSessionIdRef.current = snap.session_id;
+
+      if (sessionChanged || snap.turns.length === 0) {
+        canonicalStreams.current.clear();
       }
+
       setTurns((prev) => {
         const byId = new Map(prev.map((t) => [t.id, t]));
         const canonicalIds = new Set(snap.turns.map((ct) => ct.id));
-        const localOnly = prev.filter((t) => {
-          if (canonicalIds.has(t.id)) return false;
-          if (t.role === 'alex' && t.canonicalTurnId) return false;
-          if (t.id.startsWith('user-alex-cmd-') || t.id.startsWith('alex-alex-cmd-')) return false;
-          return true;
-        });
+        const localOnly = stripStaleCanonicalTurns(prev, canonicalIds, canonicalTurnIdsRef.current);
+        canonicalTurnIdsRef.current = canonicalIds;
         const mergedCanonical = snap.turns.map((ct) => materializeCanonicalTurn(ct, byId.get(ct.id)));
         const next = [...localOnly, ...mergedCanonical];
         live.current.turns = next;
         return next;
       });
+      if (snap.turns.length === 0) {
+        counters.current.busy = false;
+        setPresence(READY);
+        return;
+      }
       counters.current.busy = snap.busy;
       if (snap.busy) {
         const active = [...snap.turns].reverse().find((t) => t.role === 'alex' && t.status === 'streaming');
@@ -928,6 +953,8 @@ export function useAlex(
           live.current.notes.clear();
           channels.current.clear();
           canonicalStreams.current.clear();
+          canonicalTurnIdsRef.current.clear();
+          canonicalSessionIdRef.current = nextSnap.session_id;
           counters.current.busy = false;
           counters.current.turn = 0;
           counters.current.wire = 0;
@@ -2699,7 +2726,20 @@ export function useAlex(
           setPresence({ phase: 'thinking', label: 'Alcançando meu motor' });
           return;
         }
-        // Fallback cleanly to local /v1/chat/completions when canonical endpoint is unavailable (404/offline).
+        // Fallback cleanly to local /v1/chat/completions ONLY when the canonical endpoint is unsupported (404/405/501).
+        // Never silently retry over /v1/chat/completions on 401/403/5xx/network timeout (risk of double inference).
+        if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+          userTurn({ text: message });
+          const reply = alexTurn('Erro no envio');
+          patch(reply, {
+            wait: null,
+            prose: `Não consegui enviar sua mensagem para a sessão canônica (${res.error || `HTTP ${res.status}`}). Tente novamente.`,
+            typing: false,
+            meta: ['Erro no motor'],
+          });
+          setPresence(READY);
+          return;
+        }
       }
 
       userTurn({ text: message });

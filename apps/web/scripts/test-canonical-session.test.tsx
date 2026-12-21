@@ -10,7 +10,7 @@ import {
   type CanonicalSessionSnapshot,
   type EventSourceLike,
 } from '../src/lib/canonicalSession';
-import { isResetSessionCommand, type Turn } from '../src/flow/useAlex';
+import { isResetSessionCommand, stripStaleCanonicalTurns, type Turn } from '../src/flow/useAlex';
 import { Conversation } from '../src/components/Conversation';
 import { TurnActivityPanel } from '../src/components/TurnActivityPanel';
 
@@ -460,5 +460,46 @@ describe('Canonical Session BroadcastChannel leader election & live multi-tab sy
     const html = renderToStaticMarkup(<Conversation turns={turns} registry={{}} />);
     expect(html).toContain('Done checking.');
     expect(html).toContain('meeseeks-desktop-1');
+  });
+
+  test('empty reconnect snapshot after remote /new strips stale canonical turns while keeping local-only turns', () => {
+    const localOnboarding: Turn = {
+      id: 'alex-1',
+      role: 'alex',
+      wait: null,
+      prose: 'Welcome to Alex!',
+      typing: false,
+      spec: null,
+      drawing: false,
+      meta: [],
+    };
+    const staleUser: Turn = {
+      id: 'user-alex-cmd-boot1-1',
+      role: 'user',
+      text: 'old message before reset',
+    };
+    const staleAlex: Turn = {
+      id: 'alex-alex-cmd-boot1-1',
+      role: 'alex',
+      wait: null,
+      prose: 'old reply before reset',
+      typing: false,
+      spec: null,
+      drawing: false,
+      meta: ['alex'],
+      canonicalTurnId: 'alex-cmd-boot1-1',
+    };
+    const trackedCustomCanonical: Turn = {
+      id: 'user-custom-7',
+      role: 'user',
+      text: 'synced from previous snapshot',
+    };
+
+    const prevTurns: Turn[] = [localOnboarding, staleUser, staleAlex, trackedCustomCanonical];
+    const prevCanonicalIds = new Set(['user-alex-cmd-boot1-1', 'alex-alex-cmd-boot1-1', 'user-custom-7']);
+
+    // Empty authoritative snapshot arrives on reconnect after another surface ran /new.
+    const kept = stripStaleCanonicalTurns(prevTurns, new Set(), prevCanonicalIds);
+    expect(kept.map((t) => t.id)).toEqual(['alex-1']);
   });
 });
