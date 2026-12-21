@@ -15,6 +15,7 @@ pub mod composer;
 pub mod custom_terminal;
 pub mod diff_render;
 pub mod file_search;
+pub mod herdr_status;
 pub mod insert_history;
 pub mod markdown;
 pub mod picker;
@@ -108,6 +109,8 @@ pub async fn run_tui(
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut herdr = herdr_status::HerdrReporter::from_env();
+    report_herdr(&mut herdr, &app);
     draw_synchronized(&mut terminal, &mut app)?;
 
     let loop_res: Result<()> = loop {
@@ -157,6 +160,7 @@ pub async fn run_tui(
             break Ok(());
         }
 
+        report_herdr(&mut herdr, &app);
         if let Err(e) = draw_synchronized(&mut terminal, &mut app) {
             break Err(e.into());
         }
@@ -168,6 +172,13 @@ pub async fn run_tui(
     let _ = io::stdout().flush();
     let _ = reader_handle.join();
     loop_res
+}
+
+/// Tell Herdr (`hc`) the agent's state when it changes; a no-op outside herdr-core.
+/// Written between frames so it never lands inside a synchronized update.
+fn report_herdr(herdr: &mut herdr_status::HerdrReporter, app: &TuiApp) {
+    let state = herdr_status::state_for(app.busy, app.last_run_outcome.as_ref());
+    let _ = herdr.update(&mut io::stdout(), state);
 }
 
 /// Atomic Codex-style synchronized frame: viewport resize + DECSTBM history insert + buffer diff draw.
