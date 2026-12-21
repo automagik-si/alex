@@ -46,6 +46,17 @@ impl Tier1Backend {
     }
 }
 
+/// Escape Velocity `$ALEX_DIR/runtime` isolation overlay:
+/// mounts a fresh `tmpfs` over `alex_runtime_dir` so `state.db`, `daemon/hc.sock`, `cycles/`,
+/// `retained/`, and sibling `auth/` homes are completely hidden, then binds back ONLY this
+/// task's `sandboxes/<short_id>` directory and (optionally) one authorized executor auth dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlexRuntimeIsolation {
+    pub alex_runtime_dir: PathBuf,
+    pub task_sandbox_dir: PathBuf,
+    pub authorized_auth_dir: Option<PathBuf>,
+}
+
 /// Configuration for executing a command inside Tier 1 OS guardrails.
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
@@ -56,6 +67,7 @@ pub struct GuardConfig {
     pub env_overrides: Vec<(String, String)>,
     pub clean_env: bool,
     pub home_dir: Option<PathBuf>,
+    pub alex_runtime_isolation: Option<AlexRuntimeIsolation>,
     pub command: Vec<String>,
 }
 
@@ -136,19 +148,113 @@ pub fn validate_guard_paths(cfg: &GuardConfig) -> Result<()> {
     for rw in &cfg.rw_binds {
         check_path("--rw bind", rw)?;
     }
+
+    if let Some(iso) = &cfg.alex_runtime_isolation {
+        validate_alex_runtime_isolation(cfg, iso)?;
+    }
+    Ok(())
+}
+
+fn has_parent_traversal(p: &Path) -> bool {
+    p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Fail-closed validation of `$ALEX_DIR/runtime` isolation boundaries so a task can never
+/// re-expose `state.db`, `daemon/hc.sock`, sibling sandboxes, or sibling OAuth homes.
+pub fn validate_alex_runtime_isolation(
+    cfg: &GuardConfig,
+    iso: &AlexRuntimeIsolation,
+) -> Result<()> {
+    for (label, p) in [
+        ("alex_runtime_dir", &iso.alex_runtime_dir),
+        ("task_sandbox_dir", &iso.task_sandbox_dir),
+    ] {
+        if has_parent_traversal(p) {
+            bail!("{label} must not contain `..` components: {}", p.display());
+        }
+    }
+    let normalize = |p: &Path| -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    };
+    let norm_runtime = normalize(&iso.alex_runtime_dir);
+    let norm_sandboxes = norm_runtime.join("sandboxes");
+    let norm_task = normalize(&iso.task_sandbox_dir);
+
+    if norm_task == norm_sandboxes || !norm_task.starts_with(&norm_sandboxes) {
+        bail!(
+            "task_sandbox_dir `{}` must be strictly inside `{}`",
+            iso.task_sandbox_dir.display(),
+            norm_sandboxes.display()
+        );
+    }
+
+    let norm_auth_root = norm_runtime.join("auth");
+    let norm_auth_dir = if let Some(auth_dir) = &iso.authorized_auth_dir {
+        if has_parent_traversal(auth_dir) {
+            bail!(
+                "authorized_auth_dir must not contain `..` components: {}",
+                auth_dir.display()
+            );
+        }
+        let norm_auth = normalize(auth_dir);
+        if norm_auth == norm_auth_root || norm_auth.parent() != Some(norm_auth_root.as_path()) {
+            bail!(
+                "authorized_auth_dir `{}` must be a direct child of `{}` (never exposing sibling OAuth homes)",
+                auth_dir.display(),
+                norm_auth_root.display()
+            );
+        }
+        Some(norm_auth)
+    } else {
+        None
+    };
+
+    let check_not_leaking_runtime = |label: &str, p: &Path| -> Result<()> {
+        let norm = normalize(p);
+        if norm == norm_runtime || norm.starts_with(&norm_runtime) {
+            let allowed_in_task = norm == norm_task || norm.starts_with(&norm_task);
+            let allowed_in_auth = norm_auth_dir
+                .as_ref()
+                .is_some_and(|a| norm == *a || norm.starts_with(a));
+            if !allowed_in_task && !allowed_in_auth {
+                bail!(
+                    "{label} `{}` targets protected Alex runtime path outside task sandbox `{}` (fail-closed refusal)",
+                    p.display(),
+                    iso.task_sandbox_dir.display()
+                );
+            }
+        }
+        Ok(())
+    };
+
+    check_not_leaking_runtime("workspace (--cwd)", &cfg.cwd)?;
+    for ro in &cfg.ro_binds {
+        check_not_leaking_runtime("--ro bind", ro)?;
+    }
+    for rw in &cfg.rw_binds {
+        check_not_leaking_runtime("--rw bind", rw)?;
+    }
     Ok(())
 }
 
 /// Build the exact `bwrap` argument list for Linux Tier 1 OS guardrails.
 ///
 /// Order matters:
-/// 1. Validate that `cwd` and explicit binds do not target protected credential paths.
+/// 1. Validate that `cwd` and explicit binds do not target protected credential or runtime paths.
 /// 2. Read-only rootfs (`--ro-bind / /`) + fresh `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`.
-/// 3. Writable `<cwd>` (`--bind <cwd> <cwd>`) and any explicit `--ro` / `--rw` paths.
-/// 4. Sensitive credential masks applied LAST so even if `<cwd>` is `$HOME`, `~/.ssh`, `~/.aws`,
+/// 3. If `alex_runtime_isolation` is configured: mount `--tmpfs <alex_runtime_dir>` to hide
+///    `state.db`, `hc.sock`, `cycles/`, and all unrelated `auth/` homes, then bind back ONLY
+///    `task_sandbox_dir` and (optionally) `authorized_auth_dir`.
+/// 4. Writable `<cwd>` (`--bind <cwd> <cwd>`) and any explicit `--ro` / `--rw` paths.
+/// 5. Sensitive credential masks applied LAST so even if `<cwd>` is `$HOME`, `~/.ssh`, `~/.aws`,
 ///    and `~/.alex/credentials.json` remain hermetically masked!
 pub fn build_bwrap_args(cfg: &GuardConfig) -> Result<Vec<String>> {
-    if cfg.command.is_empty() {
+    build_bwrap_args_inner(cfg, false)
+}
+
+fn build_bwrap_args_inner(cfg: &GuardConfig, allow_empty_command: bool) -> Result<Vec<String>> {
+    if !allow_empty_command && cfg.command.is_empty() {
         bail!("missing command to run inside sandbox (use `-- <CMD...>`)");
     }
     validate_guard_paths(cfg)?;
@@ -175,12 +281,31 @@ pub fn build_bwrap_args(cfg: &GuardConfig) -> Result<Vec<String>> {
         "/tmp".into(),
     ]);
 
+    // Overlay `$ALEX_DIR/runtime` with a fresh tmpfs and selectively bind back ONLY the
+    // task's private sandbox directory and optional single authorized executor auth directory.
+    if let Some(iso) = &cfg.alex_runtime_isolation {
+        let rt_str = path_to_utf8(&iso.alex_runtime_dir, "alex_runtime_dir")?;
+        let sb_str = path_to_utf8(&iso.task_sandbox_dir, "task_sandbox_dir")?;
+        args.extend(["--tmpfs".into(), rt_str]);
+        args.extend(["--bind".into(), sb_str.clone(), sb_str]);
+        if let Some(auth_dir) = &iso.authorized_auth_dir {
+            let auth_str = path_to_utf8(auth_dir, "authorized_auth_dir")?;
+            args.extend(["--bind".into(), auth_str.clone(), auth_str]);
+        }
+    }
+
     // Explicit read-only and read-write binds before masking secrets.
     for ro in &cfg.ro_binds {
         let s = path_to_utf8(ro, "ro_bind")?;
         args.extend(["--ro-bind".into(), s.clone(), s]);
     }
-    args.extend(["--bind".into(), cwd_str.clone(), cwd_str.clone()]);
+    let cwd_covered_by_sandbox = cfg
+        .alex_runtime_isolation
+        .as_ref()
+        .is_some_and(|iso| cfg.cwd.starts_with(&iso.task_sandbox_dir));
+    if !cwd_covered_by_sandbox {
+        args.extend(["--bind".into(), cwd_str.clone(), cwd_str.clone()]);
+    }
     for rw in &cfg.rw_binds {
         let s = path_to_utf8(rw, "rw_bind")?;
         args.extend(["--bind".into(), s.clone(), s]);
@@ -236,7 +361,11 @@ pub fn escape_sbpl_string(raw: &str) -> Result<String> {
 
 /// Build a macOS Seatbelt (`sandbox-exec`) SBPL profile enforcing Tier 1 OS guardrails.
 pub fn build_seatbelt_profile(cfg: &GuardConfig) -> Result<String> {
-    if cfg.command.is_empty() {
+    build_seatbelt_profile_inner(cfg, false)
+}
+
+fn build_seatbelt_profile_inner(cfg: &GuardConfig, allow_empty_command: bool) -> Result<String> {
+    if !allow_empty_command && cfg.command.is_empty() {
         bail!("missing command to run inside sandbox (use `-- <CMD...>`)");
     }
     validate_guard_paths(cfg)?;
@@ -264,6 +393,20 @@ pub fn build_seatbelt_profile(cfg: &GuardConfig) -> Result<String> {
         lines.push(format!("(deny file-read* {})", deny_clauses.join(" ")));
     }
 
+    // Isolate `$ALEX_DIR/runtime` (deny all reads inside runtime, then re-allow ONLY this task's
+    // sandbox dir and optional authorized executor auth dir — in SBPL last matching rule wins).
+    if let Some(iso) = &cfg.alex_runtime_isolation {
+        let rt_esc = escape_sbpl_string(&path_to_utf8(&iso.alex_runtime_dir, "alex_runtime_dir")?)?;
+        let sb_esc = escape_sbpl_string(&path_to_utf8(&iso.task_sandbox_dir, "task_sandbox_dir")?)?;
+        lines.push(format!("(deny file-read* (subpath \"{rt_esc}\"))"));
+        let mut allow_rt = vec![format!("(subpath \"{sb_esc}\")")];
+        if let Some(auth_dir) = &iso.authorized_auth_dir {
+            let auth_esc = escape_sbpl_string(&path_to_utf8(auth_dir, "authorized_auth_dir")?)?;
+            allow_rt.push(format!("(subpath \"{auth_esc}\")"));
+        }
+        lines.push(format!("(allow file-read* {})", allow_rt.join(" ")));
+    }
+
     // Allow writes strictly inside `<cwd>`, temp dirs, standard device sinks, and explicit `--rw`.
     let mut write_clauses = vec![
         format!("(subpath \"{cwd_esc}\")"),
@@ -276,11 +419,31 @@ pub fn build_seatbelt_profile(cfg: &GuardConfig) -> Result<String> {
         "(literal \"/dev/stdout\")".to_string(),
         "(literal \"/dev/stderr\")".to_string(),
     ];
+    if let Some(iso) = &cfg.alex_runtime_isolation {
+        let sb_esc = escape_sbpl_string(&path_to_utf8(&iso.task_sandbox_dir, "task_sandbox_dir")?)?;
+        write_clauses.push(format!("(subpath \"{sb_esc}\")"));
+        if let Some(auth_dir) = &iso.authorized_auth_dir {
+            let auth_esc = escape_sbpl_string(&path_to_utf8(auth_dir, "authorized_auth_dir")?)?;
+            write_clauses.push(format!("(subpath \"{auth_esc}\")"));
+        }
+    }
     for rw in &cfg.rw_binds {
         let esc = escape_sbpl_string(&path_to_utf8(rw, "rw_bind")?)?;
         write_clauses.push(format!("(subpath \"{esc}\")"));
     }
     lines.push(format!("(allow file-write* {})", write_clauses.join(" ")));
+    if let Some(iso) = &cfg.alex_runtime_isolation {
+        // Deny writes to `$ALEX_DIR/runtime` outside the task sandbox + authorized auth dir.
+        let rt_esc = escape_sbpl_string(&path_to_utf8(&iso.alex_runtime_dir, "alex_runtime_dir")?)?;
+        let sb_esc = escape_sbpl_string(&path_to_utf8(&iso.task_sandbox_dir, "task_sandbox_dir")?)?;
+        lines.push(format!("(deny file-write* (subpath \"{rt_esc}\"))"));
+        let mut allow_rt_w = vec![format!("(subpath \"{sb_esc}\")")];
+        if let Some(auth_dir) = &iso.authorized_auth_dir {
+            let auth_esc = escape_sbpl_string(&path_to_utf8(auth_dir, "authorized_auth_dir")?)?;
+            allow_rt_w.push(format!("(subpath \"{auth_esc}\")"));
+        }
+        lines.push(format!("(allow file-write* {})", allow_rt_w.join(" ")));
+    }
     if !deny_clauses.is_empty() {
         // Re-deny writes to sensitive paths AFTER `(allow file-write* ...)` so even when
         // `cwd == $HOME`, sandboxed processes cannot overwrite `~/.ssh` or `~/.alex/credentials.json`.
@@ -293,6 +456,33 @@ pub fn build_seatbelt_profile(cfg: &GuardConfig) -> Result<String> {
     }
 
     Ok(lines.join("\n"))
+}
+
+/// Build the full OS guardrail argv prefix (`[executable, arg1, ...]`) suitable for wrapping
+/// any child process or PTY executor inside Tier 1 isolation (`bwrap` on Linux, `sandbox-exec`
+/// on macOS).
+///
+/// If `cfg.command` is empty, returns the prefix ending cleanly (`--` for `bwrap`, profile for
+/// `sandbox-exec`) so the caller can append its command argv; if non-empty, appends `cfg.command`.
+pub fn build_sandbox_argv_prefix(
+    cfg: &GuardConfig,
+    backend: Tier1Backend,
+) -> Result<Vec<String>> {
+    let resolved = backend.resolve_for_host();
+    match resolved {
+        Tier1Backend::Bwrap => {
+            let mut argv = vec!["bwrap".to_string()];
+            argv.extend(build_bwrap_args_inner(cfg, true)?);
+            Ok(argv)
+        }
+        Tier1Backend::Seatbelt => {
+            let profile = build_seatbelt_profile_inner(cfg, true)?;
+            let mut argv = vec!["/usr/bin/sandbox-exec".to_string(), "-p".to_string(), profile];
+            argv.extend(cfg.command.iter().cloned());
+            Ok(argv)
+        }
+        Tier1Backend::Auto => unreachable!("resolve_for_host never returns Auto"),
+    }
 }
 
 /// Preview/plan structure emitted by `--dry-run [--json]`.
@@ -418,6 +608,7 @@ mod tests {
             env_overrides: vec![],
             clean_env: false,
             home_dir: Some(PathBuf::from("/Users/dev")),
+            alex_runtime_isolation: None,
             command: vec!["echo".into(), "hi".into()],
         };
         let profile = build_seatbelt_profile(&cfg).unwrap();
@@ -445,6 +636,7 @@ mod tests {
             env_overrides: vec![],
             clean_env: false,
             home_dir: Some(PathBuf::from("/Users/dev")),
+            alex_runtime_isolation: None,
             command: vec!["ls".into()],
         };
         assert!(build_bwrap_args(&bad_ssh).is_err());
@@ -458,6 +650,7 @@ mod tests {
             env_overrides: vec![],
             clean_env: false,
             home_dir: Some(PathBuf::from("/Users/dev")),
+            alex_runtime_isolation: None,
             command: vec!["ls".into()],
         };
         assert!(build_bwrap_args(&bad_rw).is_err());
@@ -483,6 +676,7 @@ mod tests {
             env_overrides: vec![("FOO".into(), "BAR".into())],
             clean_env: false,
             home_dir: Some(home.clone()),
+            alex_runtime_isolation: None,
             command: vec!["true".into()],
         };
         let args = build_bwrap_args(&cfg).unwrap();
@@ -541,12 +735,174 @@ mod tests {
             env_overrides: vec![],
             clean_env: false,
             home_dir: Some(home),
+            alex_runtime_isolation: None,
             command: vec!["sh".into(), "-c".into(), script],
         };
         let code = run_tier1(&cfg, Tier1Backend::Bwrap, false, false).unwrap();
         assert_eq!(code, 0, "live bwrap must allow cwd write, block outside write, and mask credentials.json");
         assert_eq!(fs::read_to_string(cwd.join("inside.txt")).unwrap().trim(), "ok");
         assert!(!outside.join("nope").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_isolation_prefix_mounts_tmpfs_over_runtime_and_binds_only_task_sandbox_and_auth() {
+        let rt = PathBuf::from("/alex/runtime");
+        let task_sb = rt.join("sandboxes/a1b2c3d4");
+        let cwd = task_sb.join("work");
+        let auth_dir = rt.join("auth/claude");
+
+        let cfg = GuardConfig {
+            cwd: cwd.clone(),
+            no_net: false,
+            ro_binds: vec![],
+            rw_binds: vec![],
+            env_overrides: vec![("TMPDIR".into(), task_sb.join("tmp").display().to_string())],
+            clean_env: false,
+            home_dir: Some(PathBuf::from("/alex")),
+            alex_runtime_isolation: Some(AlexRuntimeIsolation {
+                alex_runtime_dir: rt.clone(),
+                task_sandbox_dir: task_sb.clone(),
+                authorized_auth_dir: Some(auth_dir.clone()),
+            }),
+            command: vec![],
+        };
+
+        // Works with empty command to produce reusable argv prefix.
+        let prefix = build_sandbox_argv_prefix(&cfg, Tier1Backend::Bwrap).unwrap();
+        assert_eq!(prefix[0], "bwrap");
+        assert_eq!(prefix.last().map(String::as_str), Some("--"));
+        let tmpfs_pos = prefix
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/alex/runtime")
+            .expect("must overlay /alex/runtime with tmpfs");
+        let sb_pos = prefix
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == "/alex/runtime/sandboxes/a1b2c3d4"
+                    && w[2] == "/alex/runtime/sandboxes/a1b2c3d4"
+            })
+            .expect("must bind back task sandbox dir");
+        let auth_pos = prefix
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == "/alex/runtime/auth/claude"
+                    && w[2] == "/alex/runtime/auth/claude"
+            })
+            .expect("must bind back authorized auth dir");
+        assert!(sb_pos > tmpfs_pos);
+        assert!(auth_pos > tmpfs_pos);
+
+        // Seatbelt prefix also denies runtime/ and re-allows only task sandbox + auth dir.
+        let sb_prefix = build_sandbox_argv_prefix(&cfg, Tier1Backend::Seatbelt).unwrap();
+        assert_eq!(sb_prefix[0], "/usr/bin/sandbox-exec");
+        assert_eq!(sb_prefix[1], "-p");
+        let profile = &sb_prefix[2];
+        assert!(profile.contains(r#"(deny file-read* (subpath "/alex/runtime"))"#));
+        assert!(profile.contains(r#"(subpath "/alex/runtime/sandboxes/a1b2c3d4")"#));
+        assert!(profile.contains(r#"(subpath "/alex/runtime/auth/claude")"#));
+
+        // Fail-closed: cannot expose all of runtime/auth or bind state.db / hc.sock.
+        let mut bad_auth = cfg.clone();
+        bad_auth.alex_runtime_isolation.as_mut().unwrap().authorized_auth_dir =
+            Some(rt.join("auth"));
+        assert!(build_sandbox_argv_prefix(&bad_auth, Tier1Backend::Bwrap).is_err());
+
+        let mut bad_bind = cfg.clone();
+        bad_bind.ro_binds.push(rt.join("state.db"));
+        assert!(build_sandbox_argv_prefix(&bad_bind, Tier1Backend::Bwrap).is_err());
+
+        let mut bad_sock = cfg.clone();
+        bad_sock.rw_binds.push(rt.join("daemon/hc.sock"));
+        assert!(build_sandbox_argv_prefix(&bad_sock, Tier1Backend::Bwrap).is_err());
+    }
+
+    #[test]
+    fn live_bwrap_hides_state_db_hc_sock_and_unrelated_auth_homes() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let has_bwrap = Command::new("bwrap")
+            .args(["--ro-bind", "/", "/", "--", "true"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_bwrap {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("alex-sb-rt-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rt = dir.join("runtime");
+        let task_sb = rt.join("sandboxes/deadbeef");
+        let work = task_sb.join("work");
+        let tmp = task_sb.join("tmp");
+        let other_sb = rt.join("sandboxes/11223344");
+        let auth_ok = rt.join("auth/claude");
+        let auth_other = rt.join("auth/codex");
+        let daemon_dir = rt.join("daemon");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        fs::create_dir_all(&other_sb).unwrap();
+        fs::create_dir_all(&auth_ok).unwrap();
+        fs::create_dir_all(&auth_other).unwrap();
+        fs::create_dir_all(&daemon_dir).unwrap();
+
+        let state_db = rt.join("state.db");
+        let hc_sock = daemon_dir.join("hc.sock");
+        let other_sb_file = other_sb.join("secret.txt");
+        let auth_ok_file = auth_ok.join("session.json");
+        let auth_other_file = auth_other.join("oauth.json");
+        fs::write(&state_db, "SQLITE_SECRET").unwrap();
+        fs::write(&hc_sock, "HC_SOCKET_PLACEHOLDER").unwrap();
+        fs::write(&other_sb_file, "OTHER_TASK_DATA").unwrap();
+        fs::write(&auth_ok_file, r#"{"ok":true}"#).unwrap();
+        fs::write(&auth_other_file, r#"{"codex_secret":"nope"}"#).unwrap();
+
+        let script = format!(
+            concat!(
+                "test ! -e '{state_db}' && ",
+                "test ! -e '{hc_sock}' && ",
+                "test ! -e '{other_sb}' && ",
+                "test ! -e '{auth_other}' && ",
+                "test -f '{auth_ok}' && ",
+                "echo isolated > '{work}/out.txt' && ",
+                "echo tmpok > \"$TMPDIR/t.txt\""
+            ),
+            state_db = state_db.display(),
+            hc_sock = hc_sock.display(),
+            other_sb = other_sb_file.display(),
+            auth_other = auth_other_file.display(),
+            auth_ok = auth_ok_file.display(),
+            work = work.display(),
+        );
+
+        let cfg = GuardConfig {
+            cwd: work.clone(),
+            no_net: true,
+            ro_binds: vec![],
+            rw_binds: vec![],
+            env_overrides: vec![("TMPDIR".into(), tmp.display().to_string())],
+            clean_env: false,
+            home_dir: Some(dir.clone()),
+            alex_runtime_isolation: Some(AlexRuntimeIsolation {
+                alex_runtime_dir: rt.clone(),
+                task_sandbox_dir: task_sb.clone(),
+                authorized_auth_dir: Some(auth_ok.clone()),
+            }),
+            command: vec!["sh".into(), "-c".into(), script],
+        };
+        let argv = build_sandbox_argv_prefix(&cfg, Tier1Backend::Bwrap).unwrap();
+        let status = Command::new(&argv[0]).args(&argv[1..]).status().unwrap();
+        assert!(
+            status.success(),
+            "bwrap must hide state.db, hc.sock, sibling sandbox, and unrelated OAuth home while allowing task sandbox + authorized auth"
+        );
+        assert_eq!(fs::read_to_string(work.join("out.txt")).unwrap().trim(), "isolated");
+        assert_eq!(fs::read_to_string(tmp.join("t.txt")).unwrap().trim(), "tmpok");
 
         let _ = fs::remove_dir_all(&dir);
     }

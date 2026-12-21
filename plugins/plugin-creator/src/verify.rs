@@ -593,3 +593,592 @@ pub async fn verify_tool_path(tool_path: &Path, opts: &VerifyOptions) -> Result<
     let rel = format!("tools/{file_name}");
     verify_tool_source(&rel, &source, opts).await
 }
+
+/// Offline verification report for a native Rust hot-mountable plugin package (`mounts.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountVerificationReport {
+    pub organ_id: String,
+    pub publisher: String,
+    pub release_sequence: u64,
+    pub mount_count: usize,
+    pub tool_count: usize,
+    pub passed: bool,
+    pub checks: Vec<GateCheckResult>,
+}
+
+/// Offline verifier for `mounts.json` (`alex.mount.v1`), catalog digests, local JSON Schemas,
+/// and release artifact/policy/manifest digests + Ed25519 organ signature.
+///
+/// When `draft_mode == false` (strict release verification), `alex-organ.toml` MUST be Ed25519
+/// signed and verified via `alex_organ::manifest::verify_organ_directory` (covering `SHA256SUMS`,
+/// `mounts.json`, `binary_path`, declared `policy_path`, and canonical unsigned `manifest_sha256`).
+/// Pass `draft_mode == true` only for pre-build scaffold checks.
+pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificationReport> {
+    verify_mount_dir_with_pubkey(dir, draft_mode, None)
+}
+
+/// Strict release verifier with optional pinned expected Ed25519 publisher public key hex.
+pub fn verify_mount_dir_with_pubkey(
+    dir: &Path,
+    draft_mode: bool,
+    trusted_pubkey_hex: Option<&str>,
+) -> Result<MountVerificationReport> {
+    use alex_mount_abi::{MountsFile, compute_catalog_sha256, sha256_prefixed};
+    use alex_organ::manifest::{
+        OrganManifest, OrganVerificationPolicy, canonical_manifest_sha256, verify_organ_directory,
+    };
+
+    let mounts_path = dir.join("mounts.json");
+    let raw = std::fs::read_to_string(&mounts_path)
+        .with_context(|| format!("reading {}", mounts_path.display()))?;
+    let parsed: MountsFile = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing {}", mounts_path.display()))?;
+
+    let mut checks = Vec::new();
+    match parsed.validate() {
+        Ok(()) => checks.push(GateCheckResult {
+            gate: "mount_manifest_schema".into(),
+            passed: true,
+            detail: format!(
+                "valid {} (organ={}, publisher={}, seq={}, mounts={})",
+                parsed.schema,
+                parsed.organ_id,
+                parsed.publisher,
+                parsed.release_sequence,
+                parsed.mounts.len()
+            ),
+        }),
+        Err(e) => checks.push(GateCheckResult {
+            gate: "mount_manifest_schema".into(),
+            passed: false,
+            detail: format!("{e:#}"),
+        }),
+    }
+
+    let mut digest_errors = Vec::new();
+    let mut tool_count = 0usize;
+    let mut verified_unsigned_manifest_sha: Option<String> = None;
+    let mut verified_asset_digests: BTreeMap<String, String> = BTreeMap::new();
+
+    if !draft_mode {
+        let organ_toml_path = dir.join("alex-organ.toml");
+        if !organ_toml_path.is_file() {
+            digest_errors.push(format!(
+                "missing required alex-organ.toml at {} in release verification mode",
+                organ_toml_path.display()
+            ));
+        } else {
+            let organ_raw = std::fs::read_to_string(&organ_toml_path)
+                .with_context(|| format!("reading {}", organ_toml_path.display()))?;
+            match toml::from_str::<OrganManifest>(&organ_raw) {
+                Err(e) => digest_errors.push(format!("invalid alex-organ.toml: {e}")),
+                Ok(parsed_organ) => {
+                    let key_for_policy = match (
+                        trusted_pubkey_hex,
+                        parsed_organ.signature.as_ref().map(|s| s.publisher_pubkey_hex.as_str()),
+                    ) {
+                        (Some(pinned), _) => Some(pinned.to_string()),
+                        (None, Some(embedded)) => Some(embedded.to_string()),
+                        (None, None) => None,
+                    };
+                    match key_for_policy {
+                        None => digest_errors.push(
+                            "alex-organ.toml is unsigned; release verification requires Ed25519 organ signature"
+                                .into(),
+                        ),
+                        Some(pubkey_hex) => {
+                            let policy = OrganVerificationPolicy::pinned(vec![pubkey_hex]);
+                            match verify_organ_directory(dir, &policy) {
+                                Err(e) => digest_errors.push(format!(
+                                    "organ Ed25519 signature / SHA256SUMS verification failed: {e:#}"
+                                )),
+                                Ok((verified_manifest, _, _, snapshot)) => {
+                                    if verified_manifest.organ.id != parsed.organ_id {
+                                        digest_errors.push(format!(
+                                            "alex-organ.toml organ.id `{}` != mounts.json organ_id `{}`",
+                                            verified_manifest.organ.id, parsed.organ_id
+                                        ));
+                                    }
+                                    let mut unsigned = verified_manifest.clone();
+                                    unsigned.signature = None;
+                                    unsigned.provides.assets_sha256_digest = None;
+                                    match canonical_manifest_sha256(&unsigned) {
+                                        Ok((_, sha)) => verified_unsigned_manifest_sha = Some(sha),
+                                        Err(e) => digest_errors.push(format!(
+                                            "computing canonical unsigned manifest digest failed: {e:#}"
+                                        )),
+                                    }
+                                    for rel in snapshot.paths() {
+                                        if let Some(bytes) = snapshot.get(rel) {
+                                            verified_asset_digests
+                                                .insert(rel.to_string(), sha256_prefixed(bytes));
+                                        }
+                                    }
+                                    let mounts_actual = sha256_prefixed(raw.as_bytes());
+                                    if verified_asset_digests.get("mounts.json").map(String::as_str)
+                                        != Some(mounts_actual.as_str())
+                                    {
+                                        digest_errors.push(
+                                            "signed SHA256SUMS does not cover exact mounts.json bytes"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for m in &parsed.mounts {
+        tool_count += m.tools.len();
+        let computed = compute_catalog_sha256(&m.tools);
+        if computed != m.catalog_sha256 {
+            digest_errors.push(format!(
+                "{}: catalog_sha256 mismatch (declared {}, computed {computed})",
+                m.id, m.catalog_sha256
+            ));
+        }
+        if !draft_mode
+            && let Some(expected_manifest_sha) = verified_unsigned_manifest_sha.as_deref()
+            && m.manifest_sha256 != expected_manifest_sha
+        {
+            digest_errors.push(format!(
+                "{}: manifest_sha256 mismatch (declared {}, canonical unsigned alex-organ.toml is {expected_manifest_sha})",
+                m.id, m.manifest_sha256
+            ));
+        }
+        let bin_path = dir.join(&m.binary_path);
+        if bin_path.is_file() {
+            let bytes = std::fs::read(&bin_path)
+                .with_context(|| format!("reading binary {}", bin_path.display()))?;
+            let actual = sha256_prefixed(&bytes);
+            if actual != m.artifact_sha256 {
+                digest_errors.push(format!(
+                    "{}: binary {} digest mismatch (expected {}, got {actual})",
+                    m.id, m.binary_path, m.artifact_sha256
+                ));
+            }
+            if !draft_mode
+                && verified_asset_digests
+                    .get(&m.binary_path)
+                    .map(String::as_str)
+                    != Some(actual.as_str())
+            {
+                digest_errors.push(format!(
+                    "{}: signed SHA256SUMS missing or mismatched entry for binary `{}`",
+                    m.id, m.binary_path
+                ));
+            }
+        } else if !draft_mode {
+            digest_errors.push(format!(
+                "{}: missing required binary `{}` in release verification mode",
+                m.id, m.binary_path
+            ));
+        }
+        if let Some(pp) = m.policy_path.as_deref() {
+            let policy_file = dir.join(pp);
+            if policy_file.is_file() {
+                let bytes = std::fs::read(&policy_file)
+                    .with_context(|| format!("reading policy {}", policy_file.display()))?;
+                let actual = sha256_prefixed(&bytes);
+                if actual != m.policy_sha256 {
+                    digest_errors.push(format!(
+                        "{}: policy {pp} digest mismatch (expected {}, got {actual})",
+                        m.id, m.policy_sha256
+                    ));
+                }
+                if !draft_mode
+                    && verified_asset_digests.get(pp).map(String::as_str) != Some(actual.as_str())
+                {
+                    digest_errors.push(format!(
+                        "{}: signed SHA256SUMS missing or mismatched entry for policy `{pp}`",
+                        m.id
+                    ));
+                }
+            } else if !draft_mode {
+                digest_errors.push(format!(
+                    "{}: missing required policy `{pp}` in release verification mode",
+                    m.id
+                ));
+            }
+        }
+    }
+    checks.push(GateCheckResult {
+        gate: "mount_catalog_and_digests".into(),
+        passed: digest_errors.is_empty(),
+        detail: if digest_errors.is_empty() {
+            format!(
+                "verified {} mounts and {tool_count} native tool schemas/digests (draft_mode={draft_mode})",
+                parsed.mounts.len()
+            )
+        } else {
+            digest_errors.join(" | ")
+        },
+    });
+
+    let passed = checks.iter().all(|c| c.passed);
+    Ok(MountVerificationReport {
+        organ_id: parsed.organ_id,
+        publisher: parsed.publisher,
+        release_sequence: parsed.release_sequence,
+        mount_count: parsed.mounts.len(),
+        tool_count,
+        passed,
+        checks,
+    })
+}
+
+/// Scaffold a generic, tenant-free hot-mountable static Rust plugin (`alex.mount.v1`).
+pub fn scaffold_native_mount(
+    dir: &Path,
+    plugin_name: &str,
+    organ_id: &str,
+    publisher: &str,
+    abi_path: Option<&Path>,
+    force: bool,
+) -> Result<Vec<PathBuf>> {
+    use alex_mount_abi::{
+        MOUNT_ABI_VERSION, MountCapability, MountGrants, MountSpec, MountsFile,
+        NativeToolDescriptor, compute_catalog_sha256, sha256_prefixed, validate_safe_slug,
+    };
+    use serde_json::json;
+
+    validate_safe_slug("plugin_name", plugin_name)?;
+    validate_safe_slug("organ_id", organ_id)?;
+    validate_safe_slug("publisher", publisher)?;
+
+    let pkg_dir = dir.join(plugin_name);
+    let src_dir = pkg_dir.join("src");
+    let cargo_toml = pkg_dir.join("Cargo.toml");
+    let main_rs = src_dir.join("main.rs");
+    let mounts_json = pkg_dir.join("mounts.json");
+    let policy_json = pkg_dir.join("policy.json");
+
+    if !force && (cargo_toml.exists() || main_rs.exists() || mounts_json.exists()) {
+        anyhow::bail!(
+            "{} already exists (pass --force to overwrite)",
+            pkg_dir.display()
+        );
+    }
+
+    std::fs::create_dir_all(&src_dir)?;
+
+    let abi_dep = match abi_path {
+        Some(p) => format!("path = \"{}\"", p.display()),
+        None => "git = \"https://github.com/automagik-si/alex\", branch = \"dev\"".to_string(),
+    };
+    let cargo_contents = format!(
+        r#"[package]
+name = "{plugin_name}"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+alex-mount-abi = {{ {abi_dep} }}
+anyhow = "1"
+serde_json = "1"
+tokio = {{ version = "1", features = ["rt-multi-thread", "macros"] }}
+"#
+    );
+
+    let main_contents = format!(
+        r#"use std::sync::Arc;
+use alex_mount_abi::{{
+    MOUNT_ABI_VERSION, MOUNT_TRANSPORT_STDIO_NDJSON, MountCapability, MountManifestExtension,
+    MountPluginHandler, NativeToolDescriptor, RpcError, ToolInvokeParams, ToolInvokeResult,
+    compute_catalog_sha256, serve_rpc_stdio,
+}};
+use serde_json::json;
+
+struct SampleMount;
+
+impl MountPluginHandler for SampleMount {{
+    fn mount_id(&self) -> &str {{
+        "{plugin_name}"
+    }}
+
+    fn capabilities(&self) -> Vec<MountCapability> {{
+        vec![MountCapability::Tools]
+    }}
+
+    fn tools(&self) -> Vec<NativeToolDescriptor> {{
+        vec![NativeToolDescriptor {{
+            name: "{tool_name}_ping".into(),
+            handler: "ping".into(),
+            description: "Deterministic native health ping tool".into(),
+            input_schema: json!({{
+                "type": "object",
+                "properties": {{ "message": {{ "type": "string" }} }},
+                "required": ["message"],
+                "additionalProperties": false
+            }}),
+            output_schema: json!({{
+                "type": "object",
+                "properties": {{ "echo": {{ "type": "string" }} }},
+                "required": ["echo"],
+                "additionalProperties": false
+            }}),
+            mutating: false,
+            requires_attestation: false,
+            timeout_ms: 5_000,
+            egress_hosts: vec![],
+            secrets: vec![],
+            allow_pii_unscrub: false,
+            prompt_abi: 1,
+        }}]
+    }}
+
+    fn invoke_tool<'a>(
+        &'a self,
+        params: ToolInvokeParams,
+    ) -> alex_mount_abi::tool::BoxFuture<'a, Result<ToolInvokeResult, RpcError>> {{
+        Box::pin(async move {{
+            let msg = params
+                .args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(ToolInvokeResult {{
+                ok: true,
+                output: json!({{ "echo": msg }}),
+                error_code: None,
+                error_message: None,
+                blobs: vec![],
+            }})
+        }})
+    }}
+}}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {{
+    let plugin = Arc::new(SampleMount);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {{
+        Some("--alex-manifest") => {{
+            let catalog_sha256 = compute_catalog_sha256(&plugin.tools());
+            let ext = MountManifestExtension {{
+                abi: MOUNT_ABI_VERSION.into(),
+                transport: MOUNT_TRANSPORT_STDIO_NDJSON.into(),
+                caps: plugin.capabilities(),
+                catalog_sha256,
+            }};
+            println!(
+                "{{}}",
+                serde_json::to_string_pretty(&json!({{
+                    "name": plugin.mount_id(),
+                    "binary": plugin.mount_id(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mount": ext,
+                }}))?
+            );
+            Ok(())
+        }}
+        Some("serve-rpc") => serve_rpc_stdio(plugin).await,
+        other => anyhow::bail!("unsupported subcommand {{other:?}} (expected --alex-manifest | serve-rpc)"),
+    }}
+}}
+"#,
+        tool_name = plugin_name.replace('-', "_")
+    );
+
+    let policy_bytes = br#"{"schema":"alex.mount.policy.v1","default_egress":"deny"}"#;
+    let tool = NativeToolDescriptor {
+        name: format!("{}_ping", plugin_name.replace('-', "_")),
+        handler: "ping".into(),
+        description: "Deterministic native health ping tool".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "message": { "type": "string" } },
+            "required": ["message"],
+            "additionalProperties": false
+        }),
+        output_schema: json!({
+            "type": "object",
+            "properties": { "echo": { "type": "string" } },
+            "required": ["echo"],
+            "additionalProperties": false
+        }),
+        mutating: false,
+        requires_attestation: false,
+        timeout_ms: 5_000,
+        egress_hosts: vec![],
+        secrets: vec![],
+        allow_pii_unscrub: false,
+        prompt_abi: 1,
+    };
+    let catalog_sha256 = compute_catalog_sha256(std::slice::from_ref(&tool));
+    let mf = MountsFile {
+        schema: MOUNT_ABI_VERSION.into(),
+        organ_id: organ_id.into(),
+        publisher: publisher.into(),
+        release_sequence: 1,
+        mounts: vec![MountSpec {
+            id: plugin_name.into(),
+            binary_path: format!("bin/{plugin_name}"),
+            artifact_sha256: sha256_prefixed(b"replace-with-built-binary-digest"),
+            manifest_sha256: sha256_prefixed(b"replace-with-alex-organ-toml-digest"),
+            policy_path: Some("policy.json".into()),
+            policy_sha256: sha256_prefixed(policy_bytes),
+            catalog_sha256,
+            capabilities: vec![MountCapability::Tools],
+            grants: MountGrants::default(),
+            routes: vec![],
+            subjects: vec![],
+            workers: vec![],
+            tools: vec![tool],
+            attestation_refs: BTreeMap::new(),
+        }],
+    };
+
+    std::fs::write(&cargo_toml, cargo_contents)?;
+    std::fs::write(&main_rs, main_contents)?;
+    std::fs::write(&policy_json, policy_bytes)?;
+    std::fs::write(&mounts_json, serde_json::to_string_pretty(&mf)?)?;
+
+    Ok(vec![cargo_toml, main_rs, policy_json, mounts_json])
+}
+
+#[cfg(test)]
+mod mount_verify_tests {
+    use super::*;
+
+    #[test]
+    fn scaffold_and_verify_native_mount_roundtrip_and_tamper_detection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "alex-plugin-creator-mount-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let created =
+            scaffold_native_mount(&tmp, "demo-organ", "demo-organ", "demo-pub", None, true).unwrap();
+        assert_eq!(created.len(), 4);
+
+        let pkg_dir = tmp.join("demo-organ");
+        // Strict release verification MUST fail closed when binary & alex-organ.toml are missing!
+        let release_missing = verify_mount_dir(&pkg_dir, false).unwrap();
+        assert!(
+            !release_missing.passed,
+            "release verification must reject missing binary/manifest"
+        );
+
+        // Draft verification passes on scaffolded package.
+        let report = verify_mount_dir(&pkg_dir, true).unwrap();
+        assert!(report.passed, "expected scaffolded mount to verify in draft mode: {report:?}");
+        assert_eq!(report.tool_count, 1);
+
+        // Tamper policy.json -> fail closed even in draft mode!
+        std::fs::write(pkg_dir.join("policy.json"), b"{\"tampered\":true}").unwrap();
+        let tampered = verify_mount_dir(&pkg_dir, true).unwrap();
+        assert!(!tampered.passed, "tampered policy.json must fail verification");
+
+        // Full signed release organ verification (Ed25519 signature + canonical unsigned manifest_sha256 + SHA256SUMS)!
+        let rel_dir = tmp.join("signed-release");
+        std::fs::create_dir_all(rel_dir.join("workflows")).unwrap();
+        std::fs::create_dir_all(rel_dir.join("bin")).unwrap();
+        let wf_bytes = b"export default {};";
+        let bin_bytes = b"fake-static-elf";
+        std::fs::write(rel_dir.join("workflows/main.js"), wf_bytes).unwrap();
+        std::fs::write(rel_dir.join("bin/demo-bin"), bin_bytes).unwrap();
+        let manifest_toml = r#"schema = "alex.organ.manifest.v1"
+
+[organ]
+id = "demo-signed"
+version = "0.1.0"
+display_name = "Demo Signed Organ"
+description = "Release verification unit test organ"
+license = "Apache-2.0"
+data_tier = "LocalPrivate"
+substrate_model = "alex"
+substrate_revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+
+[requires]
+capabilities = ["router.fractal.v1"]
+
+[provides]
+workflows_dir = "workflows"
+assets_sha256 = "SHA256SUMS"
+
+[teardown]
+policy = "lifo_strict"
+drain_timeout_ms = 5000
+rollback_expert_on_detach = true
+"#;
+        std::fs::write(rel_dir.join("alex-organ.toml"), manifest_toml).unwrap();
+        let unsigned_org: alex_organ::manifest::OrganManifest =
+            toml::from_str(manifest_toml).unwrap();
+        let (_, unsigned_sha) =
+            alex_organ::manifest::canonical_manifest_sha256(&unsigned_org).unwrap();
+        let mf = alex_mount_abi::MountsFile {
+            schema: alex_mount_abi::MOUNT_ABI_VERSION.into(),
+            organ_id: "demo-signed".into(),
+            publisher: "demo-pub".into(),
+            release_sequence: 1,
+            mounts: vec![alex_mount_abi::MountSpec {
+                id: "demo-bin".into(),
+                binary_path: "bin/demo-bin".into(),
+                artifact_sha256: alex_mount_abi::sha256_prefixed(bin_bytes),
+                manifest_sha256: unsigned_sha,
+                policy_path: None,
+                policy_sha256: alex_mount_abi::sha256_prefixed(b"empty"),
+                catalog_sha256: alex_mount_abi::compute_catalog_sha256(&[]),
+                capabilities: vec![alex_mount_abi::MountCapability::EgressGuard],
+                grants: alex_mount_abi::MountGrants::default(),
+                routes: vec![],
+                subjects: vec![],
+                workers: vec![],
+                tools: vec![],
+                attestation_refs: BTreeMap::new(),
+            }],
+        };
+        let mounts_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        std::fs::write(rel_dir.join("mounts.json"), &mounts_bytes).unwrap();
+        let hex = |b: &[u8]| {
+            alex_mount_abi::sha256_prefixed(b)
+                .trim_start_matches("sha256:")
+                .to_string()
+        };
+        let sums = format!(
+            "{}  workflows/main.js\n{}  mounts.json\n{}  bin/demo-bin\n",
+            hex(wf_bytes),
+            hex(&mounts_bytes),
+            hex(bin_bytes)
+        );
+        std::fs::write(rel_dir.join("SHA256SUMS"), sums).unwrap();
+
+        // Unsigned release MUST fail closed!
+        let unsigned_rep = verify_mount_dir(&rel_dir, false).unwrap();
+        assert!(!unsigned_rep.passed, "unsigned release organ MUST fail verification");
+
+        // Sign organ with Ed25519 -> release verification PASSES with pinned pubkey!
+        let pub_path = tmp.join("rel-pub.json");
+        let sec_path = tmp.join("rel-sec.key");
+        let pub_file =
+            alex_organ::manifest::generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+        let _ = alex_organ::manifest::sign_organ_directory(&rel_dir, &sec_path).unwrap();
+        let signed_ok =
+            verify_mount_dir_with_pubkey(&rel_dir, false, Some(&pub_file.publisher_pubkey_hex))
+                .unwrap();
+        assert!(
+            signed_ok.passed,
+            "signed release organ must pass verification: {signed_ok:?}"
+        );
+
+        // Wrong pinned pubkey MUST fail closed!
+        let wrong_key = "00".repeat(32);
+        let wrong_key_rep = verify_mount_dir_with_pubkey(&rel_dir, false, Some(&wrong_key)).unwrap();
+        assert!(
+            !wrong_key_rep.passed,
+            "mismatched pinned publisher key MUST fail release verification"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

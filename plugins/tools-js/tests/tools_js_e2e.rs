@@ -1352,27 +1352,6 @@ export default async function run(args, ctx) {
 }
 "#;
     fs::write(dir.join("tools/submit_order.js"), submit_src).unwrap();
-    let parsed_submit =
-        alex_tools_js::contract::parse_tool_source("tools/submit_order.js", submit_src).unwrap();
-    let att_payload = alex_tools_js::contract::ToolAttestPayload::build(
-        "abcdefgh",
-        "svc-test",
-        "tools/submit_order.js",
-        &parsed_submit.sha256_raw,
-        &parsed_submit.meta,
-    )
-    .unwrap();
-    let att_rec = alex_tools_js::contract::ToolAttestationRecord {
-        args_digest: att_payload.args_digest(),
-        payload: att_payload,
-        passkey_receipt: Some("passkey-test-receipt".into()),
-    };
-    fs::create_dir_all(dir.join(".alex/attestations")).unwrap();
-    fs::write(
-        dir.join(".alex/attestations/submit_order.tool_attest.json"),
-        serde_json::to_string_pretty(&att_rec).unwrap(),
-    )
-    .unwrap();
 
     // Read-only GET tool MUST still work under --shadow-mode.
     fs::write(
@@ -1558,27 +1537,6 @@ export default async function run(args, ctx) {
 }
 "#;
     fs::write(dir.join("tools/create_record.js"), create_src).unwrap();
-    let parsed_create =
-        alex_tools_js::contract::parse_tool_source("tools/create_record.js", create_src).unwrap();
-    let create_att_payload = alex_tools_js::contract::ToolAttestPayload::build(
-        "abcdefgh",
-        "svc-test",
-        "tools/create_record.js",
-        &parsed_create.sha256_raw,
-        &parsed_create.meta,
-    )
-    .unwrap();
-    let create_att_rec = alex_tools_js::contract::ToolAttestationRecord {
-        args_digest: create_att_payload.args_digest(),
-        payload: create_att_payload,
-        passkey_receipt: Some("passkey-test-receipt".into()),
-    };
-    fs::create_dir_all(dir.join(".alex/attestations")).unwrap();
-    fs::write(
-        dir.join(".alex/attestations/create_record.tool_attest.json"),
-        serde_json::to_string_pretty(&create_att_rec).unwrap(),
-    )
-    .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_alex-tools-js");
 

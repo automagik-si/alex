@@ -87,3 +87,105 @@
 .owl-stage .bt-voice-pill {
   flex: none;
 }
+
+/* Single-screen inline Owl call companion right above main chat composer */
+.owl-inline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: min(100%, 740px);
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+  border-radius: 18px;
+  border: 1px solid var(--gold-line, var(--line-strong));
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.14);
+  font: 400 0.86rem/1.4 var(--interface);
+}
+.owl-inline-presence {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.owl-inline-avatar {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: rgb(var(--gold-rgb, 217 180 90) / 0.14);
+  border: 1px solid rgb(var(--gold-rgb, 217 180 90) / 0.35);
+}
+.owl-inline-avatar .owl-sprite {
+  width: 34px;
+}
+.owl-inline-bar[data-phase='speaking'] .owl-sprite {
+  background: url('/alex-speak-2x.webp') no-repeat var(--owl-frame, 0%) 0/400% 100%;
+}
+.owl-inline-bar[data-phase='paused'] .owl-sprite {
+  background-position-x: 100%;
+}
+.owl-inline-bar[data-phase='thinking'] .owl-sprite {
+  background-position-x: 50%;
+}
+.owl-inline-copy {
+  min-width: 0;
+  flex: 1;
+}
+.owl-inline-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 0.86rem;
+}
+.owl-inline-dot {
+  color: var(--text-muted);
+}
+.owl-inline-status {
+  color: var(--text-muted);
+}
+.owl-inline-caption {
+  margin: 2px 0 0;
+  color: var(--text);
+  font-size: 0.82rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.owl-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.owl-inline-bar .bt-voice-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: 500 0.8rem/1.2 var(--interface);
+}
+.owl-inline-bar .bt-voice-pill svg {
+  width: 14px;
+  height: 14px;
+}
+.owl-inline-bar .bt-voice-pill[aria-pressed='true'] {
+  color: var(--gold-ink);
+  border-color: var(--gold-line);
+  background: rgb(var(--gold-rgb, 217 180 90) / 0.14);
+}
+.owl-inline-bar .owl-inline-end {
+  border-color: rgb(220 80 80 / 0.45);
+  color: var(--danger, #e57373);
+}

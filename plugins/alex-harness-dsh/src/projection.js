@@ -2,7 +2,7 @@
 // but nothing drives it yet: no session adapter writes Unfold envelopes into a DSH Session, so
 // it only folds once an adapter appends { type: 'unfold/event', data: envelope } events.
 // The registry calls schema.parse on persisted state and wire views, so both are Zod
-// (the contract dsh-session-projection 0.2.0-rc.2 is built on); plugin Config stays Schemastery.
+// (the contract dsh-session-projection 0.3.0-rc.1 is built on); plugin Config stays Schemastery.
 import { z } from 'zod'
 import { audioOf } from './window.js'
 
@@ -97,7 +97,7 @@ export function fold(state, env, catalog) {
   return next
 }
 
-/** The unit for ctx.sessionProjections.register (dsh-session-projection 0.2.0-rc.2). */
+/** The unit for ctx.sessionProjections.register (dsh-session-projection 0.3.0-rc.1). */
 export function projectionDefinition({ catalog }) {
   return {
     key: PROJECTION_KEY,

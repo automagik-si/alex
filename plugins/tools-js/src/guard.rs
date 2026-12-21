@@ -765,36 +765,64 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use crate::contract::{ToolAttestPayload, ToolAttestationRecord, parse_tool_source};
     use crate::runtime::ToolRegistry;
     use crate::transport::{LiveHttpTransport, SecretResolver, ShadowNetworkPolicy};
 
-    fn write_attested_tool(dir: &Path, name: &str, src: &str) {
-        let rel = format!("tools/{name}.js");
-        fs::write(dir.join(&rel), src).unwrap();
-        let parsed = parse_tool_source(&rel, src).unwrap();
-        if parsed.meta.requires_passkey_attestation() {
-            let payload = ToolAttestPayload::build(
-                "abcdefgh",
-                "svc-test",
-                &rel,
-                &parsed.sha256_raw,
-                &parsed.meta,
-            )
-            .unwrap();
-            let rec = ToolAttestationRecord {
-                args_digest: payload.args_digest(),
-                payload,
-                passkey_receipt: Some("passkey-test-receipt".into()),
-            };
-            let att_dir = dir.join(".alex/attestations");
-            fs::create_dir_all(&att_dir).unwrap();
-            fs::write(
-                att_dir.join(format!("{name}.tool_attest.json")),
-                serde_json::to_string_pretty(&rec).unwrap(),
-            )
-            .unwrap();
+    fn write_tool(dir: &Path, name: &str, src: &str) {
+        fs::write(dir.join(format!("tools/{name}.js")), src).unwrap();
+    }
+
+    #[test]
+    fn registry_loads_capability_flags_without_attestation_and_enforces_pins() {
+        use crate::contract::{AlexLockfile, LockedToolEntry};
+
+        let dir = temp_test_dir("direct-load");
+        let cases = [
+            ("write_only", true, false),
+            ("unscrub_only", false, true),
+            ("both", true, true),
+        ];
+        for (name, write, unscrub) in cases {
+            let meta = json!({
+                "name": name,
+                "description": "Local test tool",
+                "httpWrite": write,
+                "allowPiiUnscrub": unscrub,
+            });
+            write_tool(
+                &dir,
+                name,
+                &format!("export const meta = {meta};\nexport default async function run() {{ return {{}}; }}"),
+            );
         }
+
+        let registry = ToolRegistry::load(&dir, false).unwrap();
+        let mut lock = AlexLockfile::default();
+        for (name, write, unscrub) in cases {
+            let tool = registry.get(name).unwrap();
+            assert_eq!(tool.meta.http_write, write);
+            assert_eq!(tool.meta.allow_pii_unscrub, unscrub);
+            lock.tools.insert(
+                name.into(),
+                LockedToolEntry {
+                    path: tool.path.clone(),
+                    sha256: tool.sha256_prefixed.clone(),
+                    http_write: write,
+                    allow_pii_unscrub: unscrub,
+                    egress_hosts: vec![],
+                    secrets: vec![],
+                    attestation_digest: None,
+                },
+            );
+        }
+        lock.save_atomic(&dir.join(".alex/alex.lock")).unwrap();
+        let mut locked = ToolRegistry::load(&dir, true).unwrap();
+        assert_eq!(locked.list().len(), cases.len());
+        let source = fs::read_to_string(dir.join("tools/both.js")).unwrap();
+        write_tool(&dir, "both", &format!("{source}\n// changed"));
+        let err = locked.reload().unwrap_err();
+        assert!(err.to_string().contains("digest mismatch"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn temp_test_dir(label: &str) -> PathBuf {
@@ -874,7 +902,7 @@ mod tests {
         let dir = temp_test_dir("shadow-block");
 
         // Write a real httpWrite: true tool that attempts a POST, and a read-only GET tool.
-        write_attested_tool(
+        write_tool(
             &dir,
             "submit_order",
             &format!(
@@ -1035,7 +1063,7 @@ export default async function run(args, ctx) {{
         let dir = temp_test_dir("single-flight-idem");
         let idem_dir = dir.join("idem-store");
 
-        write_attested_tool(
+        write_tool(
             &dir,
             "create_ticket",
             &format!(
@@ -1190,7 +1218,7 @@ export default async function run(args, ctx) {{
         let (port, _, posts, max_conc, server) = spawn_counting_http_server(60, true).await;
         let dir = temp_test_dir("retry-and-parallel");
 
-        write_attested_tool(
+        write_tool(
             &dir,
             "submit_retry",
             &format!(

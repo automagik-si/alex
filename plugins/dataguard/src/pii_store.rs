@@ -81,6 +81,7 @@ pub const EVENT_REVEAL_DENIED: &str = "pii.reveal_denied";
 pub const EVENT_PURGE: &str = "pii.purge";
 pub const EVENT_VIEWER_REGISTER: &str = "pii.viewer_register";
 pub const EVENT_VIEWER_REVOKE: &str = "pii.viewer_revoke";
+pub const EVENT_HWM_BIND: &str = "pii.hwm_bind";
 pub const EVENT_HWM_REBASELINE: &str = "pii.hwm_rebaseline";
 
 const META_FILE: &str = "store.meta.json";
@@ -534,11 +535,15 @@ struct ConsumedNonces {
 }
 
 /// Out-of-store monotonic high-water mark (Gate B Option A) held outside `store_dir` in a separate
-/// trust domain. Refuses service if a coherent snapshot rollback or history fork moves
-/// `(seq, head_hash, reviewers_gen, blind_gen)` backwards.
+/// trust domain. Refuses service if a coherent snapshot rollback, history fork, or wrong-HWM swap
+/// moves `(hwm_id, seq, head_hash, reviewers_gen, blind_gen)` backwards or diverges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HighWaterMark {
     pub store_id: String,
+    /// Immutable 128-bit lowercase hex identity bound into both `mac_hex` and signed
+    /// `ledger.head.json` so a store can only advance against its single bound HWM (A7).
+    #[serde(default)]
+    pub hwm_id: String,
     pub seq: u64,
     pub head_hash: String,
     pub reviewers_gen: u64,
@@ -546,9 +551,19 @@ pub struct HighWaterMark {
     pub mac_hex: String,
 }
 
+fn generate_hwm_id() -> String {
+    let bytes = random_bytes_32();
+    hex_lower(&bytes[..16])
+}
+
+fn is_valid_hwm_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn compute_hwm_mac_hex(
     master_key: &[u8; 32],
     store_id: &str,
+    hwm_id: &str,
     seq: u64,
     head_hash: &str,
     reviewers_gen: u64,
@@ -561,6 +576,59 @@ fn compute_hwm_mac_hex(
     enc.field_str(3, head_hash);
     enc.field_u64(4, reviewers_gen);
     enc.field_u64(5, blind_gen);
+    enc.field_str(6, hwm_id);
+    hmac_sha256_hex(&mac_key, &enc.into_bytes())
+}
+
+fn compute_purge_intent_mac_hex(
+    master_key: &[u8; 32],
+    store_id: &str,
+    intent: &PurgeIntent,
+) -> String {
+    let mac_key = derive_state_mac_key(master_key, store_id, "purge_intent");
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.purge-intent-mac");
+    enc.field_str(1, store_id);
+    enc.field_str(2, &intent.tenant_id);
+    enc.field_u64(3, intent.ts);
+    enc.field_u64(4, if intent.mappings_deleted { 1 } else { 0 });
+
+    let mut targets_buf = Vec::new();
+    let targets_len: u32 = intent
+        .targets
+        .len()
+        .try_into()
+        .expect("purge targets exceeds u32::MAX");
+    targets_buf.extend_from_slice(&targets_len.to_be_bytes());
+    for (conv, key) in &intent.targets {
+        let cb = conv.as_bytes();
+        let clen: u32 = cb.len().try_into().expect("conv len exceeds u32::MAX");
+        targets_buf.extend_from_slice(&clen.to_be_bytes());
+        targets_buf.extend_from_slice(cb);
+        let kb = key.as_bytes();
+        let klen: u32 = kb.len().try_into().expect("key len exceeds u32::MAX");
+        targets_buf.extend_from_slice(&klen.to_be_bytes());
+        targets_buf.extend_from_slice(kb);
+    }
+    enc.field_bytes(5, &targets_buf);
+
+    let mut details_buf = Vec::new();
+    let details_len: u32 = intent
+        .target_details
+        .len()
+        .try_into()
+        .expect("purge target_details exceeds u32::MAX");
+    details_buf.extend_from_slice(&details_len.to_be_bytes());
+    for d in &intent.target_details {
+        for part in [&d.conv_hmac, &d.key, &d.category, &d.tag] {
+            let pb = part.as_bytes();
+            let plen: u32 = pb.len().try_into().expect("detail part len exceeds u32::MAX");
+            details_buf.extend_from_slice(&plen.to_be_bytes());
+            details_buf.extend_from_slice(pb);
+        }
+    }
+    enc.field_bytes(6, &details_buf);
+    encode_category_counts(&mut enc, 7, &intent.category_counts);
+    enc.field_str_list(8, &intent.purged_tags);
     hmac_sha256_hex(&mac_key, &enc.into_bytes())
 }
 
@@ -847,10 +915,16 @@ pub struct PiiReceiptRecord {
     pub viewer_automagik_id_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_key_alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_public_key_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tenants: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwm_id: Option<String>,
     #[serde(default)]
     pub category_counts: BTreeMap<String, u64>,
     #[serde(default)]
@@ -899,6 +973,8 @@ pub struct PiiAuditVerifyReport {
     #[serde(default)]
     pub viewer_revoke_events: usize,
     #[serde(default)]
+    pub hwm_bind_events: usize,
+    #[serde(default)]
     pub hwm_rebaseline_events: usize,
     pub pii_leak_findings: usize,
     pub head_hash: String,
@@ -913,7 +989,8 @@ pub struct PiiAuditVerifyReport {
 
 /// Signed monotonic ledger tail anchor (`ledger.head.json`, mode `0600`) preventing silent
 /// tail truncation, full-ledger deletion, or rollback of authenticated state files (`reviewers.json`
-/// and `blind_conversations` in `mappings.json` via `reviewers_gen` and `blind_gen`, R1).
+/// and `blind_conversations` in `mappings.json` via `reviewers_gen` and `blind_gen`, R1), and
+/// binding the store to one immutable out-of-store HWM identity (`hwm_bound` + `hwm_id`, A6/A7).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LedgerHeadAnchor {
     seq: u64,
@@ -924,6 +1001,8 @@ struct LedgerHeadAnchor {
     blind_gen: u64,
     #[serde(default)]
     hwm_bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hwm_id: Option<String>,
     ml_dsa_87_sig_b64: String,
 }
 
@@ -933,16 +1012,20 @@ fn canonical_ledger_head_bytes(
     reviewers_gen: u64,
     blind_gen: u64,
     hwm_bound: bool,
+    hwm_id: Option<&str>,
 ) -> Vec<u8> {
     let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-ledger-head");
     enc.field_u64(1, seq);
     enc.field_str(2, head_hash);
-    if reviewers_gen > 0 || blind_gen > 0 || hwm_bound {
+    if reviewers_gen > 0 || blind_gen > 0 || hwm_bound || hwm_id.is_some() {
         enc.field_u64(3, reviewers_gen);
         enc.field_u64(4, blind_gen);
     }
     if hwm_bound {
         enc.field_u64(5, 1);
+    }
+    if let Some(id) = hwm_id {
+        enc.field_str(6, id);
     }
     enc.into_bytes()
 }
@@ -954,8 +1037,26 @@ fn sign_ledger_head(
     reviewers_gen: u64,
     blind_gen: u64,
     hwm_bound: bool,
+    hwm_id: Option<&str>,
 ) -> Result<LedgerHeadAnchor, PiiStoreError> {
-    let payload = canonical_ledger_head_bytes(seq, head_hash, reviewers_gen, blind_gen, hwm_bound);
+    if hwm_bound && !hwm_id.is_some_and(is_valid_hwm_id) {
+        return Err(PiiStoreError::AuditWriteFailed(
+            "cannot sign ledger head anchor with hwm_bound=true without a valid hwm_id".into(),
+        ));
+    }
+    if !hwm_bound && hwm_id.is_some() {
+        return Err(PiiStoreError::AuditWriteFailed(
+            "cannot sign ledger head anchor with hwm_id set while hwm_bound=false".into(),
+        ));
+    }
+    let payload = canonical_ledger_head_bytes(
+        seq,
+        head_hash,
+        reviewers_gen,
+        blind_gen,
+        hwm_bound,
+        hwm_id,
+    );
     let sig = sign_ml_dsa_87(&signing_sk.ml_dsa_87_sk, SigDomain::PiiReceipt, &payload)
         .map_err(|e| PiiStoreError::AuditWriteFailed(format!("sign ledger head anchor: {e}")))?;
     Ok(LedgerHeadAnchor {
@@ -964,6 +1065,7 @@ fn sign_ledger_head(
         reviewers_gen,
         blind_gen,
         hwm_bound,
+        hwm_id: hwm_id.map(str::to_string),
         ml_dsa_87_sig_b64: sig,
     })
 }
@@ -972,12 +1074,19 @@ fn verify_ledger_head(
     anchor: &LedgerHeadAnchor,
     ml_dsa_87_pk_b64: &str,
 ) -> Result<(), String> {
+    if anchor.hwm_bound && !anchor.hwm_id.as_deref().is_some_and(is_valid_hwm_id) {
+        return Err("ledger head anchor has hwm_bound=true without a valid hwm_id".into());
+    }
+    if !anchor.hwm_bound && anchor.hwm_id.is_some() {
+        return Err("ledger head anchor has hwm_id set while hwm_bound=false".into());
+    }
     let payload = canonical_ledger_head_bytes(
         anchor.seq,
         &anchor.head_hash,
         anchor.reviewers_gen,
         anchor.blind_gen,
         anchor.hwm_bound,
+        anchor.hwm_id.as_deref(),
     );
     verify_ml_dsa_87(
         ml_dsa_87_pk_b64,
@@ -1026,6 +1135,10 @@ struct PurgeIntent {
     /// True once `mappings.json` deletions for this intent have been durably committed to disk.
     #[serde(default)]
     mappings_deleted: bool,
+    /// Master-key-derived HMAC-SHA256 authenticating this purge intent against tampering or
+    /// unauthorized planting (`derive_state_mac_key(master_key, store_id, "purge_intent")`, R2a).
+    #[serde(default)]
+    mac_hex: String,
 }
 
 /// Cross-process advisory file lock (`store.lock`) serializing nonce checks,
@@ -1114,8 +1227,11 @@ struct ReceiptDraft {
     viewer_automagik_sub: Option<String>,
     viewer_automagik_id_fingerprint: Option<String>,
     viewer_key_alg: Option<String>,
+    viewer_public_key_b64: Option<String>,
     allowed_tenants: Vec<String>,
     allowed_categories: Vec<String>,
+    blind: Option<bool>,
+    hwm_id: Option<String>,
     category_counts: BTreeMap<String, u64>,
     tags: Vec<String>,
     unmatched_tags: Vec<String>,
@@ -1185,8 +1301,11 @@ fn canonical_pii_receipt_bytes(
     viewer_automagik_sub: Option<&str>,
     viewer_automagik_id_fingerprint: Option<&str>,
     viewer_key_alg: Option<&str>,
+    viewer_public_key_b64: Option<&str>,
     allowed_tenants: &[String],
     allowed_categories: &[String],
+    blind: Option<bool>,
+    hwm_id: Option<&str>,
     category_counts: &BTreeMap<String, u64>,
     tags: &[String],
     unmatched_tags: &[String],
@@ -1232,7 +1351,26 @@ fn canonical_pii_receipt_bytes(
         enc.field_opt_str(24, reason_ticket);
         enc.field_opt_str(25, reason_sha3_256);
     }
+    if let Some(pk_b64) = viewer_public_key_b64 {
+        enc.field_str(26, pk_b64);
+    }
+    if let Some(is_blind) = blind {
+        enc.field_u64(27, if is_blind { 1 } else { 0 });
+    }
+    if let Some(id) = hwm_id {
+        enc.field_str(28, id);
+    }
     enc.into_bytes()
+}
+
+struct VerifiedLedgerTail {
+    head_hash: String,
+    next_seq: u64,
+    reviewers_gen: u64,
+    blind_gen: u64,
+    hwm_bound: bool,
+    hwm_id: Option<String>,
+    tail_receipt: Option<PiiReceiptRecord>,
 }
 
 pub struct PiiAuditLedger {
@@ -1261,35 +1399,65 @@ impl PiiAuditLedger {
         &self,
         signing_sk: &PqcSigningSecretKeys,
     ) -> Result<(), PiiStoreError> {
-        let anchor = sign_ledger_head(signing_sk, 0, GENESIS_HASH, 0, 0, false)?;
+        let anchor = sign_ledger_head(signing_sk, 0, GENESIS_HASH, 0, 0, false, None)?;
         write_json_private(&self.head_path, &anchor)
     }
 
-    /// Cryptographically record `hwm_bound = true` in the ML-DSA-87 signed `ledger.head.json`
-    /// anchor (monotonic: once bound, never cleared; caller must hold `StoreLockGuard`, B1b).
-    fn mark_hwm_bound(
+    /// Append a dedicated ML-DSA-87 signed `pii.hwm_bind` receipt advancing `seq` by 1 and
+    /// atomically binding `(hwm_bound = true, hwm_id = Some(hwm_id))` in the signed
+    /// `ledger.head.json` anchor so a retained pre-bind head anchor at the earlier `seq` can
+    /// never be replayed to strip `hwm_bound` (A6 + A7). Caller must hold `StoreLockGuard`.
+    fn append_hwm_bind_receipt(
         &self,
         signing_pks: &PqcSigningPublicKeys,
         signing_sk: &PqcSigningSecretKeys,
-    ) -> Result<(), PiiStoreError> {
-        let (head_hash, next_seq, rev_gen, blind_gen, already_bound) =
-            self.verified_tail(&signing_pks.ml_dsa_87_pk_b64)?;
-        if already_bound {
-            return Ok(());
+        ts: u64,
+        hwm_id: &str,
+    ) -> Result<(PiiReceiptRecord, u64, u64), PiiStoreError> {
+        if !is_valid_hwm_id(hwm_id) {
+            return Err(PiiStoreError::InvalidInput(
+                "hwm_id must be 32 lowercase hex chars".into(),
+            ));
         }
-        let anchor = sign_ledger_head(
+        self.append_signed_with_anchor_updates(
+            signing_pks,
             signing_sk,
-            next_seq.saturating_sub(1),
-            &head_hash,
-            rev_gen,
-            blind_gen,
-            true,
-        )?;
-        write_json_private(&self.head_path, &anchor)
-            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("mark ledger head hwm_bound: {e}")))
+            ReceiptDraft {
+                ts,
+                event_type: EVENT_HWM_BIND.to_string(),
+                tenant_id: "store_governance".to_string(),
+                conversation_hmac: "store_governance".to_string(),
+                policy_version: None,
+                viewer_automagik_sub: None,
+                viewer_automagik_id_fingerprint: None,
+                viewer_key_alg: None,
+                viewer_public_key_b64: None,
+                allowed_tenants: Vec::new(),
+                allowed_categories: Vec::new(),
+                blind: None,
+                hwm_id: Some(hwm_id.to_string()),
+                category_counts: BTreeMap::new(),
+                tags: Vec::new(),
+                unmatched_tags: Vec::new(),
+                collision_flags: Vec::new(),
+                reason: None,
+                reason_code: None,
+                reason_ticket: None,
+                reason_sha3_256: None,
+                ttl_secs: None,
+                expires_at: None,
+                request_nonce: None,
+                denial_code: None,
+                purged_count: None,
+            },
+            false,
+            false,
+            Some(hwm_id),
+        )
     }
 
-    /// Fail-closed O(1) append preserving the current signed `reviewers_gen` and `blind_gen`.
+    /// Fail-closed O(1) append preserving the current signed `reviewers_gen`, `blind_gen`, and
+    /// `hwm_bound`/`hwm_id`.
     fn append_signed(
         &self,
         signing_pks: &PqcSigningPublicKeys,
@@ -1301,12 +1469,8 @@ impl PiiAuditLedger {
         Ok(rec)
     }
 
-    /// Fail-closed O(1) append (caller must hold `StoreLockGuard`): validates metadata for raw PII,
-    /// verifies the signed `ledger.head.json` anchor (recovering any interrupted `ledger.head.pending.json`
-    /// commit cleanly), verifies trailing ledger line + newline delimiter, stages a signed
-    /// `ledger.head.pending.json` intent (optionally advancing `reviewers_gen` / `blind_gen` for R1
-    /// state-file freshness binding), durably appends + `fsync`s `pii_receipts.jsonl`, promotes
-    /// `ledger.head.json`, and removes the pending intent.
+    /// Fail-closed O(1) append preserving `hwm_bound`/`hwm_id` while optionally advancing
+    /// `reviewers_gen` / `blind_gen`.
     fn append_signed_with_gens(
         &self,
         signing_pks: &PqcSigningPublicKeys,
@@ -1315,19 +1479,49 @@ impl PiiAuditLedger {
         bump_reviewers_gen: bool,
         bump_blind_gen: bool,
     ) -> Result<(PiiReceiptRecord, u64, u64), PiiStoreError> {
+        self.append_signed_with_anchor_updates(
+            signing_pks,
+            signing_sk,
+            draft,
+            bump_reviewers_gen,
+            bump_blind_gen,
+            None,
+        )
+    }
+
+    /// Fail-closed O(1) append (caller must hold `StoreLockGuard`): validates metadata for raw PII,
+    /// verifies the signed `ledger.head.json` anchor (recovering any interrupted `ledger.head.pending.json`
+    /// commit cleanly), verifies trailing ledger line + newline delimiter, stages a signed
+    /// `ledger.head.pending.json` intent (optionally advancing `reviewers_gen` / `blind_gen` for R1
+    /// state-file freshness binding and/or binding/rotating `hwm_id` for A6/A7), durably appends +
+    /// `fsync`s `pii_receipts.jsonl`, promotes `ledger.head.json`, and removes the pending intent.
+    fn append_signed_with_anchor_updates(
+        &self,
+        signing_pks: &PqcSigningPublicKeys,
+        signing_sk: &PqcSigningSecretKeys,
+        draft: ReceiptDraft,
+        bump_reviewers_gen: bool,
+        bump_blind_gen: bool,
+        set_hwm_id: Option<&str>,
+    ) -> Result<(PiiReceiptRecord, u64, u64), PiiStoreError> {
         validate_receipt_draft_metadata(&draft)?;
-        let (prev_hash, next_seq, cur_rev_gen, cur_blind_gen, cur_hwm_bound) =
-            self.verified_tail(&signing_pks.ml_dsa_87_pk_b64)?;
+        let tail = self.verified_tail(&signing_pks.ml_dsa_87_pk_b64)?;
+        let prev_hash = tail.head_hash;
+        let next_seq = tail.next_seq;
         let next_rev_gen = if bump_reviewers_gen {
-            cur_rev_gen.saturating_add(1)
+            tail.reviewers_gen.saturating_add(1)
         } else {
-            cur_rev_gen
+            tail.reviewers_gen
         };
         let next_blind_gen = if bump_blind_gen {
-            cur_blind_gen.saturating_add(1)
+            tail.blind_gen.saturating_add(1)
         } else {
-            cur_blind_gen
+            tail.blind_gen
         };
+        let next_hwm_bound = tail.hwm_bound || set_hwm_id.is_some();
+        let next_hwm_id = set_hwm_id
+            .map(str::to_string)
+            .or(tail.hwm_id);
 
         let canonical = canonical_pii_receipt_bytes(
             next_seq,
@@ -1339,8 +1533,11 @@ impl PiiAuditLedger {
             draft.viewer_automagik_sub.as_deref(),
             draft.viewer_automagik_id_fingerprint.as_deref(),
             draft.viewer_key_alg.as_deref(),
+            draft.viewer_public_key_b64.as_deref(),
             &draft.allowed_tenants,
             &draft.allowed_categories,
+            draft.blind,
+            draft.hwm_id.as_deref(),
             &draft.category_counts,
             &draft.tags,
             &draft.unmatched_tags,
@@ -1374,8 +1571,11 @@ impl PiiAuditLedger {
             viewer_automagik_sub: draft.viewer_automagik_sub,
             viewer_automagik_id_fingerprint: draft.viewer_automagik_id_fingerprint,
             viewer_key_alg: draft.viewer_key_alg,
+            viewer_public_key_b64: draft.viewer_public_key_b64,
             allowed_tenants: draft.allowed_tenants,
             allowed_categories: draft.allowed_categories,
+            blind: draft.blind,
+            hwm_id: draft.hwm_id,
             category_counts: draft.category_counts,
             tags: draft.tags,
             unmatched_tags: draft.unmatched_tags,
@@ -1412,7 +1612,8 @@ impl PiiAuditLedger {
             &event_hash,
             next_rev_gen,
             next_blind_gen,
-            cur_hwm_bound,
+            next_hwm_bound,
+            next_hwm_id.as_deref(),
         )?;
         write_json_private(&self.pending_head_path, &next_anchor).map_err(|e| {
             PiiStoreError::AuditWriteFailed(format!("stage pending ledger head anchor: {e}"))
@@ -1473,12 +1674,13 @@ impl PiiAuditLedger {
     fn verified_tail(
         &self,
         ml_dsa_87_pk_b64: &str,
-    ) -> Result<(String, u64, u64, u64, bool), PiiStoreError> {
+    ) -> Result<VerifiedLedgerTail, PiiStoreError> {
         let anchor = self.read_verified_head_anchor(ml_dsa_87_pk_b64)?;
         let pending = Self::read_verified_head_anchor_at(&self.pending_head_path, ml_dsa_87_pk_b64)?;
         let base_rev_gen = anchor.as_ref().map_or(0, |a| a.reviewers_gen);
         let base_blind_gen = anchor.as_ref().map_or(0, |a| a.blind_gen);
         let base_hwm_bound = anchor.as_ref().is_some_and(|a| a.hwm_bound);
+        let base_hwm_id = anchor.as_ref().and_then(|a| a.hwm_id.clone());
 
         let meta = match fs::symlink_metadata(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1493,13 +1695,15 @@ impl PiiAuditLedger {
                 if pending.is_some() {
                     let _ = fs::remove_file(&self.pending_head_path);
                 }
-                return Ok((
-                    GENESIS_HASH.to_string(),
-                    1,
-                    base_rev_gen,
-                    base_blind_gen,
-                    base_hwm_bound,
-                ));
+                return Ok(VerifiedLedgerTail {
+                    head_hash: GENESIS_HASH.to_string(),
+                    next_seq: 1,
+                    reviewers_gen: base_rev_gen,
+                    blind_gen: base_blind_gen,
+                    hwm_bound: base_hwm_bound,
+                    hwm_id: base_hwm_id,
+                    tail_receipt: None,
+                });
             }
             Err(e) => {
                 return Err(PiiStoreError::AuditWriteFailed(format!(
@@ -1535,13 +1739,15 @@ impl PiiAuditLedger {
             if pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
-            return Ok((
-                GENESIS_HASH.to_string(),
-                1,
-                base_rev_gen,
-                base_blind_gen,
-                base_hwm_bound,
-            ));
+            return Ok(VerifiedLedgerTail {
+                head_hash: GENESIS_HASH.to_string(),
+                next_seq: 1,
+                reviewers_gen: base_rev_gen,
+                blind_gen: base_blind_gen,
+                hwm_bound: base_hwm_bound,
+                hwm_id: base_hwm_id,
+                tail_receipt: None,
+            });
         }
 
         // O(1) tail inspection: verify trailing newline delimiter & last receipt signature/hash.
@@ -1564,13 +1770,15 @@ impl PiiAuditLedger {
             if pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
-            return Ok((
-                GENESIS_HASH.to_string(),
-                1,
-                base_rev_gen,
-                base_blind_gen,
-                base_hwm_bound,
-            ));
+            return Ok(VerifiedLedgerTail {
+                head_hash: GENESIS_HASH.to_string(),
+                next_seq: 1,
+                reviewers_gen: base_rev_gen,
+                blind_gen: base_blind_gen,
+                hwm_bound: base_hwm_bound,
+                hwm_id: base_hwm_id,
+                tail_receipt: None,
+            });
         };
 
         let rec: PiiReceiptRecord = serde_json::from_str(&last_line).map_err(|e| {
@@ -1582,6 +1790,7 @@ impl PiiAuditLedger {
         let mut rev_gen = base_rev_gen;
         let mut blind_gen = base_blind_gen;
         let mut hwm_bound = base_hwm_bound;
+        let mut hwm_id = base_hwm_id;
         if let Some(ref a) = anchor {
             if rec.seq == a.seq && rec.event_hash == a.head_hash {
                 // Ledger is at committed head; any leftover pending intent was interrupted before append.
@@ -1606,6 +1815,7 @@ impl PiiAuditLedger {
                 rev_gen = p.reviewers_gen;
                 blind_gen = p.blind_gen;
                 hwm_bound = base_hwm_bound || p.hwm_bound;
+                hwm_id = p.hwm_id.clone().or(hwm_id);
             } else {
                 return Err(PiiStoreError::AuditWriteFailed(format!(
                     "ledger tail (seq={}) diverged from signed head anchor (seq={})",
@@ -1614,7 +1824,15 @@ impl PiiAuditLedger {
             }
         }
 
-        Ok((rec.event_hash, rec.seq + 1, rev_gen, blind_gen, hwm_bound))
+        Ok(VerifiedLedgerTail {
+            head_hash: rec.event_hash.clone(),
+            next_seq: rec.seq + 1,
+            reviewers_gen: rev_gen,
+            blind_gen,
+            hwm_bound,
+            hwm_id,
+            tail_receipt: Some(rec),
+        })
     }
 
     /// Verify that `(ancestor_seq, ancestor_hash)` is a true hash-chained, ML-DSA-87-signed
@@ -1740,6 +1958,22 @@ fn validate_receipt_draft_metadata(draft: &ReceiptDraft) -> Result<(), PiiStoreE
             ));
         }
     }
+    if let Some(hwm_id) = draft.hwm_id.as_deref()
+        && !is_valid_hwm_id(hwm_id)
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "hwm_id must be 32 lowercase hex chars".into(),
+        ));
+    }
+    if let Some(pk_b64) = draft.viewer_public_key_b64.as_deref() {
+        let alg_str = draft.viewer_key_alg.as_deref().ok_or_else(|| {
+            PiiStoreError::InvalidInput(
+                "viewer_public_key_b64 requires viewer_key_alg".into(),
+            )
+        })?;
+        let alg = ViewerKeyAlg::parse(alg_str)?;
+        validate_viewer_public_key(alg, pk_b64)?;
+    }
     Ok(())
 }
 
@@ -1838,8 +2072,11 @@ fn verify_single_receipt_integrity(
         rec.viewer_automagik_sub.as_deref(),
         rec.viewer_automagik_id_fingerprint.as_deref(),
         rec.viewer_key_alg.as_deref(),
+        rec.viewer_public_key_b64.as_deref(),
         &rec.allowed_tenants,
         &rec.allowed_categories,
+        rec.blind,
+        rec.hwm_id.as_deref(),
         &rec.category_counts,
         &rec.tags,
         &rec.unmatched_tags,
@@ -1921,6 +2158,18 @@ pub fn audit_verify_with_expected_head(
     ml_dsa_87_pk_b64: &str,
     expected_head: Option<(u64, &str)>,
 ) -> PiiAuditVerifyReport {
+    audit_verify_with_expected_anchors(receipts_path, ml_dsa_87_pk_b64, expected_head, None)
+}
+
+/// Same as [`audit_verify_with_expected_head`], additionally verifying an optional trusted
+/// `(expected_ancestor_seq, expected_ancestor_head)` chain anchor (proving the ledger contains
+/// that exact verified receipt at `expected_ancestor_seq` as a hash-chained ancestor of the head).
+pub fn audit_verify_with_expected_anchors(
+    receipts_path: &Path,
+    ml_dsa_87_pk_b64: &str,
+    expected_head: Option<(u64, &str)>,
+    expected_ancestor: Option<(u64, &str)>,
+) -> PiiAuditVerifyReport {
     let mut report = PiiAuditVerifyReport {
         valid: false,
         entries: 0,
@@ -1931,6 +2180,7 @@ pub fn audit_verify_with_expected_head(
         purge_events: 0,
         viewer_register_events: 0,
         viewer_revoke_events: 0,
+        hwm_bind_events: 0,
         hwm_rebaseline_events: 0,
         pii_leak_findings: 0,
         head_hash: GENESIS_HASH.to_string(),
@@ -1938,6 +2188,16 @@ pub fn audit_verify_with_expected_head(
         key_trust: None,
         error: None,
     };
+
+    if let Some((anc_seq, anc_hash)) = expected_ancestor
+        && (anc_seq == 0 || anc_hash.trim().is_empty())
+    {
+        report.error = Some(format!(
+            "invalid expected ancestor anchor (seq={anc_seq}, hash empty={})",
+            anc_hash.trim().is_empty()
+        ));
+        return report;
+    }
 
     // Take a lock-consistent snapshot of `ledger.head.json`, `ledger.head.pending.json`, and
     // `pii_receipts.jsonl` when inspecting a live store directory.
@@ -1998,6 +2258,12 @@ pub fn audit_verify_with_expected_head(
     let body = match body_res {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some((anc_seq, _)) = expected_ancestor {
+                report.error = Some(format!(
+                    "ledger file missing while expected ancestor requires seq={anc_seq}"
+                ));
+                return report;
+            }
             if let Some((exp_seq, exp_hash)) = expected_head
                 && (exp_seq > 0 || exp_hash != GENESIS_HASH)
             {
@@ -2036,6 +2302,7 @@ pub fn audit_verify_with_expected_head(
 
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut expected_seq = 1u64;
+    let mut ancestor_matched = expected_ancestor.is_none();
 
     for (idx, line) in body.lines().enumerate() {
         let line_no = idx + 1;
@@ -2074,6 +2341,7 @@ pub fn audit_verify_with_expected_head(
             EVENT_PURGE => report.purge_events += 1,
             EVENT_VIEWER_REGISTER => report.viewer_register_events += 1,
             EVENT_VIEWER_REVOKE => report.viewer_revoke_events += 1,
+            EVENT_HWM_BIND => report.hwm_bind_events += 1,
             EVENT_HWM_REBASELINE => report.hwm_rebaseline_events += 1,
             other => {
                 report.head_hash = expected_prev;
@@ -2114,12 +2382,37 @@ pub fn audit_verify_with_expected_head(
             return report;
         }
 
+        if let Some((anc_seq, anc_hash)) = expected_ancestor
+            && rec.seq == anc_seq
+        {
+            if rec.event_hash != anc_hash {
+                report.head_hash = rec.event_hash;
+                report.entries += 1;
+                report.error = Some(format!(
+                    "expected ancestor mismatch at seq {anc_seq} (found hash={}, expected hash={anc_hash})",
+                    report.head_hash
+                ));
+                return report;
+            }
+            ancestor_matched = true;
+        }
+
         expected_prev = rec.event_hash;
         expected_seq += 1;
         report.entries += 1;
     }
 
     report.head_hash = expected_prev;
+
+    if !ancestor_matched {
+        if let Some((anc_seq, _)) = expected_ancestor {
+            report.error = Some(format!(
+                "ledger has only {} entries; expected ancestor seq {anc_seq} not found",
+                report.entries
+            ));
+            return report;
+        }
+    }
 
     // 6. Completeness check against signed `ledger.head.json` (or an interrupted
     //    `ledger.head.pending.json` exactly one validly signed step ahead) and optional out-of-band
@@ -2359,6 +2652,21 @@ fn scan_receipt_line_for_pii(raw_line: &str, rec: &PiiReceiptRecord) -> usize {
     if let Some(alg) = &rec.viewer_key_alg {
         hits += detect_filtered(alg, &all_cats, &[], false).len();
     }
+    if let Some(pk_b64) = &rec.viewer_public_key_b64 {
+        let valid_pk = rec
+            .viewer_key_alg
+            .as_deref()
+            .and_then(|a| ViewerKeyAlg::parse(a).ok())
+            .is_some_and(|alg| validate_viewer_public_key(alg, pk_b64).is_ok());
+        if !valid_pk {
+            hits += detect_filtered(pk_b64, &all_cats, &[], false).len().max(1);
+        }
+    }
+    if let Some(hwm_id) = &rec.hwm_id
+        && !is_valid_hwm_id(hwm_id)
+    {
+        hits += detect_filtered(hwm_id, &all_cats, &[], false).len().max(1);
+    }
     for t in &rec.allowed_tenants {
         hits += detect_filtered(t, &all_cats, &[], false).len();
     }
@@ -2421,8 +2729,11 @@ fn scan_receipt_line_for_pii(raw_line: &str, rec: &PiiReceiptRecord) -> usize {
             "viewer_automagik_sub",
             "viewer_automagik_id_fingerprint",
             "viewer_key_alg",
+            "viewer_public_key_b64",
             "allowed_tenants",
             "allowed_categories",
+            "blind",
+            "hwm_id",
             "category_counts",
             "tags",
             "unmatched_tags",
@@ -3020,7 +3331,7 @@ impl PiiStore {
         let reviewers: ReviewerRegistry = read_json_required(&store_dir.join(REVIEWERS_FILE))?;
         let consumed_nonces: ConsumedNonces = read_json_required(&store_dir.join(NONCES_FILE))?;
 
-        let store = Self {
+        let mut store = Self {
             store_dir: store_dir.to_path_buf(),
             master_key,
             meta,
@@ -3035,26 +3346,138 @@ impl PiiStore {
         Ok(store)
     }
 
-    fn verify_state_macs_under_lock(&self, _lock: &StoreLockGuard) -> Result<(), PiiStoreError> {
-        // R1 + R1-bis: Under `LOCK_EX`, run `verified_tail` FIRST (recovering/promoting any
-        // pending head anchor matching the actual ledger tail) and require STRICT equality
-        // against the single anchor that equals the verified ledger tail — never accepting
-        // an unverified `ledger.head.json` when the actual tail has already moved to `pending`.
-        let (_, _, tail_rev_gen, tail_blind_gen, _) = self
+    fn try_roll_forward_reviewers_from_tail(
+        &mut self,
+        tail_rev_gen: u64,
+        tail_rec: Option<&PiiReceiptRecord>,
+    ) -> Result<bool, PiiStoreError> {
+        if self.reviewers.generation.checked_add(1) != Some(tail_rev_gen) {
+            return Ok(false);
+        }
+        let Some(rec) = tail_rec else {
+            return Ok(false);
+        };
+        match rec.event_type.as_str() {
+            EVENT_VIEWER_REVOKE => {
+                let Some(fp) = rec.viewer_automagik_id_fingerprint.as_deref() else {
+                    return Ok(false);
+                };
+                let Some(existing) = self.reviewers.viewers.get(fp) else {
+                    // Stale reviewers.json does not contain the viewer being revoked ->
+                    // does not match the pre-revoke state; refuse to roll forward.
+                    return Ok(false);
+                };
+                if rec.viewer_automagik_sub.as_deref() != Some(existing.automagik_sub.as_str()) {
+                    return Ok(false);
+                }
+                self.reviewers.viewers.remove(fp);
+                self.reviewers.generation = tail_rev_gen;
+                self.save_reviewers()?;
+                Ok(true)
+            }
+            EVENT_VIEWER_REGISTER => {
+                let (
+                    Some(sub),
+                    Some(fp),
+                    Some(alg_str),
+                    Some(pk_b64),
+                    Some(max_ttl_secs),
+                ) = (
+                    rec.viewer_automagik_sub.as_deref(),
+                    rec.viewer_automagik_id_fingerprint.as_deref(),
+                    rec.viewer_key_alg.as_deref(),
+                    rec.viewer_public_key_b64.as_deref(),
+                    rec.ttl_secs,
+                )
+                else {
+                    return Ok(false);
+                };
+                if rec.allowed_tenants.is_empty()
+                    || max_ttl_secs == 0
+                    || max_ttl_secs > MAX_REVEAL_TTL_SECS
+                {
+                    return Ok(false);
+                }
+                let Ok(key_alg) = ViewerKeyAlg::parse(alg_str) else {
+                    return Ok(false);
+                };
+                if validate_viewer_public_key(key_alg, pk_b64).is_err() {
+                    return Ok(false);
+                }
+                let expected_fp = compute_automagik_fingerprint(sub, key_alg, pk_b64);
+                if constant_time::verify_slices_are_equal(expected_fp.as_bytes(), fp.as_bytes())
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                let replayed = ViewerRecord {
+                    automagik_sub: sub.to_string(),
+                    key_alg,
+                    public_key_b64: pk_b64.to_string(),
+                    viewer_fingerprint: fp.to_string(),
+                    allowed_tenants: rec.allowed_tenants.clone(),
+                    allowed_categories: rec.allowed_categories.clone(),
+                    max_ttl_secs,
+                    registered_at_unix: rec.ts,
+                };
+                self.reviewers.viewers.insert(fp.to_string(), replayed);
+                self.reviewers.generation = tail_rev_gen;
+                self.save_reviewers()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn try_roll_forward_blind_set_from_tail(
+        &mut self,
+        tail_blind_gen: u64,
+        tail_rec: Option<&PiiReceiptRecord>,
+    ) -> Result<bool, PiiStoreError> {
+        if self.mappings.blind_generation.checked_add(1) != Some(tail_blind_gen) {
+            return Ok(false);
+        }
+        let Some(rec) = tail_rec else {
+            return Ok(false);
+        };
+        let is_blind_scrub = rec.event_type == EVENT_SCRUB
+            && (rec.blind == Some(true) || rec.policy_version.as_deref() == Some("mark_blind"));
+        if !is_blind_scrub {
+            return Ok(false);
+        }
+        if rec.tenant_id.trim().is_empty()
+            || validate_conversation_hmac(&rec.conversation_hmac).is_err()
+        {
+            return Ok(false);
+        }
+        if self
+            .mappings
+            .is_blind(&rec.tenant_id, &rec.conversation_hmac)
+        {
+            // blind_gen only bumps on the FIRST blind transition for this conversation;
+            // if already blind in stale mappings.json, state does not match pre-bump state.
+            return Ok(false);
+        }
+        self.mappings
+            .blind_conversations
+            .entry(rec.tenant_id.clone())
+            .or_default()
+            .insert(rec.conversation_hmac.clone());
+        self.mappings.blind_generation = tail_blind_gen;
+        self.save_mappings()?;
+        Ok(true)
+    }
+
+    fn verify_state_macs_under_lock(&mut self, _lock: &StoreLockGuard) -> Result<(), PiiStoreError> {
+        // R1 + R1-bis + R3a: Under `LOCK_EX`, run `verified_tail` FIRST (recovering/promoting any
+        // pending head anchor matching the actual ledger tail). Authenticate each on-disk state
+        // file's MAC at its own generation FIRST, then enforce strict generation equality OR
+        // perform deterministic roll-forward replay ONLY when `state.gen + 1 == tail.gen` AND the
+        // verified signed tail receipt is the exact matching governance/blind-scrub event.
+        // Never blindly re-MAC stale state to the head's generation.
+        let tail = self
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-        if self.reviewers.generation != tail_rev_gen {
-            return Err(PiiStoreError::Crypto(format!(
-                "viewer registry generation {} does not match verified ledger tail generation {} (possible rollback or interrupted revoke)",
-                self.reviewers.generation, tail_rev_gen
-            )));
-        }
-        if self.mappings.blind_generation != tail_blind_gen {
-            return Err(PiiStoreError::Crypto(format!(
-                "blind calibration set generation {} does not match verified ledger tail generation {} (possible rollback)",
-                self.mappings.blind_generation, tail_blind_gen
-            )));
-        }
 
         let expected_rev = compute_reviewers_mac_hex(
             &self.master_key,
@@ -3087,6 +3510,29 @@ impl PiiStore {
             &self.consumed_nonces.mac_hex,
             "consumed nonces",
         )?;
+
+        if self.reviewers.generation != tail.reviewers_gen
+            && !self.try_roll_forward_reviewers_from_tail(
+                tail.reviewers_gen,
+                tail.tail_receipt.as_ref(),
+            )?
+        {
+            return Err(PiiStoreError::Crypto(format!(
+                "viewer registry generation {} does not match verified ledger tail generation {} (possible rollback or interrupted revoke)",
+                self.reviewers.generation, tail.reviewers_gen
+            )));
+        }
+        if self.mappings.blind_generation != tail.blind_gen
+            && !self.try_roll_forward_blind_set_from_tail(
+                tail.blind_gen,
+                tail.tail_receipt.as_ref(),
+            )?
+        {
+            return Err(PiiStoreError::Crypto(format!(
+                "blind calibration set generation {} does not match verified ledger tail generation {} (possible rollback)",
+                self.mappings.blind_generation, tail.blind_gen
+            )));
+        }
         Ok(())
     }
 
@@ -3226,8 +3672,11 @@ impl PiiStore {
                     viewer_automagik_sub: None,
                     viewer_automagik_id_fingerprint: None,
                     viewer_key_alg: None,
+                    viewer_public_key_b64: None,
                     allowed_tenants: Vec::new(),
                     allowed_categories: Vec::new(),
+                    blind: Some(true),
+                    hwm_id: None,
                     category_counts: BTreeMap::new(),
                     tags: Vec::new(),
                     unmatched_tags: Vec::new(),
@@ -3622,8 +4071,11 @@ impl PiiStore {
                     viewer_automagik_sub: None,
                     viewer_automagik_id_fingerprint: None,
                     viewer_key_alg: None,
+                    viewer_public_key_b64: None,
                     allowed_tenants: Vec::new(),
                     allowed_categories: Vec::new(),
+                    blind: Some(true),
+                    hwm_id: None,
                     category_counts: category_counts.clone(),
                     tags: tags.clone(),
                     unmatched_tags: Vec::new(),
@@ -3659,8 +4111,11 @@ impl PiiStore {
                     viewer_automagik_sub: None,
                     viewer_automagik_id_fingerprint: None,
                     viewer_key_alg: None,
+                    viewer_public_key_b64: None,
                     allowed_tenants: Vec::new(),
                     allowed_categories: Vec::new(),
+                    blind: if blind { Some(true) } else { None },
+                    hwm_id: None,
                     category_counts: category_counts.clone(),
                     tags: tags.clone(),
                     unmatched_tags: Vec::new(),
@@ -3801,8 +4256,11 @@ impl PiiStore {
                 viewer_automagik_sub: Some(sub.to_string()),
                 viewer_automagik_id_fingerprint: Some(viewer_fingerprint.clone()),
                 viewer_key_alg: Some(key_alg.as_str().to_string()),
+                viewer_public_key_b64: Some(pk_clean.to_string()),
                 allowed_tenants: tenants,
                 allowed_categories: categories,
+                blind: None,
+                hwm_id: None,
                 category_counts: BTreeMap::new(),
                 tags: Vec::new(),
                 unmatched_tags: Vec::new(),
@@ -3863,8 +4321,11 @@ impl PiiStore {
                 viewer_automagik_sub: Some(existing.automagik_sub.clone()),
                 viewer_automagik_id_fingerprint: Some(existing.viewer_fingerprint.clone()),
                 viewer_key_alg: Some(existing.key_alg.as_str().to_string()),
+                viewer_public_key_b64: None,
                 allowed_tenants: existing.allowed_tenants,
                 allowed_categories: existing.allowed_categories,
+                blind: None,
+                hwm_id: None,
                 category_counts: BTreeMap::new(),
                 tags: Vec::new(),
                 unmatched_tags: Vec::new(),
@@ -3904,8 +4365,10 @@ impl PiiStore {
     }
 
     /// Initialize an out-of-store monotonic high-water mark file strictly outside `store_dir`
-    /// (Gate B Option A). Refuses to overwrite an existing HWM file (use
-    /// `rebaseline_high_water_mark_at` for audited backup-restore re-baselining).
+    /// (Gate B Option A, A6 + A7). Refuses to overwrite an existing HWM file or mint a second HWM
+    /// for an already-bound store (use `rebaseline_high_water_mark_at` for audited rotation).
+    /// Atomically appends a dedicated ML-DSA-87 signed `pii.hwm_bind` receipt advancing `seq` by 1
+    /// and binding `(hwm_bound = true, hwm_id)` in `ledger.head.json`.
     pub fn init_high_water_mark(&mut self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
         ensure_key_file_outside_store_dir(&self.store_dir, hwm_path)?;
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
@@ -3916,34 +4379,74 @@ impl PiiStore {
                 hwm_path.display()
             )));
         }
-        let (head_hash, next_seq, rev_gen, blind_gen, _) = self
+        let tail = self
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-        let seq = next_seq.saturating_sub(1);
-        let hwm = self.write_hwm_file(hwm_path, seq, &head_hash, rev_gen, blind_gen)?;
-        self.ledger
-            .mark_hwm_bound(&self.meta.signing_pks, &self.signing_sk)?;
+        if tail.hwm_bound {
+            return Err(PiiStoreError::RollbackDetected(
+                "store is already bound to an out-of-store high-water mark; use rebaseline-hwm to rotate hwm_id"
+                    .into(),
+            ));
+        }
+        let hwm_id = generate_hwm_id();
+        let (rec, rev_gen, blind_gen) = self.ledger.append_hwm_bind_receipt(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            now_unix(),
+            &hwm_id,
+        )?;
+        let hwm = self.write_hwm_file(
+            hwm_path,
+            &hwm_id,
+            rec.seq,
+            &rec.event_hash,
+            rev_gen,
+            blind_gen,
+        )?;
         self.hwm_path = Some(hwm_path.to_path_buf());
         Ok(hwm)
     }
 
     /// Verify monotonicity against an existing out-of-store high-water mark, attach it to this
     /// `PiiStore` handle so subsequent mutations advance it automatically (B1), and advance it
-    /// to the current verified ledger head (Gate B Option A). Fails closed with `RollbackDetected`
-    /// if the store moved backwards or forked, or if the HWM file is missing or tampered.
+    /// to the current verified ledger head (Gate B Option A). When transitioning an unbound store
+    /// (`hwm_bound = false -> true`), atomically appends a signed `pii.hwm_bind` receipt advancing
+    /// `seq` by 1 and binding the HWM's `hwm_id` in `ledger.head.json` (A6 + A7). Fails closed
+    /// with `RollbackDetected` on rollback, fork, wrong `hwm_id`, or missing/tampered HWM file.
     pub fn sync_high_water_mark(&mut self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        let tail_before = self
+            .ledger
+            .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         let hwm = self.verify_and_advance_hwm_under_lock(&lock, hwm_path)?;
-        self.ledger
-            .mark_hwm_bound(&self.meta.signing_pks, &self.signing_sk)?;
+        let final_hwm = if !tail_before.hwm_bound {
+            let (rec, rev_gen, blind_gen) = self.ledger.append_hwm_bind_receipt(
+                &self.meta.signing_pks,
+                &self.signing_sk,
+                now_unix(),
+                &hwm.hwm_id,
+            )?;
+            self.write_hwm_file(
+                hwm_path,
+                &hwm.hwm_id,
+                rec.seq,
+                &rec.event_hash,
+                rev_gen,
+                blind_gen,
+            )?
+        } else {
+            hwm
+        };
         self.hwm_path = Some(hwm_path.to_path_buf());
-        Ok(hwm)
+        Ok(final_hwm)
     }
 
     /// Explicitly re-baseline an out-of-store high-water mark after a legitimate operator backup
-    /// restore, recording a signed `pii.hwm_rebaseline` ledger receipt (with coded/hashed reason,
-    /// zero raw free text) before writing the new authenticated HWM (Gate B Option A).
+    /// restore, minting a fresh immutable `hwm_id` (A7), emitting a signed `pii.hwm_bind` receipt
+    /// if transitioning from `hwm_bound = false -> true` (A6), recording a signed
+    /// `pii.hwm_rebaseline` ledger receipt (with coded/hashed reason, zero raw free text), and
+    /// writing the new authenticated HWM bound to the new `hwm_id` (Gate B Option A).
     pub fn rebaseline_high_water_mark_at(
         &mut self,
         now: u64,
@@ -3968,7 +4471,19 @@ impl PiiStore {
 
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
-        let (rec, rev_gen, blind_gen) = self.ledger.append_signed_with_gens(
+        let tail_before = self
+            .ledger
+            .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
+        let new_hwm_id = generate_hwm_id();
+        if !tail_before.hwm_bound {
+            self.ledger.append_hwm_bind_receipt(
+                &self.meta.signing_pks,
+                &self.signing_sk,
+                now,
+                &new_hwm_id,
+            )?;
+        }
+        let (rec, rev_gen, blind_gen) = self.ledger.append_signed_with_anchor_updates(
             &self.meta.signing_pks,
             &self.signing_sk,
             ReceiptDraft {
@@ -3980,8 +4495,11 @@ impl PiiStore {
                 viewer_automagik_sub: None,
                 viewer_automagik_id_fingerprint: None,
                 viewer_key_alg: None,
+                viewer_public_key_b64: None,
                 allowed_tenants: Vec::new(),
                 allowed_categories: Vec::new(),
+                blind: None,
+                hwm_id: Some(new_hwm_id.clone()),
                 category_counts: BTreeMap::new(),
                 tags: Vec::new(),
                 unmatched_tags: Vec::new(),
@@ -3998,10 +4516,16 @@ impl PiiStore {
             },
             false,
             false,
+            Some(&new_hwm_id),
         )?;
-        let hwm = self.write_hwm_file(hwm_path, rec.seq, &rec.event_hash, rev_gen, blind_gen)?;
-        self.ledger
-            .mark_hwm_bound(&self.meta.signing_pks, &self.signing_sk)?;
+        let hwm = self.write_hwm_file(
+            hwm_path,
+            &new_hwm_id,
+            rec.seq,
+            &rec.event_hash,
+            rev_gen,
+            blind_gen,
+        )?;
         self.hwm_path = Some(hwm_path.to_path_buf());
         Ok(hwm)
     }
@@ -4018,10 +4542,10 @@ impl PiiStore {
             None => {
                 // B1b: Once a store is cryptographically HWM-bound in signed `ledger.head.json`,
                 // refuse any state-advancing mutation or reveal without an attached out-of-store HWM.
-                let (_, _, _, _, hwm_bound) = self
+                let tail = self
                     .ledger
                     .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-                if hwm_bound {
+                if tail.hwm_bound {
                     return Err(PiiStoreError::RollbackDetected(
                         "store is bound to an out-of-store high-water mark; attach --high-water-file / ALEX_DATAGUARD_PII_HWM_FILE".into(),
                     ));
@@ -4058,9 +4582,15 @@ impl PiiStore {
                 hwm.store_id, self.meta.store_id
             )));
         }
+        if !is_valid_hwm_id(&hwm.hwm_id) {
+            return Err(PiiStoreError::RollbackDetected(
+                "high-water mark is missing a valid 128-bit hex hwm_id".into(),
+            ));
+        }
         let expected_mac = compute_hwm_mac_hex(
             &self.master_key,
             &hwm.store_id,
+            &hwm.hwm_id,
             hwm.seq,
             &hwm.head_hash,
             hwm.reviewers_gen,
@@ -4074,12 +4604,18 @@ impl PiiStore {
     fn write_hwm_file(
         &self,
         hwm_path: &Path,
+        hwm_id: &str,
         seq: u64,
         head_hash: &str,
         reviewers_gen: u64,
         blind_gen: u64,
     ) -> Result<HighWaterMark, PiiStoreError> {
         ensure_key_file_outside_store_dir(&self.store_dir, hwm_path)?;
+        if !is_valid_hwm_id(hwm_id) {
+            return Err(PiiStoreError::InvalidInput(
+                "hwm_id must be 32 lowercase hex chars".into(),
+            ));
+        }
         if let Some(parent) = hwm_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let existed = parent.exists();
             fs::create_dir_all(parent).map_err(|e| {
@@ -4092,6 +4628,7 @@ impl PiiStore {
         let mac_hex = compute_hwm_mac_hex(
             &self.master_key,
             &self.meta.store_id,
+            hwm_id,
             seq,
             head_hash,
             reviewers_gen,
@@ -4099,6 +4636,7 @@ impl PiiStore {
         );
         let hwm = HighWaterMark {
             store_id: self.meta.store_id.clone(),
+            hwm_id: hwm_id.to_string(),
             seq,
             head_hash: head_hash.to_string(),
             reviewers_gen,
@@ -4115,10 +4653,31 @@ impl PiiStore {
         hwm_path: &Path,
     ) -> Result<HighWaterMark, PiiStoreError> {
         let hwm = self.read_verified_hwm(hwm_path)?;
-        let (cur_hash, next_seq, cur_rev_gen, cur_blind_gen, _) = self
+        let tail = self
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-        let cur_seq = next_seq.saturating_sub(1);
+        if tail.hwm_bound {
+            let Some(ref expected_hwm_id) = tail.hwm_id else {
+                return Err(PiiStoreError::RollbackDetected(
+                    "store is bound to an HWM without a signed hwm_id in ledger.head.json".into(),
+                ));
+            };
+            if constant_time::verify_slices_are_equal(
+                expected_hwm_id.as_bytes(),
+                hwm.hwm_id.as_bytes(),
+            )
+            .is_err()
+            {
+                return Err(PiiStoreError::RollbackDetected(format!(
+                    "attached high-water mark hwm_id `{}` does not match signed store hwm_id `{expected_hwm_id}`",
+                    hwm.hwm_id
+                )));
+            }
+        }
+        let cur_hash = tail.head_hash;
+        let cur_seq = tail.next_seq.saturating_sub(1);
+        let cur_rev_gen = tail.reviewers_gen;
+        let cur_blind_gen = tail.blind_gen;
         if cur_seq < hwm.seq
             || cur_rev_gen < hwm.reviewers_gen
             || cur_blind_gen < hwm.blind_gen
@@ -4144,7 +4703,14 @@ impl PiiStore {
                     &cur_hash,
                 )?;
             }
-            self.write_hwm_file(hwm_path, cur_seq, &cur_hash, cur_rev_gen, cur_blind_gen)
+            self.write_hwm_file(
+                hwm_path,
+                &hwm.hwm_id,
+                cur_seq,
+                &cur_hash,
+                cur_rev_gen,
+                cur_blind_gen,
+            )
         } else {
             Ok(hwm)
         }
@@ -4551,8 +5117,11 @@ impl PiiStore {
                 viewer_automagik_sub: Some(viewer.automagik_sub.clone()),
                 viewer_automagik_id_fingerprint: Some(viewer.viewer_fingerprint.clone()),
                 viewer_key_alg: None,
+                viewer_public_key_b64: None,
                 allowed_tenants: Vec::new(),
                 allowed_categories: Vec::new(),
+                blind: None,
+                hwm_id: None,
                 category_counts,
                 tags: matched_tags,
                 unmatched_tags: unmatched_tags.clone(),
@@ -4574,10 +5143,10 @@ impl PiiStore {
             }
             None => {
                 // B1b: Refuse reveals without an out-of-store HWM on any HWM-bound store.
-                let (_, _, _, _, hwm_bound) = self
+                let tail = self
                     .ledger
                     .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-                if hwm_bound {
+                if tail.hwm_bound {
                     return Err(PiiStoreError::RollbackDetected(
                         "store is bound to an out-of-store high-water mark; attach --high-water-file / ALEX_DATAGUARD_PII_HWM_FILE".into(),
                     ));
@@ -4685,6 +5254,18 @@ impl PiiStore {
                 let pending: PurgeIntent = serde_json::from_str(&raw).map_err(|e| {
                     PiiStoreError::Format(format!("parse {}: {e}", intent_path.display()))
                 })?;
+                // R2a: Authenticate purge.intent.json with master-key-derived HMAC-SHA256
+                // (`derive_state_mac_key(master_key, store_id, "purge_intent")`) and fail closed
+                // on missing/invalid MAC or future timestamp (`intent.ts > now`).
+                let expected_mac =
+                    compute_purge_intent_mac_hex(&self.master_key, &self.meta.store_id, &pending);
+                verify_mac_hex(&expected_mac, &pending.mac_hex, "purge intent")?;
+                if pending.ts > now {
+                    return Err(PiiStoreError::InvalidInput(format!(
+                        "purge intent timestamp {} is in the future relative to now={now} (refusing fail-closed)",
+                        pending.ts
+                    )));
+                }
                 if pending.tenant_id != tenant_id {
                     return Err(PiiStoreError::Io(format!(
                         "pending purge intent exists for tenant `{}`; finish purging `{}` first",
@@ -4718,7 +5299,7 @@ impl PiiStore {
                         }
                     }
                 }
-                let created = PurgeIntent {
+                let mut created = PurgeIntent {
                     tenant_id: tenant_id.to_string(),
                     ts: now,
                     targets,
@@ -4726,8 +5307,9 @@ impl PiiStore {
                     category_counts,
                     purged_tags,
                     mappings_deleted: false,
+                    mac_hex: String::new(),
                 };
-                write_json_private(&intent_path, &created)?;
+                self.save_purge_intent(&intent_path, &mut created)?;
                 created
             }
             Err(e) => {
@@ -4823,7 +5405,7 @@ impl PiiStore {
             intent.category_counts = actual_category_counts;
             intent.purged_tags = actual_purged_tags;
             intent.mappings_deleted = true;
-            write_json_private(&intent_path, &intent)?;
+            self.save_purge_intent(&intent_path, &mut intent)?;
         }
 
         let purged_count = intent.targets.len() as u64;
@@ -4844,8 +5426,11 @@ impl PiiStore {
                 viewer_automagik_sub: None,
                 viewer_automagik_id_fingerprint: None,
                 viewer_key_alg: None,
+                viewer_public_key_b64: None,
                 allowed_tenants: Vec::new(),
                 allowed_categories: Vec::new(),
+                blind: None,
+                hwm_id: None,
                 category_counts: intent.category_counts.clone(),
                 tags: intent.purged_tags,
                 unmatched_tags: Vec::new(),
@@ -4942,8 +5527,11 @@ impl PiiStore {
                 viewer_automagik_sub: viewer.map(|v| v.automagik_sub.clone()),
                 viewer_automagik_id_fingerprint: safe_fp,
                 viewer_key_alg: None,
+                viewer_public_key_b64: None,
                 allowed_tenants: Vec::new(),
                 allowed_categories: Vec::new(),
+                blind: None,
+                hwm_id: None,
                 category_counts: BTreeMap::new(),
                 tags: safe_tags,
                 unmatched_tags: Vec::new(),
@@ -4987,6 +5575,16 @@ impl PiiStore {
             &self.reviewers.viewers,
         );
         write_json_private(&self.store_dir.join(REVIEWERS_FILE), &self.reviewers)
+    }
+
+    fn save_purge_intent(
+        &self,
+        intent_path: &Path,
+        intent: &mut PurgeIntent,
+    ) -> Result<(), PiiStoreError> {
+        intent.mac_hex =
+            compute_purge_intent_mac_hex(&self.master_key, &self.meta.store_id, intent);
+        write_json_private(intent_path, intent)
     }
 
     fn save_nonces(&mut self) -> Result<(), PiiStoreError> {
@@ -6656,8 +7254,11 @@ mod tests {
                         "aid1:0123456789abcdef0123456789abcdef".to_string(),
                     ),
                     viewer_key_alg: None,
+                    viewer_public_key_b64: None,
                     allowed_tenants: Vec::new(),
                     allowed_categories: Vec::new(),
+                    blind: None,
+                    hwm_id: None,
                     category_counts: BTreeMap::new(),
                     tags: Vec::new(),
                     unmatched_tags: Vec::new(),
@@ -6689,8 +7290,11 @@ mod tests {
             Some("automagik|canary-test"),
             Some("aid1:0123456789abcdef0123456789abcdef"),
             None,
+            None,
             &[],
             &[],
+            None,
+            None,
             &BTreeMap::new(),
             &[],
             &[],
@@ -6725,8 +7329,11 @@ mod tests {
                 "aid1:0123456789abcdef0123456789abcdef".to_string(),
             ),
             viewer_key_alg: None,
+            viewer_public_key_b64: None,
             allowed_tenants: Vec::new(),
             allowed_categories: Vec::new(),
+            blind: None,
+            hwm_id: None,
             category_counts: BTreeMap::new(),
             tags: Vec::new(),
             unmatched_tags: Vec::new(),
@@ -6745,7 +7352,8 @@ mod tests {
             ml_dsa_87_sig_b64: sig,
         };
         append_private_line(store.receipts_path(), &forged).unwrap();
-        let forged_head = sign_ledger_head(&store.signing_sk, 1, &event_hash, 0, 0, false).unwrap();
+        let forged_head =
+            sign_ledger_head(&store.signing_sk, 1, &event_hash, 0, 0, false, None).unwrap();
         write_json_private(&dir.join(HEAD_FILE), &forged_head).unwrap();
 
         let report = store.audit_verify();
@@ -7724,7 +8332,7 @@ mod tests {
 
         // Simulate crash immediately after staging `purge.intent.json` at t0 + 20 (before delete).
         let intent_path = dir.join(PURGE_INTENT_FILE);
-        let staged = PurgeIntent {
+        let mut staged = PurgeIntent {
             tenant_id: "tenant-a".to_string(),
             ts: t0 + 20,
             targets: vec![(conv.to_string(), tag.clone())],
@@ -7737,8 +8345,9 @@ mod tests {
             category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
             purged_tags: vec![tag.clone()],
             mappings_deleted: false,
+            mac_hex: String::new(),
         };
-        write_json_private(&intent_path, &staged).unwrap();
+        store.save_purge_intent(&intent_path, &mut staged).unwrap();
 
         // New scrub at t0 + 30 overwrites the expired slot with a fresh LIVE mapping (TTL=3600s).
         let live_scrub = store
@@ -7782,7 +8391,7 @@ mod tests {
         // Case B: Previous purge ALREADY committed deletion (mappings_deleted=true) and failed on
         //         unwritable ledger; a new scrub recreated the slot live before retry.
         //         Retry MUST preserve the new live mapping AND record the original 1 deletion!
-        let staged_done = PurgeIntent {
+        let mut staged_done = PurgeIntent {
             tenant_id: "tenant-a".to_string(),
             ts: t0 + 50,
             targets: vec![(conv.to_string(), tag.clone())],
@@ -7795,8 +8404,9 @@ mod tests {
             category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
             purged_tags: vec![tag.clone()],
             mappings_deleted: true,
+            mac_hex: String::new(),
         };
-        write_json_private(&intent_path, &staged_done).unwrap();
+        store.save_purge_intent(&intent_path, &mut staged_done).unwrap();
 
         let rep_b = store.purge_expired_at(t0 + 55, "tenant-a").unwrap();
         assert_eq!(rep_b.purged_count, 1);
@@ -8174,6 +8784,25 @@ mod tests {
             .unwrap();
         let post_revoke_reviewers = fs::read(&reviewers_path).unwrap();
 
+        // Advance ledger with a subsequent non-governance scrub so tail receipt is `pii.scrub`
+        // (not `pii.viewer_revoke`), proving rollback of validly-MACed `reviewers.json` is NEVER
+        // laundered and fails closed with `Crypto`!
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                "conv_11111111111111111111111111111111",
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+
         // Attacker (T-write) restores the older validly-MACed `reviewers.json` to undo revoke!
         fs::write(&reviewers_path, &pre_revoke_reviewers).unwrap();
         let reopen_err = PiiStore::open_with_master_key(&dir, key.clone())
@@ -8206,7 +8835,6 @@ mod tests {
         let mappings_path = dir.join(MAPPINGS_FILE);
         let pre_blind_mappings = fs::read(&mappings_path).unwrap();
 
-        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
         store2
             .scrub_text_at(
                 now + 3,
@@ -8219,6 +8847,21 @@ mod tests {
                 3600,
                 None,
                 true,
+            )
+            .unwrap();
+        // Follow up with a non-blind scrub so tail receipt is non-blind `pii.scrub`.
+        store2
+            .scrub_text_at(
+                now + 3,
+                "tenant-a",
+                "conv_11111111111111111111111111111111",
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
             )
             .unwrap();
         let post_blind_mappings = fs::read(&mappings_path).unwrap();
@@ -8302,6 +8945,10 @@ mod tests {
         fs::write(&reviewers_path, &pre_revoke_reviewers).unwrap();
 
         // Reveal MUST fail closed with ZERO plaintext and ZERO reveal receipt appended!
+        // With R3a deterministic roll-forward recovery, promoting pending (seq=N+1, gen=2)
+        // replays the signed `pii.viewer_revoke` tail receipt, permanently re-removing the
+        // revoked viewer and persisting gen=2 `reviewers.json` before Phase-2 re-check returns
+        // `ViewerNotFound` (zero plaintext, zero reveal receipt, revoked viewer stays revoked!).
         let reveal_req = make_signed_ed25519_request(
             &kp,
             &viewer.viewer_fingerprint,
@@ -8317,13 +8964,21 @@ mod tests {
         let err = store
             .reveal_at(now + 3, &reveal_req)
             .expect_err("R1-bis pending-anchor swap MUST NOT reveal plaintext to revoked viewer");
-        assert!(matches!(err, PiiStoreError::Crypto(_)));
+        assert!(matches!(
+            err,
+            PiiStoreError::ViewerNotFound(_) | PiiStoreError::Crypto(_)
+        ));
 
-        // Re-open MUST ALSO fail closed (promoting pending to seq=N+1 gen=2, then rejecting gen=1)!
-        let reopen_err = PiiStore::open_with_master_key(&dir, key.clone())
-            .err()
-            .expect("reopen under R1-bis pending-anchor swap MUST fail closed");
-        assert!(matches!(reopen_err, PiiStoreError::Crypto(_)));
+        // Re-open sees the rolled-forward gen=2 state with the revoked viewer STILL absent!
+        let store_reopened = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        assert!(
+            !store_reopened
+                .reviewers
+                .viewers
+                .contains_key(&viewer.viewer_fingerprint),
+            "revoked viewer MUST remain revoked after pending-anchor recovery"
+        );
+        assert_eq!(store_reopened.reviewers.generation, 2);
 
         // Verify zero reveal receipt was written and restore valid gen=2 reviewers.json.
         let audit_after = store.audit_verify();
@@ -8358,10 +9013,14 @@ mod tests {
         fs::write(&head_path, &pre_blind_head).unwrap();
         fs::write(&mappings_path, &pre_blind_mappings).unwrap();
 
-        let blind_err = PiiStore::open_with_master_key(&dir, key.clone())
-            .err()
-            .expect("R1-bis pending-anchor swap on blind set MUST fail closed");
-        assert!(matches!(blind_err, PiiStoreError::Crypto(_)));
+        // Re-open promotes pending (blind_gen=1) and deterministically rolls forward the signed
+        // blind `pii.scrub` tail receipt so `conv_blind` REMAINS permanently blind!
+        let store_blind_healed = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        assert_eq!(store_blind_healed.mappings.blind_generation, 1);
+        assert!(
+            store_blind_healed.mappings.is_blind("tenant-a", conv_blind),
+            "R1-bis pending-anchor swap MUST NEVER unblind a blind conversation"
+        );
 
         fs::write(&mappings_path, &post_blind_mappings).unwrap();
         let store3 = PiiStore::open_with_master_key(&dir, key).unwrap();
@@ -8398,7 +9057,7 @@ mod tests {
         // Simulate a crash AFTER `save_mappings()` deleted the expired entry and BEFORE
         // `purge.intent.json` was flipped to `mappings_deleted = true`.
         let intent_path = dir.join(PURGE_INTENT_FILE);
-        let staged = PurgeIntent {
+        let mut staged = PurgeIntent {
             tenant_id: "tenant-a".to_string(),
             ts: t0 + 20,
             targets: vec![(conv.to_string(), tag.clone())],
@@ -8411,8 +9070,9 @@ mod tests {
             category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
             purged_tags: vec![tag],
             mappings_deleted: false,
+            mac_hex: String::new(),
         };
-        write_json_private(&intent_path, &staged).unwrap();
+        store.save_purge_intent(&intent_path, &mut staged).unwrap();
         store.mappings.tenants.clear();
         store.save_mappings().unwrap();
 
@@ -8884,9 +9544,10 @@ mod tests {
 
         let mut store = PiiStore::init_with_master_key(&store_dir, key.clone(), Some("tenant-a")).unwrap();
         let hwm0 = store.init_high_water_mark(&hwm_path).unwrap();
-        assert_eq!(hwm0.seq, 0);
+        assert_eq!(hwm0.seq, 1); // A6: `pii.hwm_bind` receipt advances seq 0 -> 1
         assert_eq!(hwm0.reviewers_gen, 0);
         assert_eq!(hwm0.blind_gen, 0);
+        assert!(is_valid_hwm_id(&hwm0.hwm_id));
 
         // Start a live PiiRevealService (with enabled=true for testing HTTP 503 rollback refusal).
         let mut svc = PiiRevealService::new(
@@ -8916,10 +9577,10 @@ mod tests {
             )
             .unwrap();
         let hwm_after_reg = svc.store().read_verified_hwm(&hwm_path).unwrap();
-        assert_eq!(hwm_after_reg.seq, 1);
+        assert_eq!(hwm_after_reg.seq, 2);
         assert_eq!(hwm_after_reg.reviewers_gen, 1);
 
-        // 2. Scrub normal conversation with ZERO manual sync -> HWM seq advances to 2.
+        // 2. Scrub normal conversation with ZERO manual sync -> HWM seq advances to 3.
         let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
         let scrub = svc
             .store_mut()
@@ -8937,7 +9598,7 @@ mod tests {
             )
             .unwrap();
         let tag = scrub.tags[0].clone();
-        assert_eq!(svc.store().read_verified_hwm(&hwm_path).unwrap().seq, 2);
+        assert_eq!(svc.store().read_verified_hwm(&hwm_path).unwrap().seq, 3);
 
         // Snapshot coherent pre-revoke store state N (seq=2, rev_gen=1, blind_gen=0).
         let snap_n_head = fs::read(store_dir.join(HEAD_FILE)).unwrap();
@@ -8980,7 +9641,7 @@ mod tests {
             .revoke_viewer_at(now + 2, &viewer.viewer_fingerprint)
             .unwrap();
         let hwm_after_rev = ops_store.read_verified_hwm(&hwm_path).unwrap();
-        assert_eq!(hwm_after_rev.seq, 3);
+        assert_eq!(hwm_after_rev.seq, 4);
         assert_eq!(hwm_after_rev.reviewers_gen, 2);
 
         // 4. Attacker restores coherent pre-revoke snapshot N into store_dir while PiiRevealService is live.
@@ -9036,9 +9697,9 @@ mod tests {
             RevealEndpointConfig { enabled: true, rate_limit_max_requests: 16, rate_limit_window_secs: 60, max_tracked_clients: 64 },
         ).unwrap();
         svc2.store_mut().scrub_text_at(now + 12, "tenant-a", conv_blind, "CPF 529.982.247-25", &guard, &[], false, 3600, None, true).unwrap();
-        assert_eq!((svc2.store().read_verified_hwm(&hwm2_path).unwrap().seq, svc2.store().read_verified_hwm(&hwm2_path).unwrap().blind_gen), (3, 1));
+        assert_eq!((svc2.store().read_verified_hwm(&hwm2_path).unwrap().seq, svc2.store().read_verified_hwm(&hwm2_path).unwrap().blind_gen), (4, 1));
         svc2.store_mut().mark_conversation_blind("tenant-a", conv_normal).unwrap();
-        assert_eq!((svc2.store().read_verified_hwm(&hwm2_path).unwrap().seq, svc2.store().read_verified_hwm(&hwm2_path).unwrap().blind_gen), (4, 2));
+        assert_eq!((svc2.store().read_verified_hwm(&hwm2_path).unwrap().seq, svc2.store().read_verified_hwm(&hwm2_path).unwrap().blind_gen), (5, 2));
         for (f, bytes) in &snap2 {
             fs::write(store2_dir.join(f), bytes).unwrap();
         }
@@ -9053,5 +9714,565 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn issue83_roll_forward_recovers_interrupted_register_revoke_and_blind_scrub() {
+        let dir = temp_store_dir("issue83-roll-forward");
+        let key = random_bytes_32();
+        let now = 1_770_009_000u64;
+        let conv_normal = "conv_a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+        let conv_blind1 = "conv_b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+        let conv_blind2 = "conv_c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let reviewers_path = dir.join(REVIEWERS_FILE);
+        let mappings_path = dir.join(MAPPINGS_FILE);
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+
+        // A. Simulate crash between `pii.viewer_register` append (rev_gen 0 -> 1) and `save_reviewers()`.
+        let gen0_reviewers = fs::read(&reviewers_path).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|issue83-viewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec!["cpf".into()],
+                90,
+            )
+            .unwrap();
+        // Restore stale gen=0 reviewers.json as if `save_reviewers()` failed/crashed.
+        fs::write(&reviewers_path, &gen0_reviewers).unwrap();
+
+        // Re-open / ingest scrub MUST deterministically roll forward from signed tail `pii.viewer_register`!
+        let mut reopened = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        assert_eq!(reopened.reviewers.generation, 1);
+        let recovered_viewer = reopened
+            .reviewers
+            .viewers
+            .get(&viewer.viewer_fingerprint)
+            .expect("registered viewer must be replayed from signed tail receipt");
+        assert_eq!(recovered_viewer.automagik_sub, "automagik|issue83-viewer");
+        assert_eq!(recovered_viewer.public_key_b64, pk_b64);
+        assert_eq!(recovered_viewer.allowed_tenants, vec!["tenant-a".to_string()]);
+        assert_eq!(recovered_viewer.allowed_categories, vec!["cpf".to_string()]);
+        assert_eq!(recovered_viewer.max_ttl_secs, 90);
+
+        // Scrub and reveal succeed cleanly with the recovered viewer.
+        let scrub = reopened
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv_normal,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = scrub.tags[0].clone();
+        let reveal_ok = reopened
+            .reveal_at(
+                now + 2,
+                &make_signed_ed25519_request(
+                    &kp,
+                    &viewer.viewer_fingerprint,
+                    "tenant-a",
+                    conv_normal,
+                    vec![tag.clone()],
+                    "INCIDENT:INC-8301 verify recovered viewer",
+                    60,
+                    "operator_inspection",
+                    "nonce_issue83_reg_ok_0001",
+                    now + 2,
+                ),
+            )
+            .unwrap();
+        assert_eq!(reveal_ok.spans[0].value, "529.982.247-25");
+
+        // B. Simulate crash between `pii.viewer_revoke` append (rev_gen 1 -> 2) and `save_reviewers()`.
+        let gen1_reviewers = fs::read(&reviewers_path).unwrap();
+        reopened
+            .revoke_viewer_at(now + 3, &viewer.viewer_fingerprint)
+            .unwrap();
+        fs::write(&reviewers_path, &gen1_reviewers).unwrap();
+
+        // Subsequent ingest scrub MUST NOT stay permanently wedged: it rolls forward the revoke
+        // and succeeds, while the revoked viewer stays permanently revoked!
+        reopened
+            .scrub_text_at(
+                now + 4,
+                "tenant-a",
+                conv_normal,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(reopened.reviewers.generation, 2);
+        assert!(!reopened.reviewers.viewers.contains_key(&viewer.viewer_fingerprint));
+        let post_revoke_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_normal,
+            vec![tag],
+            "INCIDENT:INC-8302 revoked viewer probe",
+            60,
+            "operator_inspection",
+            "nonce_issue83_revoked_0002",
+            now + 5,
+        );
+        assert!(matches!(
+            reopened.reveal_at(now + 5, &post_revoke_req),
+            Err(PiiStoreError::ViewerNotFound(_))
+        ));
+
+        // C. Simulate crash between first `blind=true` scrub (blind_gen 0 -> 1) and `save_mappings()`.
+        let blind0_mappings = fs::read(&mappings_path).unwrap();
+        reopened
+            .scrub_text_at(
+                now + 6,
+                "tenant-a",
+                conv_blind1,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                true,
+            )
+            .unwrap();
+        fs::write(&mappings_path, &blind0_mappings).unwrap();
+
+        let mut reopened_blind = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        assert_eq!(reopened_blind.mappings.blind_generation, 1);
+        assert!(reopened_blind.mappings.is_blind("tenant-a", conv_blind1));
+
+        // D. Simulate crash between `mark_conversation_blind` (blind_gen 1 -> 2) and `save_mappings()`.
+        let blind1_mappings = fs::read(&mappings_path).unwrap();
+        reopened_blind
+            .mark_conversation_blind("tenant-a", conv_blind2)
+            .unwrap();
+        fs::write(&mappings_path, &blind1_mappings).unwrap();
+
+        let mut reopened_blind2 = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        assert_eq!(reopened_blind2.mappings.blind_generation, 2);
+        assert!(reopened_blind2.mappings.is_blind("tenant-a", conv_blind2));
+
+        // E. Negative anti-laundering checks:
+        // E1. Multi-generation rollback (blind_gen=0 vs tail blind_gen=2) MUST fail closed!
+        let blind2_mappings = fs::read(&mappings_path).unwrap();
+        fs::write(&mappings_path, &blind0_mappings).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key.clone()),
+            Err(PiiStoreError::Crypto(_))
+        ));
+        fs::write(&mappings_path, &blind2_mappings).unwrap();
+
+        // E2. Non-matching tail receipt (normal scrub after blind bump) -> 1-step stale rollback MUST fail closed!
+        reopened_blind2
+            .scrub_text_at(
+                now + 7,
+                "tenant-a",
+                conv_normal,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let after_normal_mappings = fs::read(&mappings_path).unwrap();
+        fs::write(&mappings_path, &blind1_mappings).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key.clone()),
+            Err(PiiStoreError::Crypto(_))
+        ));
+        fs::write(&mappings_path, &after_normal_mappings).unwrap();
+
+        // E3. Tampered MAC on stale `reviewers.json` even when gen+1 == tail_rev_gen MUST fail closed!
+        let (_, pk2_b64) = gen_ed25519_viewer();
+        let gen2_reviewers = fs::read(&reviewers_path).unwrap();
+        reopened_blind2
+            .register_viewer_at(
+                now + 8,
+                "automagik|issue83-viewer-2",
+                ViewerKeyAlg::Ed25519,
+                &pk2_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let mut tampered_rev: ReviewerRegistry = serde_json::from_slice(&gen2_reviewers).unwrap();
+        tampered_rev.mac_hex = "0".repeat(64);
+        write_json_private(&reviewers_path, &tampered_rev).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key.clone()),
+            Err(PiiStoreError::Crypto(_))
+        ));
+
+        // E4. Stale `reviewers.json` missing the revoked viewer on a `pii.viewer_revoke` tail MUST fail closed!
+        fs::write(&reviewers_path, &gen2_reviewers).unwrap();
+        let mut healed_v2 = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        let v2_fp = compute_automagik_fingerprint("automagik|issue83-viewer-2", ViewerKeyAlg::Ed25519, &pk2_b64);
+        let gen3_without_v2 = {
+            let mut r = healed_v2.reviewers.clone();
+            r.viewers.remove(&v2_fp);
+            r.mac_hex = compute_reviewers_mac_hex(&key, &healed_v2.meta.store_id, r.generation, &r.viewers);
+            r
+        };
+        healed_v2.revoke_viewer_at(now + 9, &v2_fp).unwrap();
+        // Tail is now `pii.viewer_revoke` (gen=4), but stale gen=3 file does NOT contain `v2_fp` -> refuse!
+        write_json_private(&reviewers_path, &gen3_without_v2).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key),
+            Err(PiiStoreError::Crypto(_))
+        ));
+
+        assert!(healed_v2.audit_verify().valid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue84_purge_intent_mac_auth_and_reject_future_timestamp() {
+        let dir = temp_store_dir("issue84-purge-intent-mac");
+        let key = random_bytes_32();
+        let t0 = 1_770_010_000u64;
+        let conv = "conv_d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                t0,
+                "automagik|issue84-viewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                t0,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = scrub.tags[0].clone();
+        let intent_path = dir.join(PURGE_INTENT_FILE);
+        let baseline_entries = store.audit_verify().entries;
+
+        // 1. Unauthenticated planted `purge.intent.json` (missing MAC) with future ts -> MUST fail closed!
+        let unauth_intent = PurgeIntent {
+            tenant_id: "tenant-a".to_string(),
+            ts: t0 + 999_999,
+            targets: vec![(conv.to_string(), tag.clone())],
+            target_details: vec![PurgeTargetDetail {
+                conv_hmac: conv.to_string(),
+                key: tag.clone(),
+                category: "cpf".to_string(),
+                tag: tag.clone(),
+            }],
+            category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
+            purged_tags: vec![tag.clone()],
+            mappings_deleted: false,
+            mac_hex: String::new(),
+        };
+        write_json_private(&intent_path, &unauth_intent).unwrap();
+        assert!(matches!(
+            store.purge_expired_at(t0 + 10, "tenant-a"),
+            Err(PiiStoreError::Crypto(_))
+        ));
+        assert_eq!(store.audit_verify().entries, baseline_entries);
+
+        // 2. Tampered MAC (wrong key / modified field on previously valid intent) -> MUST fail closed!
+        let mut tampered_intent = unauth_intent.clone();
+        tampered_intent.ts = t0 + 5;
+        tampered_intent.mac_hex =
+            compute_purge_intent_mac_hex(&key, &store.meta.store_id, &tampered_intent);
+        // Flip mappings_deleted without updating MAC
+        tampered_intent.mappings_deleted = true;
+        write_json_private(&intent_path, &tampered_intent).unwrap();
+        assert!(matches!(
+            store.purge_expired_at(t0 + 10, "tenant-a"),
+            Err(PiiStoreError::Crypto(_))
+        ));
+        assert_eq!(store.audit_verify().entries, baseline_entries);
+
+        // 3. Validly-MACed `purge.intent.json` with future timestamp (`intent.ts > now`) -> MUST fail closed!
+        let mut future_intent = PurgeIntent {
+            tenant_id: "tenant-a".to_string(),
+            ts: t0 + 7200,
+            targets: vec![(conv.to_string(), tag.clone())],
+            target_details: vec![PurgeTargetDetail {
+                conv_hmac: conv.to_string(),
+                key: tag.clone(),
+                category: "cpf".to_string(),
+                tag: tag.clone(),
+            }],
+            category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
+            purged_tags: vec![tag.clone()],
+            mappings_deleted: false,
+            mac_hex: String::new(),
+        };
+        store.save_purge_intent(&intent_path, &mut future_intent).unwrap();
+        assert!(matches!(
+            store.purge_expired_at(t0 + 10, "tenant-a"),
+            Err(PiiStoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.audit_verify().entries, baseline_entries);
+
+        // Live entry MUST still be intact and revealable!
+        let rev = store
+            .reveal_at(
+                t0 + 15,
+                &make_signed_ed25519_request(
+                    &kp,
+                    &viewer.viewer_fingerprint,
+                    "tenant-a",
+                    conv,
+                    vec![tag],
+                    "INCIDENT:INC-8401 verify live entry survived",
+                    60,
+                    "operator_inspection",
+                    "nonce_issue84_live_0001",
+                    t0 + 15,
+                ),
+            )
+            .unwrap();
+        assert_eq!(rev.spans.len(), 1);
+        assert_eq!(rev.spans[0].value, "529.982.247-25");
+
+        // 4. Boundary check: validly-MACed intent with `intent.ts == now` is accepted cleanly.
+        let mut boundary_intent = PurgeIntent {
+            tenant_id: "tenant-a".to_string(),
+            ts: t0 + 20,
+            targets: Vec::new(),
+            target_details: Vec::new(),
+            category_counts: BTreeMap::new(),
+            purged_tags: Vec::new(),
+            mappings_deleted: false,
+            mac_hex: String::new(),
+        };
+        store.save_purge_intent(&intent_path, &mut boundary_intent).unwrap();
+        let rep = store.purge_expired_at(t0 + 20, "tenant-a").unwrap();
+        assert_eq!(rep.purged_count, 0);
+        assert!(!intent_path.exists());
+        assert!(store.audit_verify().valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue91_hwm_bind_emits_signed_receipt_blocking_pre_bind_head_replay() {
+        let base = temp_store_dir("issue91-hwm-bind");
+        let store_dir = base.join("store");
+        let hwm_path = base.join("ext").join("store.hwm.json");
+        let key = random_bytes_32();
+
+        // Case 1: `init_high_water_mark` transitions `hwm_bound: false -> true` by appending a
+        // signed `pii.hwm_bind` receipt advancing seq 0 -> 1.
+        let mut store = PiiStore::init_with_master_key(&store_dir, key.clone(), Some("tenant-a")).unwrap();
+        let pre_bind_head = fs::read(store_dir.join(HEAD_FILE)).unwrap();
+
+        let hwm = store.init_high_water_mark(&hwm_path).unwrap();
+        assert_eq!(hwm.seq, 1);
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.entries, 1);
+        assert_eq!(audit.hwm_bind_events, 1);
+        assert_eq!(audit.head_hash, hwm.head_hash);
+
+        let raw_receipts = fs::read_to_string(store.receipts_path()).unwrap();
+        assert!(raw_receipts.contains(r#""event_type":"pii.hwm_bind""#));
+        assert!(raw_receipts.contains(&format!(r#""hwm_id":"{}""#, hwm.hwm_id)));
+
+        // Calling `sync_high_water_mark` again on an already-bound store MUST NOT emit a duplicate
+        // `pii.hwm_bind` receipt!
+        let synced = store.sync_high_water_mark(&hwm_path).unwrap();
+        assert_eq!(synced.seq, 1);
+        assert_eq!(store.audit_verify().hwm_bind_events, 1);
+
+        // Replay attack: attacker restores pre-bind `ledger.head.json` (`seq=0, hwm_bound=false`)
+        // to strip `hwm_bound`. Because `pii.hwm_bind` advanced seq to 1, BOTH reopen AND
+        // `audit_verify` MUST fail closed!
+        let post_bind_head = fs::read(store_dir.join(HEAD_FILE)).unwrap();
+        fs::write(store_dir.join(HEAD_FILE), &pre_bind_head).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&store_dir, key.clone()),
+            Err(PiiStoreError::AuditWriteFailed(_))
+        ));
+        assert!(!store.audit_verify().valid);
+        fs::write(store_dir.join(HEAD_FILE), &post_bind_head).unwrap();
+
+        // Case 2: `rebaseline_high_water_mark_at` on an UNBOUND store emits `pii.hwm_bind` AND
+        // `pii.hwm_rebaseline`!
+        let store2_dir = base.join("store2");
+        let hwm2_path = base.join("ext").join("store2.hwm.json");
+        let mut store2 = PiiStore::init_with_master_key(&store2_dir, key.clone(), Some("tenant-a")).unwrap();
+        let pre_bind_head2 = fs::read(store2_dir.join(HEAD_FILE)).unwrap();
+        let rebased = store2
+            .rebaseline_high_water_mark_at(
+                1_770_011_000,
+                &hwm2_path,
+                "OPS_SUPPORT:OPS-9101 initial bind via rebaseline",
+            )
+            .unwrap();
+        assert_eq!(rebased.seq, 2);
+        let audit2 = store2.audit_verify();
+        assert!(audit2.valid, "audit2 error: {:?}", audit2.error);
+        assert_eq!(audit2.hwm_bind_events, 1);
+        assert_eq!(audit2.hwm_rebaseline_events, 1);
+        fs::write(store2_dir.join(HEAD_FILE), &pre_bind_head2).unwrap();
+        assert!(PiiStore::open_with_master_key(&store2_dir, key.clone()).is_err());
+
+        // Case 3: `sync_high_water_mark` on an UNBOUND store with a valid pre-created HWM emits
+        // `pii.hwm_bind` advancing seq by 1 and advances the HWM file to the new seq!
+        let store3_dir = base.join("store3");
+        let hwm3_path = base.join("ext").join("store3.hwm.json");
+        let mut store3 = PiiStore::init_with_master_key(&store3_dir, key.clone(), Some("tenant-a")).unwrap();
+        let pre_bind_head3 = fs::read(store3_dir.join(HEAD_FILE)).unwrap();
+        let manual_id = generate_hwm_id();
+        store3
+            .write_hwm_file(&hwm3_path, &manual_id, 0, GENESIS_HASH, 0, 0)
+            .unwrap();
+        let synced3 = store3.sync_high_water_mark(&hwm3_path).unwrap();
+        assert_eq!(synced3.seq, 1);
+        assert_eq!(synced3.hwm_id, manual_id);
+        let audit3 = store3.audit_verify();
+        assert!(audit3.valid, "audit3 error: {:?}", audit3.error);
+        assert_eq!(audit3.hwm_bind_events, 1);
+        fs::write(store3_dir.join(HEAD_FILE), &pre_bind_head3).unwrap();
+        assert!(PiiStore::open_with_master_key(&store3_dir, key).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue92_signed_hwm_id_binds_store_to_single_hwm_and_rotates_on_rebaseline() {
+        let base = temp_store_dir("issue92-signed-hwm-id");
+        let store_dir = base.join("store");
+        let hwm1_path = base.join("ext").join("primary.hwm.json");
+        let hwm2_path = base.join("ext").join("rogue.hwm.json");
+        let key = random_bytes_32();
+        let now = 1_770_012_000u64;
+
+        let mut store = PiiStore::init_with_master_key(&store_dir, key.clone(), Some("tenant-a")).unwrap();
+        let hwm1 = store.init_high_water_mark(&hwm1_path).unwrap();
+        assert!(is_valid_hwm_id(&hwm1.hwm_id));
+
+        // 1. Calling `init_high_water_mark` a second time on an already-bound store MUST fail closed!
+        assert!(matches!(
+            store.init_high_water_mark(&hwm2_path),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+
+        // 2. A second validly-MACed HWM file with matching `store_id`/`seq`/`head_hash` but a
+        //    DIFFERENT `hwm_id` MUST fail closed with `RollbackDetected`!
+        let mut rogue_id = generate_hwm_id();
+        if rogue_id == hwm1.hwm_id {
+            rogue_id = "deadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        }
+        store
+            .write_hwm_file(
+                &hwm2_path,
+                &rogue_id,
+                hwm1.seq,
+                &hwm1.head_hash,
+                hwm1.reviewers_gen,
+                hwm1.blind_gen,
+            )
+            .unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &hwm2_path),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+        assert!(matches!(
+            store.sync_high_water_mark(&hwm2_path),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+
+        // 3. Tampering `hwm_id` inside `primary.hwm.json` breaks the HWM MAC -> `RollbackDetected`.
+        let valid_hwm1_bytes = fs::read(&hwm1_path).unwrap();
+        let tampered_hwm1 = String::from_utf8(valid_hwm1_bytes.clone())
+            .unwrap()
+            .replacen(&hwm1.hwm_id, &rogue_id, 1);
+        fs::write(&hwm1_path, tampered_hwm1).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &hwm1_path),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+        // Empty `hwm_id` also fails closed with `RollbackDetected`.
+        let empty_id_hwm = String::from_utf8(valid_hwm1_bytes.clone())
+            .unwrap()
+            .replacen(&hwm1.hwm_id, "", 1);
+        fs::write(&hwm1_path, empty_id_hwm).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &hwm1_path),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+        fs::write(&hwm1_path, &valid_hwm1_bytes).unwrap();
+
+        // 4. Tampering `hwm_id` inside `ledger.head.json` breaks ML-DSA-87 signature!
+        let valid_head_bytes = fs::read(store_dir.join(HEAD_FILE)).unwrap();
+        let head_str = String::from_utf8(valid_head_bytes.clone()).unwrap();
+        assert!(head_str.contains(&hwm1.hwm_id));
+        fs::write(
+            store_dir.join(HEAD_FILE),
+            head_str.replacen(&hwm1.hwm_id, &rogue_id, 1),
+        )
+        .unwrap();
+        assert!(PiiStore::open_with_master_key(&store_dir, key.clone()).is_err());
+        assert!(!store.audit_verify().valid);
+        fs::write(store_dir.join(HEAD_FILE), &valid_head_bytes).unwrap();
+
+        // 5. Rebaseline rotates `hwm_id` to a new immutable 128-bit hex ID and invalidates the old HWM!
+        let old_hwm_backup = base.join("ext").join("old.hwm.json");
+        fs::copy(&hwm1_path, &old_hwm_backup).unwrap();
+        let hwm_rotated = store
+            .rebaseline_high_water_mark_at(
+                now,
+                &hwm1_path,
+                "OPS_SUPPORT:OPS-9201 rotate bound hwm_id",
+            )
+            .unwrap();
+        assert!(is_valid_hwm_id(&hwm_rotated.hwm_id));
+        assert_ne!(hwm_rotated.hwm_id, hwm1.hwm_id);
+
+        // Old HWM file with old `hwm_id` MUST fail closed with `RollbackDetected`!
+        assert!(matches!(
+            PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &old_hwm_backup),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+        // New rotated HWM file works cleanly!
+        let ok_store = PiiStore::open_with_master_key_and_hwm(&store_dir, key, &hwm1_path).unwrap();
+        assert!(ok_store.audit_verify().valid);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
