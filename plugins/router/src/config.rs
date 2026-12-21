@@ -334,6 +334,27 @@ impl RouterConfig {
         {
             bail!("non-empty effort_router.tail_template must contain `{{effort}}` placeholder");
         }
+        if let Some(url) = &self.effort_router.classifier_url {
+            bail!(
+                "effort_router.classifier_url `{url}` is not yet implemented; leave unset to use built-in deterministic classification"
+            );
+        }
+        for (tier_name, tier) in [
+            ("off", &self.effort_router.tiers.off),
+            ("low", &self.effort_router.tiers.low),
+            ("high", &self.effort_router.tiers.high),
+            ("xhigh", &self.effort_router.tiers.xhigh),
+        ] {
+            if !tier.temperature.is_finite() || !(0.0..=2.0).contains(&tier.temperature) {
+                bail!(
+                    "effort_router.tiers.{tier_name}.temperature={} must be finite and within 0.0..=2.0",
+                    tier.temperature
+                );
+            }
+            if tier.max_tokens == 0 {
+                bail!("effort_router.tiers.{tier_name}.max_tokens must be >= 1");
+            }
+        }
         if self.spin_loop.window_chars < 32 {
             bail!("spin_loop.window_chars must be >= 32");
         }
@@ -592,4 +613,48 @@ fn default_verifier_timeout_secs() -> u64 {
 }
 fn default_escalation_cap_pct() -> f64 {
     15.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_tier_temperature_max_tokens_and_rejects_unimplemented_classifier_url() {
+        let base = RouterConfig::preset(
+            "R2",
+            "http://127.0.0.1:8000".into(),
+            "qwen4-35b-a3b-nvfp4".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        for bad_temp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 2.01] {
+            let mut cfg = base.clone();
+            cfg.effort_router.tiers.high.temperature = bad_temp;
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                format!("{err:#}").contains("temperature"),
+                "expected temperature error for {bad_temp}, got: {err:#}"
+            );
+        }
+
+        let mut zero_max = base.clone();
+        zero_max.effort_router.tiers.off.max_tokens = 0;
+        assert!(zero_max.validate().is_err());
+
+        let mut with_classifier = base.clone();
+        with_classifier.effort_router.classifier_url = Some("http://127.0.0.1:9000/classify".into());
+        let err = with_classifier.validate().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("classifier_url"),
+            "expected classifier_url error, got: {err:#}"
+        );
+
+        let mut valid_temp = base;
+        valid_temp.effort_router.tiers.low.temperature = 0.7;
+        valid_temp.effort_router.tiers.xhigh.temperature = 2.0;
+        assert!(valid_temp.validate().is_ok());
+    }
 }

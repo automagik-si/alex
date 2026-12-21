@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -12,16 +12,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::cascade::AlexRouterRuntime;
+use crate::cascade::{AlexRouterRuntime, validate_request_n};
 
 pub const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB request cap
 pub const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
 pub const HTTP_READ_TIMEOUT_SECS: u64 = 30;
+pub const HTTP_WRITE_TIMEOUT_SECS: u64 = 30;
+const OVERLOAD_WRITE_TIMEOUT_SECS: u64 = 5;
+const MAX_OVERLOAD_RESPONSES: usize = 64;
 
 pub struct RouterHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     runtime: Arc<AlexRouterRuntime>,
+    write_timeout: Duration,
+    max_concurrent_conns: usize,
 }
 
 impl RouterHttpServer {
@@ -30,7 +35,7 @@ impl RouterHttpServer {
             .await
             .with_context(|| format!("binding alex-router HTTP server on {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
-        if runtime.allow_request_verifier_cmd && !local_addr.ip().is_loopback() {
+        if runtime.allow_request_verifier_cmd() && !local_addr.ip().is_loopback() {
             bail!(
                 "refusing `--allow-request-verifier-cmd` on non-loopback bind address {local_addr} (loopback only, fail-closed)"
             );
@@ -39,7 +44,21 @@ impl RouterHttpServer {
             listener,
             local_addr,
             runtime,
+            write_timeout: Duration::from_secs(HTTP_WRITE_TIMEOUT_SECS),
+            max_concurrent_conns: MAX_CONCURRENT_HTTP_CONNS,
         })
+    }
+
+    /// Override the downstream response socket write timeout (defaults to `HTTP_WRITE_TIMEOUT_SECS`).
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Override the concurrent connection permit limit (defaults to `MAX_CONCURRENT_HTTP_CONNS`).
+    pub fn with_max_concurrent_conns(mut self, max_conns: usize) -> Self {
+        self.max_concurrent_conns = max_conns.max(1);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -47,27 +66,46 @@ impl RouterHttpServer {
     }
 
     pub async fn serve(self) -> Result<()> {
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS));
+        let sem = Arc::new(Semaphore::new(self.max_concurrent_conns));
+        let overload_sem = Arc::new(Semaphore::new(MAX_OVERLOAD_RESPONSES));
+        let write_timeout = self.write_timeout;
+        let overload_timeout = write_timeout.min(Duration::from_secs(OVERLOAD_WRITE_TIMEOUT_SECS));
         loop {
             let (stream, _) = self.listener.accept().await?;
             let permit = match Arc::clone(&sem).try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
-                    let mut s = stream;
-                    let _ = write_json_response(
-                        &mut s,
-                        503,
-                        &[],
-                        &json!({"error": {"message": "router busy", "type": "server_overload"}}),
-                    )
-                    .await;
+                    if let Ok(overload_permit) = Arc::clone(&overload_sem).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _overload_permit = overload_permit;
+                            let mut s = stream;
+                            let _ = write_json_response(
+                                &mut s,
+                                503,
+                                &[],
+                                &json!({"error": {"message": "router busy", "type": "server_overload"}}),
+                                overload_timeout,
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(overload_timeout, s.shutdown()).await;
+                            // Non-blocking drain of already-queued request bytes so the kernel
+                            // closes with FIN rather than TCP RST before the client reads 503.
+                            let mut discard = [0u8; 4096];
+                            for _ in 0..16 {
+                                match s.try_read(&mut discard) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => continue,
+                                }
+                            }
+                        });
+                    }
                     continue;
                 }
             };
             let rt = Arc::clone(&self.runtime);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_connection(stream, rt).await;
+                let _ = handle_connection(stream, rt, write_timeout).await;
             });
         }
     }
@@ -80,7 +118,11 @@ struct ParsedHttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime>) -> Result<()> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    runtime: Arc<AlexRouterRuntime>,
+    write_timeout: Duration,
+) -> Result<()> {
     let read_res = tokio::time::timeout(
         Duration::from_secs(HTTP_READ_TIMEOUT_SECS),
         read_http_request(&mut stream),
@@ -94,6 +136,7 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                 408,
                 &[],
                 &json!({"error": {"message": "request read timeout", "type": "timeout_error"}}),
+                write_timeout,
             )
             .await;
             return Ok(());
@@ -104,6 +147,7 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                 413,
                 &[],
                 &json!({"error": {"message": "payload too large", "type": "invalid_request_error"}}),
+                write_timeout,
             )
             .await?;
             return Ok(());
@@ -114,61 +158,61 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                 400,
                 &[],
                 &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                write_timeout,
             )
             .await?;
             return Ok(());
         }
     };
 
+    let cfg = runtime.config();
+    let cfg_sha = runtime.config_sha256();
     let path_only = req.path.split('?').next().unwrap_or(req.path.as_str());
     match (req.method.as_str(), path_only) {
         ("GET", "/healthz") => {
             write_json_response(
                 &mut stream,
                 200,
-                &[(
-                    "X-Alex-Router-Config-Sha256",
-                    runtime.config_sha256.as_str(),
-                )],
+                &[("X-Alex-Router-Config-Sha256", cfg_sha)],
                 &json!({
                     "ok": true,
-                    "schema_version": runtime.config.schema_version,
-                    "arm_id": runtime.config.arm_id,
-                    "config_sha256": runtime.config_sha256,
-                    "primary_model": runtime.config.primary_engine.model,
-                    "k": runtime.config.primary_engine.k,
-                    "eq4_token_alpha": runtime.config.primary_engine.eq4_token_alpha,
-                    "mtp_spec_decode": runtime.config.primary_engine.mtp_spec_decode,
-                    "effort_router_enabled": runtime.config.effort_router.enabled,
-                    "spin_loop_enabled": runtime.config.spin_loop.enabled,
-                    "cascade_enabled": runtime.config.cascade.enabled,
+                    "schema_version": cfg.schema_version,
+                    "arm_id": cfg.arm_id,
+                    "config_sha256": cfg_sha,
+                    "primary_model": cfg.primary_engine.model,
+                    "k": cfg.primary_engine.k,
+                    "eq4_token_alpha": cfg.primary_engine.eq4_token_alpha,
+                    "mtp_spec_decode": cfg.primary_engine.mtp_spec_decode,
+                    "effort_router_enabled": cfg.effort_router.enabled,
+                    "spin_loop_enabled": cfg.spin_loop.enabled,
+                    "cascade_enabled": cfg.cascade.enabled,
+                    "receipt_log_failures": runtime.receipt_log_failures(),
                 }),
+                write_timeout,
             )
             .await?;
         }
         ("GET", "/v1/models") => {
             let mut data = vec![json!({
-                "id": runtime.config.primary_engine.model,
+                "id": cfg.primary_engine.model,
                 "object": "model",
                 "owned_by": "alex-router",
-                "arm_id": runtime.config.arm_id,
+                "arm_id": cfg.arm_id,
             })];
-            if let Some(heavy) = &runtime.config.heavy_engine {
+            if let Some(heavy) = &cfg.heavy_engine {
                 data.push(json!({
                     "id": heavy.model,
                     "object": "model",
                     "owned_by": "alex-router-heavy",
-                    "arm_id": runtime.config.arm_id,
+                    "arm_id": cfg.arm_id,
                 }));
             }
             write_json_response(
                 &mut stream,
                 200,
-                &[(
-                    "X-Alex-Router-Config-Sha256",
-                    runtime.config_sha256.as_str(),
-                )],
+                &[("X-Alex-Router-Config-Sha256", cfg_sha)],
                 &json!({"object": "list", "data": data}),
+                write_timeout,
             )
             .await?;
         }
@@ -181,6 +225,7 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                         400,
                         &[],
                         &json!({"error": {"message": "request body must be a JSON object", "type": "invalid_request_error"}}),
+                        write_timeout,
                     )
                     .await?;
                     return Ok(());
@@ -191,16 +236,33 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                         400,
                         &[],
                         &json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}}),
+                        write_timeout,
                     )
                     .await?;
                     return Ok(());
                 }
             };
+            if let Err(e) = validate_request_n(&payload) {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    &[("X-Alex-Router-Config-Sha256", cfg_sha)],
+                    &json!({"error": {"message": format!("{e:#}"), "type": "invalid_request_error"}}),
+                    write_timeout,
+                )
+                .await?;
+                return Ok(());
+            }
             let header_domain = req.headers.get("x-alex-domain").map(String::as_str);
             let header_effort = req.headers.get("x-alex-effort").map(String::as_str);
             let header_item_id = req.headers.get("x-alex-item-id").map(String::as_str);
             let client_wants_stream = payload
                 .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let client_wants_stream_usage = payload
+                .get("stream_options")
+                .and_then(|so| so.get("include_usage"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
@@ -234,22 +296,100 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                         ("X-Alex-Escalated", esc_str),
                     ];
                     if client_wants_stream {
-                        write_sse_completion(&mut stream, &extra_headers, &done.response_json)
-                            .await?;
+                        write_sse_completion(
+                            &mut stream,
+                            &extra_headers,
+                            &done.response_json,
+                            client_wants_stream_usage,
+                            write_timeout,
+                        )
+                        .await?;
                     } else {
-                        write_json_response(&mut stream, 200, &extra_headers, &done.response_json)
-                            .await?;
+                        write_json_response(
+                            &mut stream,
+                            200,
+                            &extra_headers,
+                            &done.response_json,
+                            write_timeout,
+                        )
+                        .await?;
                     }
                 }
                 Err(e) => {
                     write_json_response(
                         &mut stream,
                         502,
-                        &[(
-                            "X-Alex-Router-Config-Sha256",
-                            runtime.config_sha256.as_str(),
-                        )],
+                        &[("X-Alex-Router-Config-Sha256", cfg_sha)],
                         &json!({"error": {"message": format!("{e:#}"), "type": "upstream_error"}}),
+                        write_timeout,
+                    )
+                    .await?;
+                }
+            }
+        }
+        ("POST", "/v1/fractal/turn") => {
+            let turn_req: crate::fractal::FractalTurnRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": {"message": format!("invalid fractal turn JSON: {e}"), "type": "invalid_request_error"}}),
+                        write_timeout,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let header_domain = req.headers.get("x-alex-domain").map(String::as_str);
+            let header_effort = req.headers.get("x-alex-effort").map(String::as_str);
+            let header_item_id = req.headers.get("x-alex-item-id").map(String::as_str);
+            match runtime
+                .execute_fractal_turn(turn_req, header_domain, header_effort, header_item_id)
+                .await
+            {
+                Ok(done) => {
+                    let stripped_str = match done.voice_pass_tools_stripped {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "skipped",
+                    };
+                    let voice_eff = done
+                        .voice_effort
+                        .map(|e| e.as_str())
+                        .unwrap_or("none");
+                    let extra_headers = [
+                        (
+                            "X-Alex-Router-Config-Sha256",
+                            done.receipt.config_sha256.as_str(),
+                        ),
+                        ("X-Alex-Fractal-Action", done.decision.action_name()),
+                        ("X-Alex-Voice-Tools-Stripped", stripped_str),
+                        ("X-Alex-Decision-Effort", done.decision_effort.as_str()),
+                        ("X-Alex-Voice-Effort", voice_eff),
+                    ];
+                    let body = serde_json::to_value(&done)?;
+                    write_json_response(&mut stream, 200, &extra_headers, &body, write_timeout)
+                        .await?;
+                }
+                Err(crate::fractal::FractalTurnError::BadRequest(msg)) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        &[("X-Alex-Router-Config-Sha256", cfg_sha)],
+                        &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                        write_timeout,
+                    )
+                    .await?;
+                }
+                Err(crate::fractal::FractalTurnError::Upstream(e)) => {
+                    write_json_response(
+                        &mut stream,
+                        502,
+                        &[("X-Alex-Router-Config-Sha256", cfg_sha)],
+                        &json!({"error": {"message": format!("{e:#}"), "type": "fractal_turn_error"}}),
+                        write_timeout,
                     )
                     .await?;
                 }
@@ -261,6 +401,7 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                 404,
                 &[],
                 &json!({"error": {"message": "not found", "type": "invalid_request_error"}}),
+                write_timeout,
             )
             .await?;
         }
@@ -343,6 +484,11 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
             }
             parsed_content_len = Some(cl);
         }
+        if key == "x-alex-effort" && headers.contains_key("x-alex-effort") {
+            return Err(HttpReadError::BadRequest(
+                "duplicate X-Alex-Effort header".into(),
+            ));
+        }
         headers.insert(key, val);
     }
 
@@ -379,11 +525,41 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn current_unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn write_all_with_timeout(
+    stream: &mut TcpStream,
+    parts: &[&[u8]],
+    write_timeout: Duration,
+) -> Result<()> {
+    tokio::time::timeout(write_timeout, async {
+        for part in parts {
+            stream.write_all(part).await?;
+        }
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "downstream response write timed out after {}ms",
+            write_timeout.as_millis()
+        )
+    })??;
+    Ok(())
+}
+
 async fn write_json_response(
     stream: &mut TcpStream,
     status: u16,
     extra_headers: &[(&str, &str)],
     body: &Value,
+    write_timeout: Duration,
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
@@ -407,18 +583,18 @@ async fn write_json_response(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
-    Ok(())
+    write_all_with_timeout(stream, &[head.as_bytes(), &bytes], write_timeout).await
 }
 
-/// Emit a valid OpenAI `text/event-stream` (`chat.completion.chunk` + `[DONE]`) when the client
-/// requested `"stream": true`, preserving all `X-Alex-*` response headers and `alex_receipt`.
+/// Emit a valid OpenAI `text/event-stream` (`chat.completion.chunk` + optional final usage chunk
+/// when `stream_options.include_usage` is requested + `[DONE]`), preserving all `X-Alex-*`
+/// response headers, `created` timestamps, tool-call `index` fields, and `alex_receipt`.
 async fn write_sse_completion(
     stream: &mut TcpStream,
     extra_headers: &[(&str, &str)],
     completion: &Value,
+    include_usage: bool,
+    write_timeout: Duration,
 ) -> Result<()> {
     let mut head = String::from(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n",
@@ -435,62 +611,115 @@ async fn write_sse_completion(
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("chatcmpl-alex-router");
+    let created = completion
+        .get("created")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(current_unix_timestamp);
     let model = completion
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("alex-router");
-    let msg = &completion["choices"][0]["message"];
-    let finish_reason = completion["choices"][0]
-        .get("finish_reason")
-        .cloned()
-        .unwrap_or_else(|| json!("stop"));
 
-    let mut delta = serde_json::Map::new();
-    delta.insert("role".into(), json!("assistant"));
-    if let Some(r) = msg.get("reasoning_content") {
-        delta.insert("reasoning_content".into(), r.clone());
-    }
-    if let Some(c) = msg.get("content") {
-        delta.insert("content".into(), c.clone());
-    }
-    if let Some(tc) = msg.get("tool_calls") {
-        delta.insert("tool_calls".into(), tc.clone());
+    let empty_choices = [json!({
+        "index": 0,
+        "message": { "role": "assistant", "content": "" },
+        "finish_reason": "stop"
+    })];
+    let raw_choices: &[Value] = completion
+        .get("choices")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(Vec::as_slice)
+        .unwrap_or(&empty_choices);
+
+    let mut delta_choices = Vec::with_capacity(raw_choices.len());
+    let mut finish_choices = Vec::with_capacity(raw_choices.len());
+    for (fallback_idx, choice) in raw_choices.iter().enumerate() {
+        let choice_idx = choice
+            .get("index")
+            .and_then(Value::as_u64)
+            .unwrap_or(fallback_idx as u64);
+        let msg = choice.get("message").unwrap_or(&Value::Null);
+        let finish_reason = choice
+            .get("finish_reason")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!("stop"));
+
+        let mut delta = serde_json::Map::new();
+        delta.insert("role".into(), json!("assistant"));
+        if let Some(r) = msg.get("reasoning_content") {
+            delta.insert("reasoning_content".into(), r.clone());
+        }
+        if let Some(c) = msg.get("content") {
+            delta.insert("content".into(), c.clone());
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            let indexed_tcs: Vec<Value> = tcs
+                .iter()
+                .enumerate()
+                .map(|(i, tc)| {
+                    let mut item = tc.clone();
+                    if let Some(obj) = item.as_object_mut()
+                        && obj.get("index").and_then(Value::as_u64).is_none()
+                    {
+                        obj.insert("index".into(), json!(i));
+                    }
+                    item
+                })
+                .collect();
+            delta.insert("tool_calls".into(), Value::Array(indexed_tcs));
+        }
+
+        delta_choices.push(json!({
+            "index": choice_idx,
+            "delta": Value::Object(delta),
+            "finish_reason": Value::Null
+        }));
+        finish_choices.push(json!({
+            "index": choice_idx,
+            "delta": {},
+            "finish_reason": finish_reason
+        }));
     }
 
     let chunk1 = json!({
         "id": id,
         "object": "chat.completion.chunk",
+        "created": created,
         "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": Value::Object(delta),
-            "finish_reason": Value::Null
-        }]
+        "choices": delta_choices
     });
     let mut chunk2 = json!({
         "id": id,
         "object": "chat.completion.chunk",
+        "created": created,
         "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish_reason
-        }]
+        "choices": finish_choices
     });
-    if let Some(usage) = completion.get("usage") {
-        chunk2["usage"] = usage.clone();
-    }
     if let Some(receipt) = completion.get("alex_receipt") {
         chunk2["alex_receipt"] = receipt.clone();
     }
 
-    let body = format!(
-        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+    let mut body = format!(
+        "data: {}\n\ndata: {}\n\n",
         serde_json::to_string(&chunk1)?,
         serde_json::to_string(&chunk2)?,
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    if include_usage
+        && let Some(usage) = completion.get("usage")
+    {
+        let chunk3 = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": usage,
+        });
+        body.push_str(&format!("data: {}\n\n", serde_json::to_string(&chunk3)?));
+    }
+    body.push_str("data: [DONE]\n\n");
+
+    write_all_with_timeout(stream, &[head.as_bytes(), body.as_bytes()], write_timeout).await
 }

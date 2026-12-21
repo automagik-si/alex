@@ -274,18 +274,19 @@ async fn run_serve(args: &[String]) -> Result<()> {
         allow_request_verifier_cmd,
     )?);
     let server = RouterHttpServer::bind(&bind_addr, Arc::clone(&runtime)).await?;
+    let cfg_ref = runtime.config();
     eprintln!(
         "alex-router listening on {} (arm={}, config_sha256={}, primary_model={}, k={}, eq4={}, mtp={}, effort_router={}, spin_loop={}, cascade={})",
         server.local_addr(),
-        runtime.config.arm_id,
-        runtime.config_sha256,
-        runtime.config.primary_engine.model,
-        runtime.config.primary_engine.k,
-        runtime.config.primary_engine.eq4_token_alpha,
-        runtime.config.primary_engine.mtp_spec_decode,
-        runtime.config.effort_router.enabled,
-        runtime.config.spin_loop.enabled,
-        runtime.config.cascade.enabled,
+        cfg_ref.arm_id,
+        runtime.config_sha256(),
+        cfg_ref.primary_engine.model,
+        cfg_ref.primary_engine.k,
+        cfg_ref.primary_engine.eq4_token_alpha,
+        cfg_ref.primary_engine.mtp_spec_decode,
+        cfg_ref.effort_router.enabled,
+        cfg_ref.spin_loop.enabled,
+        cfg_ref.cascade.enabled,
     );
     server.serve().await
 }
