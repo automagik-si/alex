@@ -8,6 +8,7 @@ use alex_serve::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_stdio};
 use alex_serve::daemon::{DaemonConfig, ServerMode, run_daemon};
 use alex_serve::default_alex_data_dir;
 use alex_serve::fractal_cx::FractalCxConfig;
+use alex_serve::oidc_auth::{DEFAULT_OIDC_CLIENT_ID, DEFAULT_OIDC_ISSUER, OidcConfig};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
@@ -90,6 +91,13 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut lifeline_stdin = mode == ServerMode::AppServer;
     let mut allow_unauthenticated = false;
     let mut allow_non_loopback = false;
+    let mut oidc_enable = false;
+    let mut oidc_issuer: Option<String> = None;
+    let mut oidc_client_id: Option<String> = None;
+    let mut oidc_allowed_subs: Option<Vec<String>> = None;
+    let mut oidc_allowed_emails: Option<Vec<String>> = None;
+    let mut oidc_public_origin: Option<String> = None;
+    let mut disable_owner_token_login = false;
     let mut fcx_arca: Option<String> = std::env::var("ALEX_FRACTAL_CX_ARCA").ok().filter(|s| !s.trim().is_empty());
     let mut fcx_arca_token_file: Option<PathBuf> = std::env::var_os("ALEX_FRACTAL_CX_ARCA_TOKEN_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut fcx_tenant: Option<String> = std::env::var("ALEX_FRACTAL_CX_TENANT").ok().filter(|s| !s.trim().is_empty());
@@ -133,6 +141,16 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
                        --alex-dir <DIR>       Persistent /alex volume root containing repo/ & runtime/ (or ALEX_DIR)\n  \
                        --web-dir <DIR>        Built single-origin SPA directory (apps/web/dist; or ALEX_WEB_DIR)\n  \
+                       --oidc-enable          Enable Automagik ID OIDC; when no allowlist is set, the first valid\n  \
+                                              sign-in atomically claims ownership (or ALEX_OIDC_ENABLED=1)\n  \
+                       --oidc-issuer <URL>    Automagik ID OIDC issuer URL (default: {DEFAULT_OIDC_ISSUER}; or ALEX_OIDC_ISSUER)\n  \
+                       --oidc-client-id <ID>  Automagik ID OIDC client ID (default: {DEFAULT_OIDC_CLIENT_ID}; or ALEX_OIDC_CLIENT_ID)\n  \
+                       --oidc-allowed-sub <SUB> Repeatable allowed OIDC subject (overrides ALEX_OIDC_ALLOWED_SUBS)\n  \
+                       --oidc-allowed-email <EMAIL> Repeatable allowed verified OIDC email (overrides ALEX_OIDC_ALLOWED_EMAILS;\n  \
+                                              note: Automagik ID omits email scope by default per RFC 0032; prefer --oidc-allowed-sub)\n  \
+                       --oidc-public-origin <ORIGIN> Public origin (scheme://host[:port]) for OIDC callback URLs\n  \
+                                              (required on non-loopback listeners or behind TLS proxies; or ALEX_OIDC_PUBLIC_ORIGIN)\n  \
+                       --disable-owner-token-login Disable POST /_alex/auth/login browser login (requires OIDC; or ALEX_OIDC_DISABLE_OWNER_TOKEN_LOGIN)\n  \
                        --evolution-dir <DIR>  Living Box evolution state dir containing active.json/transition.json\n  \
                        --fractal-cx-arca <EP> Enable live per-person FractalCx Firecracker dispatcher (unix:///run/arca/services.sock or https://...)\n  \
                        --fractal-cx-arca-token-file <PATH> Arca Bearer token file (0400/0600, e.g. /run/arca-secrets/arca_api_token)\n  \
@@ -195,6 +213,27 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--alex-dir" => alex_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--web-dir" => web_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--oidc-enable" => oidc_enable = true,
+            "--oidc-issuer" => oidc_issuer = Some(next(&mut i, arg)?),
+            "--oidc-client-id" => oidc_client_id = Some(next(&mut i, arg)?),
+            "--oidc-allowed-sub" => {
+                oidc_allowed_subs
+                    .get_or_insert_with(Vec::new)
+                    .push(next(&mut i, arg)?);
+            }
+            "--oidc-allowed-email" => {
+                oidc_allowed_emails
+                    .get_or_insert_with(Vec::new)
+                    .push(next(&mut i, arg)?);
+            }
+            "--oidc-public-origin" => {
+                let val = next(&mut i, arg)?;
+                if val.trim().is_empty() {
+                    bail!("--oidc-public-origin must not be empty");
+                }
+                oidc_public_origin = Some(val);
+            }
+            "--disable-owner-token-login" => disable_owner_token_login = true,
             "--evolution-dir" => evolution_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--fractal-cx-arca" => fcx_arca = Some(next(&mut i, arg)?),
             "--fractal-cx-arca-token-file" => fcx_arca_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
@@ -268,6 +307,52 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     }
     if let Some(p) = web_dir {
         cfg.web_dir = Some(p);
+    }
+    let any_cli_oidc = oidc_enable
+        || oidc_issuer.is_some()
+        || oidc_client_id.is_some()
+        || oidc_allowed_subs.is_some()
+        || oidc_allowed_emails.is_some()
+        || oidc_public_origin.is_some();
+    if any_cli_oidc {
+        let oidc_cfg = cfg.oidc.get_or_insert_with(OidcConfig::default);
+        if oidc_enable {
+            oidc_cfg.owner_claim_enabled = true;
+        }
+        if let Some(v) = oidc_issuer {
+            oidc_cfg.issuer = v;
+        }
+        if let Some(v) = oidc_client_id {
+            oidc_cfg.client_id = v;
+        }
+        if let Some(v) = oidc_allowed_subs {
+            oidc_cfg.allowed_subs = v;
+        }
+        if let Some(v) = oidc_allowed_emails {
+            oidc_cfg.allowed_emails = v;
+        }
+        if let Some(v) = oidc_public_origin {
+            oidc_cfg.public_origin = Some(v);
+        }
+        oidc_cfg.normalize();
+    }
+    if disable_owner_token_login {
+        cfg.owner_token_login_enabled = false;
+    }
+    if let Some(ref oidc_cfg) = cfg.oidc {
+        oidc_cfg
+            .validate()
+            .context("invalid Automagik ID OIDC configuration")?;
+    }
+    if !cfg.owner_token_login_enabled && cfg.oidc.is_none() {
+        bail!("--disable-owner-token-login requires Automagik ID OIDC to be configured");
+    }
+    if listen_addr.is_some_and(|a| !a.ip().is_loopback())
+        && cfg.oidc.as_ref().is_some_and(|o| o.public_origin.is_none())
+    {
+        bail!(
+            "--allow-non-loopback with OIDC enabled strictly requires --oidc-public-origin / ALEX_OIDC_PUBLIC_ORIGIN"
+        );
     }
     if let Some(p) = evolution_dir {
         cfg.evolution_dir = Some(p);

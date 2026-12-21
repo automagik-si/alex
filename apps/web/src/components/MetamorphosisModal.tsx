@@ -19,6 +19,7 @@ import { CloseIcon, MicIcon } from './icons';
 
 interface MetamorphosisModalProps {
   open: boolean;
+  initialBeat?: 1 | 2 | 3;
   snapshot: IdentitySnapshot;
   csrfToken?: string;
   onPreviewIdentity: (next: IdentityManifest) => void;
@@ -46,6 +47,7 @@ const MAX_TAKE_DURATION_SECS = 60;
 
 export function MetamorphosisModal({
   open,
+  initialBeat = 1,
   snapshot,
   csrfToken,
   onPreviewIdentity,
@@ -53,7 +55,7 @@ export function MetamorphosisModal({
   onJobQueued,
   onClose,
 }: MetamorphosisModalProps) {
-  const [beat, setBeat] = useState<1 | 2 | 3>(1);
+  const [beat, setBeat] = useState<1 | 2 | 3>(initialBeat);
   const [draft, setDraft] = useState<IdentityManifest>(snapshot.identity);
   const [soul, setSoul] = useState<string>(snapshot.soul);
   const [voice, setVoice] = useState<VoiceConfig>(snapshot.voice);
@@ -100,10 +102,11 @@ export function MetamorphosisModal({
     setSoul(snapshot.soul);
     setVoice(snapshot.voice);
     if (justOpened) {
+      setBeat(initialBeat);
       setErrorMsg('');
       setStatusMsg('');
     }
-  }, [open, snapshot]);
+  }, [open, initialBeat, snapshot]);
 
   useEffect(() => {
     if (!open) return;

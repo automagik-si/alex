@@ -1,0 +1,409 @@
+/* =============================================================================
+   Declarative Repo-Backed Generative UI Cards (`alex.card.v1`)
+   Alexandria Night & Day WCAG 2.2 AA styling using core theme tokens only.
+   ============================================================================= */
+
+.prose-cards {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s13);
+}
+
+.dc-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s13);
+  padding: 16px 18px;
+  border-radius: var(--radius-card);
+  background: var(--card);
+  border: 1px solid var(--card-edge);
+  box-shadow: var(--card-shadow);
+  color: var(--text);
+  --dc-tone: var(--gold-ink);
+  --dc-tone-border: var(--card-edge);
+  --dc-tone-bg: var(--well);
+}
+
+.dc-card.is-compact {
+  padding: 12px 14px;
+  gap: var(--s8);
+}
+
+.dc-card[data-tone="info"] {
+  --dc-tone: var(--aegean);
+  --dc-tone-border: color-mix(in srgb, var(--aegean) 38%, var(--line));
+}
+
+.dc-card[data-tone="success"] {
+  --dc-tone: var(--verified);
+  --dc-tone-border: color-mix(in srgb, var(--verified) 40%, var(--line));
+}
+
+.dc-card[data-tone="warning"] {
+  --dc-tone: var(--warning);
+  --dc-tone-border: color-mix(in srgb, var(--warning) 42%, var(--line));
+}
+
+.dc-card[data-tone="danger"] {
+  --dc-tone: var(--danger);
+  --dc-tone-border: color-mix(in srgb, var(--danger) 48%, var(--line));
+}
+
+.dc-card[data-tone="info"],
+.dc-card[data-tone="success"],
+.dc-card[data-tone="warning"],
+.dc-card[data-tone="danger"] {
+  border-color: var(--dc-tone-border);
+}
+
+.dc-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s13);
+}
+
+.dc-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.dc-tone-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dc-tone);
+}
+
+.dc-title {
+  margin: 0;
+  font: 600 0.98rem/1.35 var(--interface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dc-description {
+  margin: 0;
+  font: 400 0.875rem/1.5 var(--interface);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.dc-source-pill {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font: 500 0.7rem/1.4 var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.dc-source-pill[data-source="repo"] {
+  border-color: var(--gold-line);
+  color: var(--gold-ink);
+}
+
+.dc-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s13);
+}
+
+.dc-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s8);
+}
+
+.dc-block-title {
+  margin: 0;
+  font: 600 0.72rem/1.2 var(--interface);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* Metrics */
+.dc-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--s8);
+}
+
+.dc-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-ctl);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.dc-metric-label {
+  font: 500 0.74rem/1.25 var(--interface);
+  color: var(--text-muted);
+}
+
+.dc-metric-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.dc-metric-value {
+  font: 600 1.08rem/1.2 var(--mono);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dc-metric[data-tone="info"] .dc-metric-value { color: var(--aegean); }
+.dc-metric[data-tone="success"] .dc-metric-value { color: var(--verified); }
+.dc-metric[data-tone="warning"] .dc-metric-value { color: var(--warning); }
+.dc-metric[data-tone="danger"] .dc-metric-value { color: var(--danger); }
+
+.dc-metric-unit {
+  font: 500 0.75rem/1.2 var(--mono);
+  color: var(--text-muted);
+}
+
+.dc-metric-delta {
+  font: 500 0.74rem/1.25 var(--mono);
+  color: var(--text-muted);
+}
+
+/* Fields */
+.dc-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+
+.dc-field-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr);
+  gap: var(--s8);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--bt-line);
+}
+
+.dc-field-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.dc-field-label {
+  font: 500 0.82rem/1.4 var(--interface);
+  color: var(--text-muted);
+}
+
+.dc-field-value {
+  margin: 0;
+  font: 400 0.86rem/1.45 var(--interface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.dc-field-value.is-mono {
+  font-family: var(--mono);
+  font-size: 0.81rem;
+}
+
+/* Badges */
+.dc-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: 500 0.76rem/1.3 var(--interface);
+}
+
+.dc-badge[data-tone="info"] {
+  border-color: color-mix(in srgb, var(--aegean) 45%, var(--line));
+  color: var(--aegean);
+}
+
+.dc-badge[data-tone="success"] {
+  border-color: color-mix(in srgb, var(--verified) 45%, var(--line));
+  color: var(--verified);
+}
+
+.dc-badge[data-tone="warning"] {
+  border-color: color-mix(in srgb, var(--warning) 48%, var(--line));
+  color: var(--warning);
+}
+
+.dc-badge[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--line));
+  color: var(--danger);
+}
+
+/* Checklist */
+.dc-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dc-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font: 400 0.86rem/1.45 var(--interface);
+  color: var(--text);
+}
+
+.dc-check-mark {
+  flex: none;
+  width: 18px;
+  text-align: center;
+  font: 600 0.84rem/1.45 var(--mono);
+  color: var(--text-muted);
+}
+
+.dc-check-item.is-checked .dc-check-mark {
+  color: var(--verified);
+}
+
+.dc-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dc-check-detail {
+  font: 400 0.78rem/1.4 var(--interface);
+  color: var(--text-muted);
+}
+
+/* Table */
+.dc-table-wrap {
+  overflow-x: auto;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.dc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 0.83rem/1.4 var(--interface);
+}
+
+.dc-table th,
+.dc-table td {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--bt-line);
+  text-align: left;
+}
+
+.dc-table th {
+  font: 600 0.74rem/1.25 var(--interface);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  background: var(--surface);
+}
+
+.dc-table tr:last-child td {
+  border-bottom: none;
+}
+
+.dc-table [data-align="center"] {
+  text-align: center;
+}
+
+.dc-table [data-align="right"] {
+  text-align: right;
+  font-family: var(--mono);
+}
+
+/* Actions */
+.dc-footer {
+  padding-top: var(--s8);
+  border-top: 1px solid var(--bt-line);
+}
+
+.dc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dc-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: 500 0.82rem/1.2 var(--interface);
+  transition: background var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease);
+}
+
+.dc-action-btn:hover {
+  background: var(--bt-hover);
+  border-color: var(--gold-line);
+}
+
+.dc-action-btn[data-tone="info"] {
+  border-color: color-mix(in srgb, var(--aegean) 55%, var(--line));
+  color: var(--aegean);
+}
+
+.dc-action-btn[data-tone="success"] {
+  border-color: color-mix(in srgb, var(--verified) 55%, var(--line));
+  color: var(--verified);
+}
+
+.dc-action-btn[data-tone="warning"] {
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--line));
+  color: var(--warning);
+}
+
+.dc-action-btn[data-tone="danger"] {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+}
+
+[data-theme="day"] .dc-card {
+  background: linear-gradient(180deg, var(--surface-2) 0%, var(--surface) 100%);
+  box-shadow: 0 1px 2px rgb(34 25 17 / 0.08), 0 10px 24px -18px rgb(34 25 17 / 0.22);
+}
+
+@media (max-width: 560px) {
+  .dc-field-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}

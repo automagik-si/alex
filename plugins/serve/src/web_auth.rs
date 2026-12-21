@@ -4,22 +4,39 @@
 //! Zero external dependencies beyond `alex-serve`'s existing workspace deps (`sha2`, `uuid`, `tokio`, `libc`).
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path};
 
 use alex_protocol::utc_ms;
+use anyhow::{Context, Result, bail};
+use aws_lc_rs::hmac;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, broadcast};
 
+#[cfg(not(unix))]
+use crate::identity_repo::{ensure_confined_dir, ensure_dir_nofollow};
+#[cfg(unix)]
+use crate::identity_repo::{ensure_confined_dir_fd, ensure_dir_nofollow, open_regular_file_at_fd};
+
 pub const SESSION_COOKIE_NAME: &str = "alex_session";
+pub const WEB_SESSION_KEY_FILE_NAME: &str = "web_session.key";
+pub const WEB_SESSION_KEY_BYTES: usize = 32;
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const SESSION_TTL_MS: u64 = SESSION_TTL_SECS * 1000;
 pub const MAX_OWNER_SESSIONS: usize = 64;
 pub const MAX_STATIC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+
+const WEB_SESSION_KEY_LOCK_NAME: &str = ".web_session.key.lock";
+const SESSION_TOKEN_VERSION: &str = "v1";
+const MAX_SESSION_COOKIE_BYTES: usize = 4096;
+const MAX_REVOKED_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -41,9 +58,31 @@ struct StoredSession {
     display_name: String,
 }
 
-/// Bounded in-memory owner session store keyed strictly by SHA-256 digest of the cookie token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionPayload {
+    sid: String,
+    csrf: String,
+    iat: u64,
+    exp: u64,
+    role: crate::flight_recorder::CallerRole,
+    name: String,
+}
+
+#[derive(Default)]
+struct SessionStoreInner {
+    sessions: HashMap<String, StoredSession>,
+    /// Revoked session digests mapped to their expiry timestamp (UTC ms) so revoked
+    /// HMAC-signed cookies cannot re-hydrate before they expire.
+    revoked: HashMap<String, u64>,
+}
+
+/// Bounded owner session store backed by an HMAC-SHA256 signing key (persisted at
+/// `<alex_dir>/runtime/auth/web_session.key` when constructed via `open_in_alex_dir`, or ephemeral
+/// in-memory for unit tests without a persistent directory).
 pub struct OwnerSessionStore {
-    sessions: Mutex<HashMap<String, StoredSession>>,
+    signing_key: hmac::Key,
+    state: Mutex<SessionStoreInner>,
     revocations: broadcast::Sender<String>,
 }
 
@@ -54,10 +93,27 @@ impl Default for OwnerSessionStore {
 }
 
 impl OwnerSessionStore {
+    /// Create an ephemeral in-memory session store with a fresh CSPRNG HMAC signing key.
+    /// Intended for unit tests where no persistent `alex_dir` is configured.
     pub fn new() -> Self {
+        let key_bytes = random_bytes::<WEB_SESSION_KEY_BYTES>()
+            .expect("system CSPRNG unavailable while generating ephemeral web session key");
+        Self::from_key_bytes(&key_bytes)
+    }
+
+    /// Open a persistent owner session store using `<alex_dir>/runtime/auth/web_session.key`.
+    /// Creates the 32-byte key atomically (0600, write-temp-rename, `O_NOFOLLOW`) on first boot
+    /// and reuses it across restarts so existing owner cookies remain valid.
+    pub fn open_in_alex_dir(alex_dir: &Path) -> Result<Self> {
+        let key_bytes = load_or_create_signing_key(alex_dir)?;
+        Ok(Self::from_key_bytes(&key_bytes))
+    }
+
+    fn from_key_bytes(key_bytes: &[u8; WEB_SESSION_KEY_BYTES]) -> Self {
         let (revocations, _) = broadcast::channel(64);
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            signing_key: hmac::Key::new(hmac::HMAC_SHA256, key_bytes),
+            state: Mutex::new(SessionStoreInner::default()),
             revocations,
         }
     }
@@ -70,8 +126,12 @@ impl OwnerSessionStore {
     /// Check whether a session digest is currently still valid and unexpired.
     pub async fn is_digest_active(&self, session_digest: &str) -> bool {
         let now = utc_ms();
-        let g = self.sessions.lock().await;
-        g.get(session_digest)
+        let g = self.state.lock().await;
+        if g.revoked.get(session_digest).is_some_and(|&exp| exp > now) {
+            return false;
+        }
+        g.sessions
+            .get(session_digest)
             .is_some_and(|s| s.expires_at_ms > now)
     }
 
@@ -109,24 +169,38 @@ impl OwnerSessionStore {
         ttl_ms: u64,
     ) -> (String, SessionInfo) {
         let now = utc_ms();
-        let display_name = display_name.into();
-        let raw_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let csrf_token = uuid::Uuid::new_v4().simple().to_string();
-        let digest = sha256_hex(raw_token.as_bytes());
+        let display_name = sanitize_session_display_name(display_name.into());
+        let sid = random_hex::<16>().expect("system CSPRNG unavailable while generating session id");
+        let csrf_token =
+            random_hex::<16>().expect("system CSPRNG unavailable while generating CSRF token");
         let expires_at_ms = now.saturating_add(ttl_ms);
 
-        let mut g = self.sessions.lock().await;
-        g.retain(|_, s| s.expires_at_ms > now);
-        if g.len() >= MAX_OWNER_SESSIONS
+        let payload = SessionPayload {
+            sid,
+            csrf: csrf_token.clone(),
+            iat: now,
+            exp: expires_at_ms,
+            role: role.clone(),
+            name: display_name.clone(),
+        };
+        let raw_token = self.sign_payload(&payload);
+        let digest = sha256_hex(raw_token.as_bytes());
+
+        let mut g = self.state.lock().await;
+        g.sessions.retain(|_, s| s.expires_at_ms > now);
+        g.revoked.retain(|_, exp| *exp > now);
+        if g.sessions.len() >= MAX_OWNER_SESSIONS
             && let Some(oldest_key) = g
+                .sessions
                 .iter()
                 .min_by_key(|(_, s)| s.last_seen_ms)
                 .map(|(k, _)| k.clone())
+            && let Some(evicted) = g.sessions.remove(&oldest_key)
         {
-            g.remove(&oldest_key);
+            record_revoked(&mut g.revoked, oldest_key.clone(), evicted.expires_at_ms);
             let _ = self.revocations.send(oldest_key);
         }
-        g.insert(
+        g.sessions.insert(
             digest.clone(),
             StoredSession {
                 csrf_token: csrf_token.clone(),
@@ -151,28 +225,67 @@ impl OwnerSessionStore {
     }
 
     /// Verify a raw cookie token and return its active `SessionInfo` if valid and unexpired.
+    /// Signed cookies minted before a daemon restart are cryptographically verified against the
+    /// persisted HMAC key and re-hydrated into the active session table automatically.
     pub async fn verify(&self, raw_token: &str) -> Option<SessionInfo> {
         let trimmed = raw_token.trim();
-        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let digest = sha256_hex(trimmed.as_bytes());
         let now = utc_ms();
-        let mut g = self.sessions.lock().await;
-        let entry = g.get_mut(&digest)?;
-        if entry.expires_at_ms <= now {
-            g.remove(&digest);
-            let _ = self.revocations.send(digest);
+        let payload = self.verify_signed_token(trimmed, now)?;
+        let digest = sha256_hex(trimmed.as_bytes());
+
+        let mut g = self.state.lock().await;
+        g.revoked.retain(|_, exp| *exp > now);
+        if g.revoked.contains_key(&digest) {
             return None;
         }
-        entry.last_seen_ms = now;
+        if let Some(entry) = g.sessions.get_mut(&digest) {
+            if entry.expires_at_ms <= now {
+                g.sessions.remove(&digest);
+                let _ = self.revocations.send(digest);
+                return None;
+            }
+            entry.last_seen_ms = now;
+            return Some(SessionInfo {
+                session_digest: digest,
+                csrf_token: entry.csrf_token.clone(),
+                created_at_ms: entry.created_at_ms,
+                expires_at_ms: entry.expires_at_ms,
+                role: entry.role.clone(),
+                display_name: entry.display_name.clone(),
+            });
+        }
+
+        // Valid signed cookie not yet cached in memory (e.g., after daemon restart).
+        g.sessions.retain(|_, s| s.expires_at_ms > now);
+        if g.sessions.len() >= MAX_OWNER_SESSIONS
+            && let Some(oldest_key) = g
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen_ms)
+                .map(|(k, _)| k.clone())
+            && let Some(evicted) = g.sessions.remove(&oldest_key)
+        {
+            record_revoked(&mut g.revoked, oldest_key.clone(), evicted.expires_at_ms);
+            let _ = self.revocations.send(oldest_key);
+        }
+        g.sessions.insert(
+            digest.clone(),
+            StoredSession {
+                csrf_token: payload.csrf.clone(),
+                created_at_ms: payload.iat,
+                last_seen_ms: now,
+                expires_at_ms: payload.exp,
+                role: payload.role.clone(),
+                display_name: payload.name.clone(),
+            },
+        );
         Some(SessionInfo {
             session_digest: digest,
-            csrf_token: entry.csrf_token.clone(),
-            created_at_ms: entry.created_at_ms,
-            expires_at_ms: entry.expires_at_ms,
-            role: entry.role.clone(),
-            display_name: entry.display_name.clone(),
+            csrf_token: payload.csrf,
+            created_at_ms: payload.iat,
+            expires_at_ms: payload.exp,
+            role: payload.role,
+            display_name: payload.name,
         })
     }
 
@@ -182,16 +295,351 @@ impl OwnerSessionStore {
         if trimmed.is_empty() {
             return false;
         }
+        let now = utc_ms();
         let digest = sha256_hex(trimmed.as_bytes());
-        let removed = {
-            let mut g = self.sessions.lock().await;
-            g.remove(&digest).is_some()
+        let signed_payload = self.verify_signed_token(trimmed, now);
+
+        let revoked_now = {
+            let mut g = self.state.lock().await;
+            g.revoked.retain(|_, exp| *exp > now);
+            let removed = g.sessions.remove(&digest);
+            let already_revoked = g.revoked.contains_key(&digest);
+            let exp_ms = removed
+                .as_ref()
+                .map(|s| s.expires_at_ms)
+                .or_else(|| signed_payload.as_ref().map(|p| p.exp));
+            if let Some(exp) = exp_ms {
+                record_revoked(&mut g.revoked, digest.clone(), exp);
+                !already_revoked
+            } else {
+                false
+            }
         };
-        if removed {
+        if revoked_now {
             let _ = self.revocations.send(digest);
         }
-        removed
+        revoked_now
     }
+
+    fn sign_payload(&self, payload: &SessionPayload) -> String {
+        let json_bytes = serde_json::to_vec(payload)
+            .expect("serializing SessionPayload must not fail");
+        let payload_b64 = B64.encode(&json_bytes);
+        let signing_input = format!("{SESSION_TOKEN_VERSION}.{payload_b64}");
+        let tag = hmac::sign(&self.signing_key, signing_input.as_bytes());
+        let sig_b64 = B64.encode(tag.as_ref());
+        format!("{signing_input}.{sig_b64}")
+    }
+
+    fn verify_signed_token(&self, trimmed: &str, now: u64) -> Option<SessionPayload> {
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_SESSION_COOKIE_BYTES
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        let (signing_input, sig_b64) = trimmed.rsplit_once('.')?;
+        let (version, payload_b64) = signing_input.split_once('.')?;
+        if version != SESSION_TOKEN_VERSION
+            || payload_b64.is_empty()
+            || sig_b64.is_empty()
+            || payload_b64.contains('.')
+        {
+            return None;
+        }
+        let sig_bytes = B64.decode(sig_b64).ok()?;
+        if sig_bytes.len() != 32 {
+            return None;
+        }
+        hmac::verify(&self.signing_key, signing_input.as_bytes(), &sig_bytes).ok()?;
+        let payload_bytes = B64.decode(payload_b64).ok()?;
+        let payload: SessionPayload = serde_json::from_slice(&payload_bytes).ok()?;
+        if payload.sid.is_empty()
+            || payload.sid.len() > 128
+            || payload.csrf.is_empty()
+            || payload.csrf.len() > 128
+            || payload.name.chars().count() > 256
+            || payload.name.chars().any(char::is_control)
+            || payload.iat > payload.exp
+            || payload.exp <= now
+        {
+            return None;
+        }
+        Some(payload)
+    }
+}
+
+fn record_revoked(revoked: &mut HashMap<String, u64>, digest: String, expires_at_ms: u64) {
+    if revoked.len() >= MAX_REVOKED_SESSIONS
+        && !revoked.contains_key(&digest)
+        && let Some(earliest_key) = revoked
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone())
+    {
+        revoked.remove(&earliest_key);
+    }
+    revoked.insert(digest, expires_at_ms);
+}
+
+fn sanitize_session_display_name(raw: String) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Owner".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| anyhow::anyhow!("CSPRNG fill failed"))?;
+    Ok(bytes)
+}
+
+fn random_hex<const N: usize>() -> Result<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = random_bytes::<N>()?;
+    let mut out = String::with_capacity(N * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+struct KeyFlockGuard(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for KeyFlockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct KeyTempAtGuard {
+    dir_fd: RawFd,
+    name: std::ffi::CString,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl KeyTempAtGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KeyTempAtGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            unsafe {
+                libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_existing_signing_key_at_fd(auth_fd: RawFd) -> Result<Option<[u8; WEB_SESSION_KEY_BYTES]>> {
+    let c_leaf = std::ffi::CString::new(WEB_SESSION_KEY_FILE_NAME.as_bytes())
+        .context("invalid web session key filename")?;
+    let raw_fd = unsafe {
+        libc::openat(
+            auth_fd,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| format!("opening {WEB_SESSION_KEY_FILE_NAME}"));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("fstat {WEB_SESSION_KEY_FILE_NAME}"));
+    }
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        bail!("refusing non-regular {WEB_SESSION_KEY_FILE_NAME}");
+    }
+    if st.st_size != WEB_SESSION_KEY_BYTES as libc::off_t {
+        bail!(
+            "invalid {WEB_SESSION_KEY_FILE_NAME} length (expected {WEB_SESSION_KEY_BYTES} bytes)"
+        );
+    }
+    if unsafe { libc::fchmod(owned.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("enforcing 0600 on {WEB_SESSION_KEY_FILE_NAME}"));
+    }
+    let file = std::fs::File::from(owned);
+    let mut buf = Vec::with_capacity(WEB_SESSION_KEY_BYTES);
+    file.take((WEB_SESSION_KEY_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {WEB_SESSION_KEY_FILE_NAME}"))?;
+    if buf.len() != WEB_SESSION_KEY_BYTES {
+        bail!(
+            "invalid {WEB_SESSION_KEY_FILE_NAME} length (expected {WEB_SESSION_KEY_BYTES} bytes)"
+        );
+    }
+    let mut key = [0u8; WEB_SESSION_KEY_BYTES];
+    key.copy_from_slice(&buf);
+    if key.iter().all(|&b| b == 0) {
+        bail!("refusing all-zero {WEB_SESSION_KEY_FILE_NAME}");
+    }
+    Ok(Some(key))
+}
+
+#[cfg(unix)]
+fn load_or_create_signing_key(alex_dir: &Path) -> Result<[u8; WEB_SESSION_KEY_BYTES]> {
+    ensure_dir_nofollow(alex_dir, None)?;
+    let auth_fd = ensure_confined_dir_fd(alex_dir, &["runtime", "auth"], Some(0o700))?;
+    if let Some(existing) = read_existing_signing_key_at_fd(auth_fd.as_raw_fd())? {
+        return Ok(existing);
+    }
+
+    let auth_label = alex_dir.join("runtime").join("auth");
+    let lock_file = open_regular_file_at_fd(
+        auth_fd.as_raw_fd(),
+        &auth_label,
+        WEB_SESSION_KEY_LOCK_NAME,
+        true,
+        false,
+        true,
+        Some(0o600),
+    )?;
+    loop {
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err).context("acquiring web session key lock");
+    }
+    let _flock_guard = KeyFlockGuard(lock_file);
+
+    if let Some(existing) = read_existing_signing_key_at_fd(auth_fd.as_raw_fd())? {
+        return Ok(existing);
+    }
+
+    let key = random_bytes::<WEB_SESSION_KEY_BYTES>()?;
+    let tmp_name = format!(".web_session.key.tmp.{}", random_hex::<16>()?);
+    let c_tmp =
+        std::ffi::CString::new(tmp_name.as_bytes()).context("invalid temp key filename")?;
+    let raw_tmp = unsafe {
+        libc::openat(
+            auth_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_tmp < 0 {
+        return Err(std::io::Error::last_os_error()).context("creating temp web session key");
+    }
+    let mut tmp_file = unsafe { std::fs::File::from_raw_fd(raw_tmp) };
+    let mut tmp_guard = KeyTempAtGuard {
+        dir_fd: auth_fd.as_raw_fd(),
+        name: c_tmp,
+        active: true,
+    };
+
+    if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fchmod temp web session key");
+    }
+    tmp_file
+        .write_all(&key)
+        .context("writing temp web session key")?;
+    tmp_file
+        .sync_all()
+        .context("syncing temp web session key")?;
+    drop(tmp_file);
+
+    let c_target = std::ffi::CString::new(WEB_SESSION_KEY_FILE_NAME.as_bytes())
+        .context("invalid web session key filename")?;
+    let rc = unsafe {
+        libc::renameat(
+            auth_fd.as_raw_fd(),
+            tmp_guard.name.as_ptr(),
+            auth_fd.as_raw_fd(),
+            c_target.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("renaming {WEB_SESSION_KEY_FILE_NAME}"));
+    }
+    tmp_guard.disarm();
+    let _ = unsafe { libc::fsync(auth_fd.as_raw_fd()) };
+    Ok(key)
+}
+
+#[cfg(not(unix))]
+fn load_or_create_signing_key(alex_dir: &Path) -> Result<[u8; WEB_SESSION_KEY_BYTES]> {
+    ensure_dir_nofollow(alex_dir, None)?;
+    ensure_confined_dir(alex_dir, &["runtime", "auth"], Some(0o700))?;
+    let auth_dir = alex_dir.join("runtime").join("auth");
+    let target = auth_dir.join(WEB_SESSION_KEY_FILE_NAME);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() != WEB_SESSION_KEY_BYTES as u64
+            {
+                bail!("invalid {WEB_SESSION_KEY_FILE_NAME}");
+            }
+            let buf = std::fs::read(&target)
+                .with_context(|| format!("reading {WEB_SESSION_KEY_FILE_NAME}"))?;
+            if buf.len() != WEB_SESSION_KEY_BYTES {
+                bail!("invalid {WEB_SESSION_KEY_FILE_NAME} length");
+            }
+            let mut key = [0u8; WEB_SESSION_KEY_BYTES];
+            key.copy_from_slice(&buf);
+            if key.iter().all(|&b| b == 0) {
+                bail!("refusing all-zero {WEB_SESSION_KEY_FILE_NAME}");
+            }
+            return Ok(key);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stating {WEB_SESSION_KEY_FILE_NAME}")),
+    }
+    let key = random_bytes::<WEB_SESSION_KEY_BYTES>()?;
+    let tmp_path = auth_dir.join(format!(".web_session.key.tmp.{}", random_hex::<16>()?));
+    let mut tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .context("creating temp web session key")?;
+    if let Err(err) = tmp.write_all(&key).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).context("writing temp web session key");
+    }
+    drop(tmp);
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("renaming {WEB_SESSION_KEY_FILE_NAME}"));
+    }
+    Ok(key)
 }
 
 /// Extract a named cookie from an HTTP `Cookie` header value.
@@ -276,18 +724,42 @@ pub fn is_secure_request(host: Option<&str>, x_forwarded_proto: Option<&str>) ->
         .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    // The private Arca router uses a named loopback virtual host. Limit this
-    // to its exact authority. Origin matching still checks scheme, host and port.
-    if host.eq_ignore_ascii_case("alex.localhost:18088") {
+pub fn is_loopback_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest
+            .strip_prefix("::1]")
+            .is_some_and(|after| after.is_empty() || after.starts_with(':'));
+    }
+    if host == "::1" {
         return true;
     }
-    let bare = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or(host)
-    };
-    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+    let bare = host.split(':').next().unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare == "127.0.0.1"
+        || is_localhost_subdomain(bare)
+}
+
+fn is_localhost_subdomain(bare: &str) -> bool {
+    const SUFFIX: &str = ".localhost";
+    if bare.len() > 253 || bare.len() <= SUFFIX.len() || !bare.is_ascii() {
+        return false;
+    }
+    let (prefix, suffix) = bare.split_at(bare.len() - SUFFIX.len());
+    if !suffix.eq_ignore_ascii_case(SUFFIX) {
+        return false;
+    }
+    prefix.split('.').all(is_valid_dns_label)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0] != b'-'
+        && bytes[bytes.len() - 1] != b'-'
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
 /// Format an owner-bound `Set-Cookie` header for `alex_session`.
@@ -405,7 +877,7 @@ fn origin_matches_host(origin: &str, host: Option<&str>, is_secure: bool) -> boo
     orig_port == req_port && orig_host.eq_ignore_ascii_case(req_host_part)
 }
 
-fn parse_authority_host_port<'a>(authority: &'a str, scheme: &str) -> Option<(&'a str, u16)> {
+pub fn parse_authority_host_port<'a>(authority: &'a str, scheme: &str) -> Option<(&'a str, u16)> {
     let default_port = if scheme == "https" { 443 } else { 80 };
     if let Some(rest) = authority.strip_prefix('[') {
         let close = rest.find(']')?;
@@ -438,15 +910,8 @@ fn parse_decimal_port(raw: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -564,6 +1029,56 @@ fn read_index_html_confined(web_dir: &Path) -> SpaAssetOutcome {
     }
 }
 
+/// Open a prebuilt ESM vendor asset strictly confined inside `<web_dir>/vendor/`
+/// (served on `GET /_alex/vendor/*` with `O_NOFOLLOW` + `S_IFREG`, no SPA fallback).
+pub fn open_vendor_asset(web_dir: &Path, vendor_subpath: &str) -> SpaAssetOutcome {
+    let lower = vendor_subpath.to_ascii_lowercase();
+    if vendor_subpath.is_empty()
+        || vendor_subpath.contains('\0')
+        || vendor_subpath.contains('\\')
+        || vendor_subpath.contains("..")
+        || lower.contains("%00")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return SpaAssetOutcome::Forbidden;
+    }
+
+    let rel_str = vendor_subpath.trim_start_matches('/');
+    let mut segments: Vec<&str> = vec!["vendor"];
+    for seg in rel_str.split('/').filter(|s| !s.is_empty()) {
+        if seg.starts_with('.') || seg.contains('%') {
+            return SpaAssetOutcome::Forbidden;
+        }
+        let p = Path::new(seg);
+        if p.components().count() != 1
+            || !matches!(p.components().next(), Some(Component::Normal(_)))
+        {
+            return SpaAssetOutcome::Forbidden;
+        }
+        segments.push(seg);
+    }
+
+    if segments.len() <= 1 {
+        return SpaAssetOutcome::NotFound;
+    }
+
+    match read_confined_regular_file(web_dir, &segments) {
+        ConfinedRead::Ok(bytes) => {
+            let leaf = segments.last().copied().unwrap_or("");
+            let content_type = mime_for_filename(leaf);
+            SpaAssetOutcome::Serve(OpenedAsset {
+                bytes,
+                content_type,
+                cache_control: "public, max-age=31536000, immutable",
+            })
+        }
+        ConfinedRead::Forbidden => SpaAssetOutcome::Forbidden,
+        ConfinedRead::NotFound => SpaAssetOutcome::NotFound,
+    }
+}
+
 enum ConfinedRead {
     Ok(Vec<u8>),
     NotFound,
@@ -650,7 +1165,7 @@ fn read_confined_regular_file(web_dir: &Path, segments: &[&str]) -> ConfinedRead
         }
         let mut file = std::fs::File::from(owned);
         let mut buf = Vec::with_capacity((st.st_size as usize).min(64 * 1024));
-        let mut limited = file.by_ref().take(MAX_STATIC_ASSET_BYTES + 1);
+        let mut limited = std::io::Read::by_ref(&mut file).take(MAX_STATIC_ASSET_BYTES + 1);
         if limited.read_to_end(&mut buf).is_err() {
             return ConfinedRead::Forbidden;
         }
@@ -726,11 +1241,17 @@ mod tests {
     async fn session_store_mint_verify_revoke_and_csrf_same_origin_guards() {
         let store = OwnerSessionStore::new();
         let (tok, info) = store.create().await;
-        assert_eq!(tok.len(), 64);
+        assert!(tok.starts_with("v1."), "expected v1 signed cookie token");
+        assert_eq!(tok.split('.').count(), 3);
 
         let verified = store.verify(&tok).await.expect("valid session");
         assert_eq!(verified.csrf_token, info.csrf_token);
         assert!(store.verify("not-a-valid-token").await.is_none());
+        // Tampered signature / payload rejected.
+        let mut tampered = tok.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(store.verify(&tampered).await.is_none());
 
         assert_eq!(
             extract_cookie(&format!("foo=1; {SESSION_COOKIE_NAME}={tok}; bar=2"), SESSION_COOKIE_NAME),
@@ -790,7 +1311,8 @@ mod tests {
         assert!(!is_secure_request(local, Some("http")));
         assert!(is_secure_request(local, Some("https")));
         assert!(is_secure_request(Some("alex.localhost.example.org:18088"), None));
-        assert!(is_secure_request(Some("other.localhost:18088"), None));
+        // Dev accepts every RFC 6761 `*.localhost` name as loopback, so the Arca
+        // authority above needs no special case.
         assert!(check_same_origin(local, Some("http://alex.localhost:18088"), Some("same-origin"), None, None, false, false));
         assert!(!check_same_origin(local, Some("http://alex.localhost:18089"), None, None, None, false, false));
         assert!(is_secure_request(Some("alex.example.test"), Some("http")));
@@ -881,5 +1403,200 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_host_accepts_rfc6761_localhost_subdomains_strictly() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:7700",
+            "::1",
+            "[::1]",
+            "[::1]:7700",
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "alex-hands.localhost",
+            "alex-hands.localhost:18088",
+            "a.b.LocalHost:80",
+            "0.1.localhost",
+            &format!("{}.localhost", "a".repeat(63)),
+            // 253 total bytes: 63 + 1 + 63 + 1 + 63 + 1 + 51 + 10 = 253
+            &format!(
+                "{}.{}.{}.{}.localhost",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(51)
+            ),
+        ] {
+            assert!(is_loopback_host(ok), "expected loopback host to be accepted: {ok}");
+        }
+
+        for bad in [
+            "",
+            "localhost.evil.com",
+            ".localhost",
+            "-bad.localhost",
+            "bad-.localhost",
+            "a..localhost",
+            "foo.localhost.",
+            "127.0.0.2",
+            "a_b.localhost",
+            "café.localhost",
+            "[localhost]",
+            "[alex-hands.localhost]",
+            "[::1]evil",
+            "evil.localhost.com",
+            &format!("{}.localhost", "a".repeat(64)),
+            // 254 total bytes: 63 + 1 + 63 + 1 + 63 + 1 + 52 + 10 = 254
+            &format!(
+                "{}.{}.{}.{}.localhost",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(52)
+            ),
+        ] {
+            assert!(!is_loopback_host(bad), "expected host to be rejected: {bad}");
+        }
+
+        assert!(!is_secure_request(Some("alex-hands.localhost:18088"), None));
+        assert!(is_secure_request(
+            Some("alex-hands.localhost:18088"),
+            Some("https")
+        ));
+        assert!(!is_secure_request(
+            Some("alex-hands.localhost:18088"),
+            Some("http")
+        ));
+        assert!(is_secure_request(Some("foo.localhost."), None));
+        assert!(is_secure_request(Some("foo.localhost."), Some("http")));
+        assert!(is_secure_request(Some("localhost.evil.com"), Some("http")));
+
+        assert!(check_same_origin(
+            Some("alex-hands.localhost:18088"),
+            Some("http://alex-hands.localhost:18088"),
+            Some("same-origin"),
+            None,
+            None,
+            true,
+            false,
+        ));
+        assert!(!check_same_origin(
+            Some("alex-hands.localhost:18088"),
+            Some("https://alex-hands.localhost:18088"),
+            Some("same-origin"),
+            None,
+            None,
+            false,
+            false,
+        ));
+        assert!(!check_same_origin(
+            Some("alex-hands.localhost:18088"),
+            Some("http://alex-hands.localhost:7700"),
+            Some("same-origin"),
+            None,
+            None,
+            false,
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn persistent_signing_key_survives_restart_enforces_0600_and_fails_closed() {
+        let dir1 = std::env::temp_dir().join(format!("alex-websess-1-{}", uuid::Uuid::new_v4()));
+        let dir2 = std::env::temp_dir().join(format!("alex-websess-2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        let key_path = dir1
+            .join("runtime")
+            .join("auth")
+            .join(WEB_SESSION_KEY_FILE_NAME);
+
+        let store1 = OwnerSessionStore::open_in_alex_dir(&dir1).unwrap();
+        assert!(key_path.exists());
+        let key_bytes_1 = std::fs::read(&key_path).unwrap();
+        assert_eq!(key_bytes_1.len(), WEB_SESSION_KEY_BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on web_session.key, got {mode:04o}");
+            let auth_mode = std::fs::symlink_metadata(key_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(auth_mode, 0o700, "expected 0700 on runtime/auth, got {auth_mode:04o}");
+        }
+
+        let (tok, info1) = store1
+            .create_with_role(crate::flight_recorder::CallerRole::Owner, "Alice Owner")
+            .await;
+
+        // Fresh store pointing at the same alex_dir reuses key and validates pre-restart cookie.
+        let store2 = OwnerSessionStore::open_in_alex_dir(&dir1).unwrap();
+        let key_bytes_2 = std::fs::read(&key_path).unwrap();
+        assert_eq!(key_bytes_1, key_bytes_2);
+
+        let verified = store2
+            .verify(&tok)
+            .await
+            .expect("cookie minted before restart must remain valid");
+        assert_eq!(verified.session_digest, info1.session_digest);
+        assert_eq!(verified.csrf_token, info1.csrf_token);
+        assert_eq!(verified.role, crate::flight_recorder::CallerRole::Owner);
+        assert_eq!(verified.display_name, "Alice Owner");
+        assert!(store2.is_digest_active(&verified.session_digest).await);
+
+        // Store on a different alex_dir (different key) rejects the cookie.
+        let other_store = OwnerSessionStore::open_in_alex_dir(&dir2).unwrap();
+        assert!(other_store.verify(&tok).await.is_none());
+
+        // Revoking on store2 invalidates cookie immediately and broadcasts revocation.
+        let mut rev_rx = store2.subscribe_revocations();
+        assert!(store2.revoke(&tok).await);
+        assert_eq!(rev_rx.try_recv().unwrap(), verified.session_digest);
+        assert!(!store2.is_digest_active(&verified.session_digest).await);
+        assert!(store2.verify(&tok).await.is_none());
+        assert!(!store2.revoke(&tok).await);
+
+        // Corrupt key length fails closed without leaking key material.
+        std::fs::write(&key_path, b"short-secret-material").unwrap();
+        let err = OwnerSessionStore::open_in_alex_dir(&dir1)
+            .err()
+            .expect("expected corrupt key length error");
+        let err_msg = format!("{err:#}");
+        assert!(!err_msg.contains("short-secret-material"), "err={err_msg}");
+
+        // All-zero key fails closed.
+        std::fs::write(&key_path, [0u8; WEB_SESSION_KEY_BYTES]).unwrap();
+        assert!(OwnerSessionStore::open_in_alex_dir(&dir1).is_err());
+
+        // Symlinked key fails closed without following or overwriting target.
+        #[cfg(unix)]
+        {
+            let outside = dir2.join("outside.key");
+            std::fs::write(&outside, [0x42u8; WEB_SESSION_KEY_BYTES]).unwrap();
+            std::fs::remove_file(&key_path).unwrap();
+            std::os::unix::fs::symlink(&outside, &key_path).unwrap();
+            assert!(OwnerSessionStore::open_in_alex_dir(&dir1).is_err());
+            assert!(
+                std::fs::symlink_metadata(&key_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&outside).unwrap(), vec![0x42u8; WEB_SESSION_KEY_BYTES]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

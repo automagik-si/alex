@@ -15,12 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, ChatMessage, SamplingProfile, estimate_messages_tokens,
+    AlexLlmClient, AlexLlmConfig, ChatMessage, SamplingProfile, ThinkingLevel, TokenUsage,
+    TurnTiming, build_alex_http_client, estimate_messages_tokens,
 };
+use alex_agentd::reqwest;
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::utc_ms;
 use alex_tui::{TuiCommand, TuiConfig, TuiEvent, canonical_alex_models, run_tui};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
@@ -560,6 +563,942 @@ pub fn assemble_prompt_with_mentions(workspace: &Path, text: &str, mentions: &[S
     } else {
         format!("{}\n\n{text}", blocks.join("\n\n"))
     }
+}
+
+/// Options for launching `alex tui --attach <URL>` wired directly onto a live `alex-serve` canonical session.
+#[derive(Clone)]
+pub struct AttachedTuiOptions {
+    pub base_url: String,
+    /// Optional Owner bearer token (never logged or echoed).
+    pub token: Option<String>,
+    pub workspace: PathBuf,
+    pub model: String,
+    pub thinking: ThinkingLevel,
+    pub fast: bool,
+}
+
+impl std::fmt::Debug for AttachedTuiOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachedTuiOptions")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("workspace", &self.workspace)
+            .field("model", &self.model)
+            .field("thinking", &self.thinking)
+            .field("fast", &self.fast)
+            .finish()
+    }
+}
+
+/// Normalize a user-provided attach URL into a clean `http(s)://host[:port][base]` root.
+pub fn normalize_attach_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--attach URL cannot be empty");
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        bail!("--attach URL must start with http:// or https:// (got `{trimmed}`)");
+    }
+    let mut base = trimmed.trim_end_matches('/').to_string();
+    for suffix in ["/_alex/session/stream", "/_alex/session"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/').to_string();
+        }
+    }
+    let after_scheme = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .unwrap_or("");
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        bail!("--attach URL is missing a host (got `{trimmed}`)");
+    }
+    Ok(base)
+}
+
+/// One parsed Server-Sent Events (SSE) frame from `GET /_alex/session/stream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalSseFrame {
+    pub event: String,
+    pub data: String,
+    pub id: Option<String>,
+}
+
+/// Incremental UTF-8-safe SSE frame parser supporting arbitrary network chunk splits and multi-line `data:` blocks.
+#[derive(Debug, Default)]
+pub struct CanonicalSseParser {
+    pending_bytes: Vec<u8>,
+    event_name: Option<String>,
+    event_id: Option<String>,
+    data_lines: Vec<String>,
+}
+
+impl CanonicalSseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_chunk(&mut self, bytes: &[u8]) -> Vec<CanonicalSseFrame> {
+        self.pending_bytes.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(nl_pos) = self.pending_bytes.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.pending_bytes.drain(..=nl_pos).collect();
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+            }
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let line = String::from_utf8_lossy(&raw_line);
+            self.process_line(&line, &mut out);
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<CanonicalSseFrame> {
+        let mut out = Vec::new();
+        if !self.pending_bytes.is_empty() {
+            let mut raw_line = std::mem::take(&mut self.pending_bytes);
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            let line = String::from_utf8_lossy(&raw_line);
+            self.process_line(&line, &mut out);
+        }
+        if let Some(frame) = self.flush_frame() {
+            out.push(frame);
+        }
+        out
+    }
+
+    fn process_line(&mut self, line: &str, out: &mut Vec<CanonicalSseFrame>) {
+        if line.is_empty() {
+            if let Some(frame) = self.flush_frame() {
+                out.push(frame);
+            }
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, val) = match line.split_once(':') {
+            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => self.event_name = Some(val.trim().to_string()),
+            "data" => self.data_lines.push(val.to_string()),
+            "id" => self.event_id = Some(val.trim().to_string()),
+            _ => {}
+        }
+    }
+
+    fn flush_frame(&mut self) -> Option<CanonicalSseFrame> {
+        if self.data_lines.is_empty() && self.event_name.is_none() {
+            self.event_id = None;
+            return None;
+        }
+        let event = self
+            .event_name
+            .take()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "message".to_string());
+        let data = std::mem::take(&mut self.data_lines).join("\n");
+        let id = self.event_id.take();
+        Some(CanonicalSseFrame { event, data, id })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalMessageAck {
+    pub session_id: String,
+    pub turn_id: String,
+    pub response_id: String,
+}
+
+pub enum StreamOpenOutcome {
+    Connected(reqwest::Response),
+    Unauthorized(u16),
+}
+
+/// HTTP/SSE client for `alex-serve`'s canonical session endpoints (`/_alex/session/*`).
+#[derive(Clone)]
+pub struct AttachedClient {
+    base_url: String,
+    token: Option<String>,
+    stream_http: reqwest::Client,
+    rpc_http: reqwest::Client,
+}
+
+impl std::fmt::Debug for AttachedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachedClient")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl AttachedClient {
+    pub fn new(raw_base_url: &str, token: Option<String>) -> Result<Self> {
+        let base_url = normalize_attach_base_url(raw_base_url)?;
+        let token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let stream_http = build_alex_http_client(Duration::from_secs(10), Duration::from_secs(3600))
+            .context("building canonical SSE HTTP client")?;
+        let rpc_http = build_alex_http_client(Duration::from_secs(10), Duration::from_secs(30))
+            .context("building canonical RPC HTTP client")?;
+        Ok(Self {
+            base_url,
+            token,
+            stream_http,
+            rpc_http,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn stream_url(&self) -> String {
+        format!("{}/_alex/session/stream", self.base_url)
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(ref tok) = self.token {
+            req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"))
+        } else {
+            req
+        }
+    }
+
+    pub async fn open_stream(&self) -> Result<StreamOpenOutcome> {
+        let req = self
+            .stream_http
+            .get(self.stream_url())
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CACHE_CONTROL, "no-cache");
+        let resp = self
+            .apply_auth(req)
+            .send()
+            .await
+            .with_context(|| format!("connecting to {}", self.stream_url()))?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Ok(StreamOpenOutcome::Unauthorized(status.as_u16()));
+        }
+        if !status.is_success() {
+            bail!("canonical session stream failed with HTTP {}", status.as_u16());
+        }
+        Ok(StreamOpenOutcome::Connected(resp))
+    }
+
+    pub async fn send_message(
+        &self,
+        message: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+    ) -> Result<CanonicalMessageAck> {
+        let mut body = json!({
+            "message": message,
+            "source": "tui",
+        });
+        if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            body["model"] = Value::String(m.to_string());
+        }
+        if let Some(th) = thinking.map(str::trim).filter(|t| !t.is_empty()) {
+            body["thinking"] = Value::String(th.to_string());
+        }
+        let url = format!("{}/_alex/session/message", self.base_url);
+        let req = self
+            .rpc_http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+        let resp = self
+            .apply_auth(req)
+            .send()
+            .await
+            .with_context(|| format!("posting message to {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            bail!("unauthorized (HTTP {}) posting canonical session message", status.as_u16());
+        }
+        if !status.is_success() {
+            bail!("POST /_alex/session/message failed (HTTP {}): {}", status.as_u16(), text.trim());
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .with_context(|| "parsing POST /_alex/session/message JSON response")?;
+        Ok(CanonicalMessageAck {
+            session_id: parsed["session_id"].as_str().unwrap_or_default().to_string(),
+            turn_id: parsed["turn_id"].as_str().unwrap_or_default().to_string(),
+            response_id: parsed["response_id"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+
+    pub async fn stop_turn(&self) -> Result<bool> {
+        let url = format!("{}/_alex/session/stop", self.base_url);
+        let req = self
+            .rpc_http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let resp = self
+            .apply_auth(req)
+            .send()
+            .await
+            .with_context(|| format!("posting stop to {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("POST /_alex/session/stop failed (HTTP {})", status.as_u16());
+        }
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(parsed["stopped"].as_bool().unwrap_or(false))
+    }
+
+    pub async fn reset_session(&self) -> Result<Option<String>> {
+        let url = format!("{}/_alex/session/reset", self.base_url);
+        let req = self
+            .rpc_http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let resp = self
+            .apply_auth(req)
+            .send()
+            .await
+            .with_context(|| format!("posting reset to {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("POST /_alex/session/reset failed (HTTP {})", status.as_u16());
+        }
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(parsed["session"]["session_id"].as_str().map(str::to_string))
+    }
+}
+
+/// Deterministic translator converting canonical session SSE frames into `alex-tui` `TuiEvent`s.
+#[derive(Debug, Default)]
+pub struct CanonicalTuiBridge {
+    base_url: String,
+    session_id: Option<String>,
+    last_seq: u64,
+    replayed_snapshot: bool,
+    turn_counter: u64,
+    active_turn_id: Option<String>,
+    local_turn_ids: HashSet<String>,
+    pending_local_user_text: Option<String>,
+    pending_local_reset: bool,
+}
+
+impl CanonicalTuiBridge {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn note_local_submit_start(&mut self, text: &str) {
+        self.pending_local_user_text = Some(text.trim().to_string());
+    }
+
+    pub fn note_local_submit_ack(&mut self, turn_id: &str) {
+        if !turn_id.is_empty() {
+            self.local_turn_ids.insert(turn_id.to_string());
+        }
+    }
+
+    pub fn clear_pending_local_submit(&mut self) {
+        self.pending_local_user_text = None;
+    }
+
+    pub fn note_local_reset(&mut self) {
+        self.pending_local_reset = true;
+    }
+
+    /// Translate one canonical SSE frame into `(tui_events, should_exit_revoked)`.
+    pub fn apply_frame(&mut self, frame: &CanonicalSseFrame) -> (Vec<TuiEvent>, bool) {
+        let ev_name = frame.event.as_str();
+        if matches!(ev_name, "session.revoked" | "revoked") {
+            return (
+                vec![TuiEvent::SessionRevoked(
+                    "Canonical session revoked — disconnecting.".to_string(),
+                )],
+                true,
+            );
+        }
+
+        let Ok(parsed) = serde_json::from_str::<Value>(&frame.data) else {
+            return (Vec::new(), false);
+        };
+
+        if matches!(ev_name, "session.snapshot" | "snapshot") {
+            return (self.handle_snapshot(&parsed), false);
+        }
+
+        if let Some(seq) = parsed["seq"].as_u64() {
+            if seq > 0 && seq <= self.last_seq {
+                return (Vec::new(), false);
+            }
+            if seq > self.last_seq {
+                self.last_seq = seq;
+            }
+        }
+        let payload = parsed.get("payload").unwrap_or(&parsed);
+        let events = match ev_name {
+            "turn.user" | "user_message" => self.handle_turn_user(payload),
+            "turn.reasoning" | "reasoning_delta" => self.handle_reasoning_delta(payload),
+            "turn.delta" | "delta" => self.handle_content_delta(payload),
+            "turn.tool_started" | "tool_started" => self.handle_tool_started(payload),
+            "turn.tool_finished" | "tool_finished" => self.handle_tool_finished(payload),
+            "turn.child_started" | "child_started" => self.handle_child_started(payload),
+            "turn.child_tool_started" | "child_tool_started" => self.handle_child_tool_started(payload),
+            "turn.child_tool_finished" | "child_tool_finished" => self.handle_child_tool_finished(payload),
+            "turn.child_finished" | "child_finished" => self.handle_child_finished(payload),
+            "turn.done" | "turn_finished" => self.handle_turn_done(payload),
+            "turn.stopped" => self.handle_turn_stopped(),
+            "session.reset" | "reset" => self.handle_reset(payload),
+            _ => Vec::new(),
+        };
+        (events, false)
+    }
+
+    fn handle_snapshot(&mut self, snap: &Value) -> Vec<TuiEvent> {
+        let mut out = Vec::new();
+        let sid = snap["session_id"].as_str().unwrap_or("canonical").to_string();
+        let seq = snap["seq"].as_u64().unwrap_or(0);
+        let session_changed = self.session_id.as_deref() != Some(sid.as_str());
+        self.session_id = Some(sid.clone());
+        self.last_seq = seq;
+
+        if self.replayed_snapshot && !session_changed {
+            return out;
+        }
+        self.replayed_snapshot = true;
+        self.active_turn_id = None;
+
+        if session_changed && self.turn_counter > 0 {
+            out.push(TuiEvent::SessionReset { notice: None });
+        }
+
+        out.push(TuiEvent::SystemNotice(format!(
+            "Attached to canonical session `{sid}` ({})",
+            self.base_url
+        )));
+
+        if let Some(turns) = snap["turns"].as_array() {
+            for turn in turns {
+                let role = turn["role"].as_str().unwrap_or("");
+                let status = turn["status"].as_str().unwrap_or("done");
+                let text = turn["text"].as_str().unwrap_or("");
+                let turn_id = turn["turn_id"].as_str().unwrap_or("");
+                if role == "user" {
+                    let source = turn["source"].as_str().map(str::to_string);
+                    out.push(TuiEvent::RemoteUserMessage {
+                        source,
+                        text: text.to_string(),
+                    });
+                } else if role == "alex" {
+                    if status == "streaming" {
+                        self.turn_counter += 1;
+                        self.active_turn_id = Some(turn_id.to_string());
+                        out.push(TuiEvent::TurnStart {
+                            agent: "orchestrator".into(),
+                            turn: self.turn_counter,
+                        });
+                        if let Some(rc) = turn["reasoning"].as_str().filter(|s| !s.is_empty()) {
+                            out.push(TuiEvent::ReasoningDelta {
+                                agent: "orchestrator".into(),
+                                turn: self.turn_counter,
+                                delta: rc.to_string(),
+                            });
+                        }
+                        if let Some(tcs) = turn["tool_calls"].as_array() {
+                            for tc in tcs {
+                                if tc["status"].as_str() == Some("running") {
+                                    let name = tc["name"].as_str().unwrap_or("tool").to_string();
+                                    let summary = format_tool_summary(&name, tc["args_summary"].as_str().unwrap_or(""));
+                                    out.push(TuiEvent::ToolStart {
+                                        agent: "orchestrator".into(),
+                                        turn: self.turn_counter,
+                                        name,
+                                        summary,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(children) = turn["children"].as_array() {
+                            for ch in children {
+                                if ch["status"].as_str() == Some("working") {
+                                    let cid = ch["child_id"].as_str().unwrap_or("child").to_string();
+                                    let label = ch["label"].as_str().unwrap_or(&cid).to_string();
+                                    out.push(TuiEvent::SubagentStart { id: cid, role: label });
+                                }
+                            }
+                        }
+                        if !text.is_empty() {
+                            out.push(TuiEvent::ContentDelta {
+                                agent: "orchestrator".into(),
+                                turn: self.turn_counter,
+                                delta: text.to_string(),
+                            });
+                        }
+                    } else {
+                        out.push(TuiEvent::HistoryAssistant {
+                            text: text.to_string(),
+                            status: (status != "done").then(|| status.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn handle_turn_user(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let mut out = Vec::new();
+        let turn_id = payload["turn_id"].as_str().unwrap_or("").to_string();
+        let user_turn = payload.get("user_turn").unwrap_or(payload);
+        let text = user_turn["text"]
+            .as_str()
+            .or_else(|| payload["text"].as_str())
+            .unwrap_or("");
+        let source = user_turn["source"]
+            .as_str()
+            .or_else(|| payload["source"].as_str())
+            .map(str::to_string);
+
+        let is_local_echo = (!turn_id.is_empty() && self.local_turn_ids.remove(&turn_id))
+            || self
+                .pending_local_user_text
+                .as_deref()
+                .is_some_and(|pending| pending == text.trim() && source.as_deref() == Some("tui"));
+        if is_local_echo {
+            self.pending_local_user_text = None;
+        } else if !text.trim().is_empty() {
+            out.push(TuiEvent::RemoteUserMessage {
+                source,
+                text: text.to_string(),
+            });
+        }
+
+        self.turn_counter += 1;
+        self.active_turn_id = (!turn_id.is_empty()).then_some(turn_id);
+        out.push(TuiEvent::TurnStart {
+            agent: "orchestrator".into(),
+            turn: self.turn_counter,
+        });
+        out
+    }
+
+    fn handle_reasoning_delta(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let delta = payload["delta"].as_str().unwrap_or("");
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        vec![TuiEvent::ReasoningDelta {
+            agent: "orchestrator".into(),
+            turn: self.turn_counter.max(1),
+            delta: delta.to_string(),
+        }]
+    }
+
+    fn handle_content_delta(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let delta = payload["delta"].as_str().unwrap_or("");
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        vec![TuiEvent::ContentDelta {
+            agent: "orchestrator".into(),
+            turn: self.turn_counter.max(1),
+            delta: delta.to_string(),
+        }]
+    }
+
+    fn handle_tool_started(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let tool = payload.get("tool").unwrap_or(payload);
+        let name = tool["name"].as_str().unwrap_or("tool").to_string();
+        let args = tool["args_summary"]
+            .as_str()
+            .or_else(|| tool["args_preview"].as_str())
+            .unwrap_or("");
+        vec![TuiEvent::ToolStart {
+            agent: "orchestrator".into(),
+            turn: self.turn_counter.max(1),
+            summary: format_tool_summary(&name, args),
+            name,
+        }]
+    }
+
+    fn handle_tool_finished(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let tool = payload.get("tool").unwrap_or(payload);
+        let name = tool["name"].as_str().unwrap_or("tool").to_string();
+        let ok = tool["ok"]
+            .as_bool()
+            .unwrap_or_else(|| tool["status"].as_str() != Some("error"));
+        let elapsed_ms = tool["duration_ms"].as_u64().unwrap_or(0);
+        let output_preview = tool["output_preview"].as_str().unwrap_or("");
+        vec![TuiEvent::ToolEnd {
+            agent: "orchestrator".into(),
+            turn: self.turn_counter.max(1),
+            name,
+            elapsed_ms,
+            ok,
+            output_bytes: output_preview.len(),
+            diff: None,
+            png_summary: None,
+            error: (!ok && !output_preview.is_empty()).then(|| output_preview.to_string()),
+        }]
+    }
+
+    fn handle_child_started(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let child = payload.get("child").unwrap_or(payload);
+        let id = payload["child_id"]
+            .as_str()
+            .or_else(|| child["child_id"].as_str())
+            .unwrap_or("subagent")
+            .to_string();
+        let role = payload["label"]
+            .as_str()
+            .or_else(|| child["label"].as_str())
+            .unwrap_or(&id)
+            .to_string();
+        vec![TuiEvent::SubagentStart { id, role }]
+    }
+
+    fn handle_child_tool_started(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let agent = payload["child_id"].as_str().unwrap_or("subagent").to_string();
+        let name = payload["tool"]
+            .as_str()
+            .or_else(|| payload["call"]["name"].as_str())
+            .unwrap_or("tool")
+            .to_string();
+        let args = payload["args_preview"]
+            .as_str()
+            .or_else(|| payload["call"]["args_summary"].as_str())
+            .unwrap_or("");
+        vec![TuiEvent::ToolStart {
+            agent,
+            turn: self.turn_counter.max(1),
+            summary: format_tool_summary(&name, args),
+            name,
+        }]
+    }
+
+    fn handle_child_tool_finished(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let agent = payload["child_id"].as_str().unwrap_or("subagent").to_string();
+        let name = payload["tool"]
+            .as_str()
+            .or_else(|| payload["call"]["name"].as_str())
+            .unwrap_or("tool")
+            .to_string();
+        let ok = payload["ok"].as_bool().unwrap_or(true);
+        let elapsed_ms = payload["duration_ms"].as_u64().unwrap_or(0);
+        let preview = payload["output_preview"].as_str().unwrap_or("");
+        vec![TuiEvent::ToolEnd {
+            agent,
+            turn: self.turn_counter.max(1),
+            name,
+            elapsed_ms,
+            ok,
+            output_bytes: preview.len(),
+            diff: None,
+            png_summary: None,
+            error: (!ok && !preview.is_empty()).then(|| preview.to_string()),
+        }]
+    }
+
+    fn handle_child_finished(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        let child = payload.get("child").unwrap_or(payload);
+        let id = payload["child_id"]
+            .as_str()
+            .or_else(|| child["child_id"].as_str())
+            .unwrap_or("subagent")
+            .to_string();
+        let ok = payload["ok"]
+            .as_bool()
+            .unwrap_or_else(|| child["status"].as_str() != Some("error"));
+        let elapsed_ms = payload["duration_ms"]
+            .as_u64()
+            .or_else(|| child["duration_ms"].as_u64())
+            .unwrap_or(0);
+        vec![TuiEvent::SubagentEnd {
+            id,
+            ok,
+            turns: 1,
+            elapsed_ms,
+            usage: TokenUsage::default(),
+        }]
+    }
+
+    fn handle_turn_done(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        self.active_turn_id = None;
+        let turn_obj = payload.get("turn").unwrap_or(payload);
+        let status = turn_obj["status"].as_str().unwrap_or("done");
+        let err = turn_obj["error"].as_str().map(str::to_string);
+        let mut out = vec![TuiEvent::TurnEnd {
+            agent: "orchestrator".into(),
+            turn: self.turn_counter.max(1),
+            elapsed_ms: 0,
+            usage: TokenUsage::default(),
+            timing: TurnTiming::default(),
+            tool_count: turn_obj["tool_calls"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0),
+            finish_reason: Some(status.to_string()),
+        }];
+        if status == "error"
+            && let Some(msg) = err
+        {
+            out.push(TuiEvent::RunError(msg));
+        } else {
+            out.push(TuiEvent::RunComplete {
+                turns: self.turn_counter.max(1),
+                wall_ms: 0,
+            });
+        }
+        out
+    }
+
+    fn handle_turn_stopped(&mut self) -> Vec<TuiEvent> {
+        self.active_turn_id = None;
+        vec![TuiEvent::RunCancelled]
+    }
+
+    fn handle_reset(&mut self, payload: &Value) -> Vec<TuiEvent> {
+        self.active_turn_id = None;
+        self.local_turn_ids.clear();
+        self.pending_local_user_text = None;
+        if let Some(new_sid) = payload["session_id"].as_str() {
+            self.session_id = Some(new_sid.to_string());
+        }
+        let notice = if self.pending_local_reset {
+            self.pending_local_reset = false;
+            None
+        } else {
+            Some("Canonical session reset from another surface (/new).".to_string())
+        };
+        vec![TuiEvent::SessionReset { notice }]
+    }
+}
+
+fn format_tool_summary(name: &str, args: &str) -> String {
+    let clean = args.trim();
+    if clean.is_empty() {
+        name.to_string()
+    } else {
+        let short: String = clean.chars().take(72).collect();
+        if clean.chars().count() > 72 {
+            format!("{name}({short}…)")
+        } else {
+            format!("{name}({short})")
+        }
+    }
+}
+
+/// Launch `alex tui --attach <URL>` wired directly onto a live `alex-serve` canonical session.
+pub async fn launch_attached_tui(opts: AttachedTuiOptions) -> Result<()> {
+    let client = AttachedClient::new(&opts.base_url, opts.token.clone())?;
+    let mut tui_cfg = TuiConfig::with_defaults(
+        opts.workspace.clone(),
+        opts.model.clone(),
+        opts.thinking,
+        client.base_url().to_string(),
+    );
+    tui_cfg.fast = opts.fast;
+    tui_cfg.tools_enabled = true;
+    tui_cfg.subagents_enabled = true;
+    tui_cfg.session_log_path = None;
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<TuiCommand>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<TuiEvent>();
+
+    let backend_handle = tokio::spawn(run_attached_tui_backend(client, opts, cmd_rx, ev_tx));
+    let ui_res = run_tui(tui_cfg, cmd_tx, ev_rx).await;
+    backend_handle.abort();
+    let _ = backend_handle.await;
+    ui_res
+}
+
+/// Pure async command + SSE loop for attached canonical session TUI (testable without a TTY).
+pub async fn run_attached_tui_backend(
+    client: AttachedClient,
+    mut opts: AttachedTuiOptions,
+    mut cmd_rx: mpsc::UnboundedReceiver<TuiCommand>,
+    ev_tx: mpsc::UnboundedSender<TuiEvent>,
+) {
+    let bridge = Arc::new(Mutex::new(CanonicalTuiBridge::new(client.base_url())));
+    let sse_client = client.clone();
+    let sse_bridge = Arc::clone(&bridge);
+    let sse_tx = ev_tx.clone();
+
+    let sse_task = tokio::spawn(async move {
+        let mut backoff_ms: u64 = 250;
+        let mut notified_reconnect = false;
+        loop {
+            match sse_client.open_stream().await {
+                Ok(StreamOpenOutcome::Unauthorized(code)) => {
+                    let _ = sse_tx.send(TuiEvent::SessionRevoked(format!(
+                        "Canonical session rejected (HTTP {code}) — check --attach-token."
+                    )));
+                    break;
+                }
+                Ok(StreamOpenOutcome::Connected(mut resp)) => {
+                    backoff_ms = 250;
+                    if notified_reconnect {
+                        let _ = sse_tx.send(TuiEvent::SystemNotice(
+                            "Reconnected to canonical session.".to_string(),
+                        ));
+                        notified_reconnect = false;
+                    }
+                    let mut parser = CanonicalSseParser::new();
+                    let mut revoked = false;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                for frame in parser.push_chunk(&chunk) {
+                                    let (events, exit_now) = sse_bridge
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .apply_frame(&frame);
+                                    for ev in events {
+                                        if sse_tx.send(ev).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    if exit_now {
+                                        revoked = true;
+                                        break;
+                                    }
+                                }
+                                if revoked {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                for frame in parser.finish() {
+                                    let (events, exit_now) = sse_bridge
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .apply_frame(&frame);
+                                    for ev in events {
+                                        if sse_tx.send(ev).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    if exit_now {
+                                        revoked = true;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if revoked {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if !notified_reconnect {
+                        let _ = sse_tx.send(TuiEvent::SystemNotice(format!(
+                            "Canonical stream disconnected ({err}); reconnecting…"
+                        )));
+                        notified_reconnect = true;
+                    }
+                }
+            }
+            if !notified_reconnect {
+                let _ = sse_tx.send(TuiEvent::SystemNotice(
+                    "Canonical stream interrupted; reconnecting…".to_string(),
+                ));
+                notified_reconnect = true;
+            }
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(3000);
+        }
+    });
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            TuiCommand::Submit { text, file_mentions } => {
+                let prompt = assemble_prompt_with_mentions(&opts.workspace, &text, &file_mentions);
+                bridge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_local_submit_start(&prompt);
+                let model = opts.model.clone();
+                let thinking = opts.thinking.as_str().to_string();
+                let res = client
+                    .send_message(&prompt, Some(&model), Some(&thinking))
+                    .await;
+                match res {
+                    Ok(ack) => {
+                        bridge
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .note_local_submit_ack(&ack.turn_id);
+                    }
+                    Err(err) => {
+                        bridge
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_pending_local_submit();
+                        let _ = ev_tx.send(TuiEvent::RunError(format!("{err:#}")));
+                    }
+                }
+            }
+            TuiCommand::Cancel => {
+                if let Err(err) = client.stop_turn().await {
+                    let _ = ev_tx.send(TuiEvent::SystemNotice(format!(
+                        "Failed to stop canonical turn: {err:#}"
+                    )));
+                }
+            }
+            TuiCommand::Clear => {
+                bridge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_local_reset();
+                if let Err(err) = client.reset_session().await {
+                    let _ = ev_tx.send(TuiEvent::RunError(format!(
+                        "Failed to reset canonical session: {err:#}"
+                    )));
+                }
+            }
+            TuiCommand::SetModel(m) => {
+                opts.model = m;
+            }
+            TuiCommand::SetThinking(t) => {
+                opts.thinking = t;
+            }
+            TuiCommand::SetFast(f) => {
+                opts.fast = f;
+            }
+            TuiCommand::Compact => {
+                let _ = ev_tx.send(TuiEvent::SystemNotice(
+                    "Context compaction is managed automatically by the attached canonical server."
+                        .to_string(),
+                ));
+            }
+            TuiCommand::SetTools(_) => {
+                let _ = ev_tx.send(TuiEvent::SystemNotice(
+                    "Tool policy is managed by the attached canonical server.".to_string(),
+                ));
+            }
+            // Only the personal bridge TUI emits this; the SSE stream keeps attach mode current.
+            TuiCommand::RefreshPersonal => {}
+        }
+    }
+
+    sse_task.abort();
+    let _ = sse_task.await;
 }
 
 #[cfg(test)]
@@ -1261,5 +2200,306 @@ mod tests {
         orphan_tool.push(ChatMessage::user_text("next"));
         assert_valid_openai_wire_messages(&to_wire(&orphan_tool));
         assert_eq!(orphan_tool.len(), 4);
+    }
+
+    #[test]
+    fn normalize_attach_base_url_handles_variants_and_rejects_invalid() {
+        assert_eq!(
+            normalize_attach_base_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_attach_base_url("https://alex-hands.localhost:18088/_alex/session/stream").unwrap(),
+            "https://alex-hands.localhost:18088"
+        );
+        assert_eq!(
+            normalize_attach_base_url("  http://localhost:8080/_alex/session/  ").unwrap(),
+            "http://localhost:8080"
+        );
+        assert!(normalize_attach_base_url("").is_err());
+        assert!(normalize_attach_base_url("ws://localhost:8080").is_err());
+        assert!(normalize_attach_base_url("http://").is_err());
+    }
+
+    #[test]
+    fn canonical_sse_parser_handles_chunked_multiline_frames_and_keepalives() {
+        let mut parser = CanonicalSseParser::new();
+        let raw = concat!(
+            ": keepalive\r\n\r\n",
+            "event: session.snapshot\r\n",
+            "id: 0\r\n",
+            "data: {\"session_id\":\"canon-1\",\r\n",
+            "data: \"turns\":[]}\r\n\r\n",
+            "event: turn.delta\n",
+            "data: {\"seq\":1,\"payload\":{\"delta\":\"olá 🚀\"}}\n\n",
+            "event: turn.tool_started\n",
+            "data: {\"seq\":2,\"payload\":{\"tool\":{\"name\":\"read\",\"args_summary\":\"README.md\"}}}\n\n",
+            "event: turn.child_started\n",
+            "data: {\"seq\":3,\"payload\":{\"child_id\":\"m1\",\"label\":\"Audit\"}}\n\n",
+            "event: session.reset\n",
+            "data: {\"seq\":4,\"payload\":{\"session_id\":\"canon-2\"}}\n\n",
+        );
+        // Feed 3 bytes at a time to slice right through multi-byte UTF-8 and CRLF pairs!
+        let mut frames = Vec::new();
+        for chunk in raw.as_bytes().chunks(3) {
+            frames.extend(parser.push_chunk(chunk));
+        }
+        frames.extend(parser.finish());
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[0].event, "session.snapshot");
+        assert_eq!(frames[0].id.as_deref(), Some("0"));
+        assert_eq!(frames[0].data, "{\"session_id\":\"canon-1\",\n\"turns\":[]}");
+        assert_eq!(frames[1].event, "turn.delta");
+        assert!(frames[1].data.contains("olá 🚀"));
+        assert_eq!(frames[2].event, "turn.tool_started");
+        assert_eq!(frames[3].event, "turn.child_started");
+        assert_eq!(frames[4].event, "session.reset");
+    }
+
+    #[test]
+    fn canonical_tui_bridge_replays_snapshot_dedups_local_submit_and_translates_live_events() {
+        let mut bridge = CanonicalTuiBridge::new("http://127.0.0.1:8080");
+
+        let snap_frame = CanonicalSseFrame {
+            event: "session.snapshot".into(),
+            id: None,
+            data: json!({
+                "session_id": "canon-abc",
+                "seq": 10,
+                "busy": false,
+                "turns": [
+                    { "role": "user", "text": "hi from web", "source": "web", "status": "done", "turn_id": "t0" },
+                    { "role": "alex", "text": "hello back", "status": "done", "turn_id": "t0" }
+                ]
+            })
+            .to_string(),
+        };
+        let (evs, exit) = bridge.apply_frame(&snap_frame);
+        assert!(!exit);
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::SystemNotice(m) if m.contains("canon-abc"))));
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::RemoteUserMessage { source: Some(s), text } if s == "web" && text == "hi from web")));
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::HistoryAssistant { text, .. } if text == "hello back")));
+
+        // Local TUI submission deduplicates user echo, while still firing TurnStart.
+        bridge.note_local_submit_start("run tests");
+        bridge.note_local_submit_ack("t1");
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.user".into(),
+            id: None,
+            data: json!({
+                "seq": 11,
+                "payload": {
+                    "turn_id": "t1",
+                    "user_turn": { "text": "run tests", "source": "tui" }
+                }
+            })
+            .to_string(),
+        });
+        assert!(!evs.iter().any(|e| matches!(e, TuiEvent::RemoteUserMessage { .. })));
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::TurnStart { .. })));
+
+        // Tool + Child + Reasoning + Delta + Done events.
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.tool_started".into(),
+            id: None,
+            data: json!({"seq": 12, "payload": {"tool": {"name": "read", "args_summary": "Cargo.toml"}}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::ToolStart { name, .. } if name == "read")));
+
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.tool_finished".into(),
+            id: None,
+            data: json!({"seq": 13, "payload": {"tool": {"name": "read", "ok": true, "duration_ms": 14, "output_preview": "ok"}}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::ToolEnd { name, ok: true, elapsed_ms: 14, .. } if name == "read")));
+
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.child_started".into(),
+            id: None,
+            data: json!({"seq": 14, "payload": {"child_id": "m1", "label": "Audit Meeseeks"}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::SubagentStart { id, role } if id == "m1" && role == "Audit Meeseeks")));
+
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.child_finished".into(),
+            id: None,
+            data: json!({"seq": 15, "payload": {"child_id": "m1", "ok": true, "duration_ms": 42}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::SubagentEnd { id, ok: true, elapsed_ms: 42, .. } if id == "m1")));
+
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.reasoning".into(),
+            id: None,
+            data: json!({"seq": 16, "payload": {"delta": "thinking..."}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::ReasoningDelta { delta, .. } if delta == "thinking...")));
+
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.delta".into(),
+            id: None,
+            data: json!({"seq": 17, "payload": {"delta": "All green!"}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::ContentDelta { delta, .. } if delta == "All green!")));
+
+        let (evs, _) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "turn.done".into(),
+            id: None,
+            data: json!({"seq": 18, "payload": {"turn": {"status": "done", "tool_calls": []}}}).to_string(),
+        });
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::TurnEnd { .. })));
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::RunComplete { .. })));
+
+        // Reset + Revocation
+        let (evs, exit) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "session.reset".into(),
+            id: None,
+            data: json!({"seq": 19, "payload": {"session_id": "canon-new"}}).to_string(),
+        });
+        assert!(!exit);
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::SessionReset { notice: Some(_) })));
+
+        let (evs, exit) = bridge.apply_frame(&CanonicalSseFrame {
+            event: "session.revoked".into(),
+            id: None,
+            data: "{\"reason\":\"session_revoked\"}".into(),
+        });
+        assert!(exit);
+        assert!(evs.iter().any(|e| matches!(e, TuiEvent::SessionRevoked(_))));
+    }
+
+    #[tokio::test]
+    async fn attached_client_roundtrip_auth_stream_message_stop_reset_and_401() {
+        alex_agentd::alex_llm::install_pq_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_token = "owner-secret-xyz".to_string();
+        let token_srv = expected_token.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let tok = token_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let authorized = req
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case(&format!("authorization: bearer {tok}")));
+                    if !authorized {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"error\":\"unauthorized\"}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first_line.starts_with("GET /_alex/session/stream ") {
+                        let sse = concat!(
+                            "event: session.snapshot\n",
+                            "data: {\"session_id\":\"canon-mock\",\"seq\":0,\"busy\":false,\"turns\":[]}\n\n",
+                            "event: turn.user\n",
+                            "data: {\"seq\":1,\"payload\":{\"turn_id\":\"t-remote\",\"user_turn\":{\"text\":\"hello from web\",\"source\":\"web\"}}}\n\n",
+                            "event: turn.delta\n",
+                            "data: {\"seq\":2,\"payload\":{\"delta\":\"hi!\"}}\n\n",
+                            "event: turn.done\n",
+                            "data: {\"seq\":3,\"payload\":{\"turn\":{\"status\":\"done\",\"tool_calls\":[]}}}\n\n",
+                            "event: session.revoked\n",
+                            "data: {\"reason\":\"test_done\"}\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /_alex/session/message ") {
+                        let body = "{\"ok\":true,\"session_id\":\"canon-mock\",\"turn_id\":\"t-1\",\"response_id\":\"r-1\"}";
+                        let resp = format!(
+                            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /_alex/session/stop ") {
+                        let body = "{\"ok\":true,\"stopped\":true}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /_alex/session/reset ") {
+                        let body = "{\"ok\":true,\"session\":{\"session_id\":\"canon-fresh\"}}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/");
+        // Verify Debug NEVER leaks the bearer token!
+        let client = AttachedClient::new(&url, Some(expected_token.clone())).unwrap();
+        let dbg_str = format!("{client:?}");
+        assert!(!dbg_str.contains(&expected_token), "Debug output must redact token: {dbg_str}");
+
+        // Bad token -> Unauthorized(401).
+        let bad_client = AttachedClient::new(&url, Some("wrong".into())).unwrap();
+        assert!(matches!(
+            bad_client.open_stream().await.unwrap(),
+            StreamOpenOutcome::Unauthorized(401)
+        ));
+
+        // Good token -> message / stop / reset round-trips.
+        let ack = client
+            .send_message("hello from tui", Some("alex"), Some("high"))
+            .await
+            .unwrap();
+        assert_eq!(ack.session_id, "canon-mock");
+        assert_eq!(ack.turn_id, "t-1");
+        assert_eq!(ack.response_id, "r-1");
+        assert!(client.stop_turn().await.unwrap());
+        assert_eq!(
+            client.reset_session().await.unwrap().as_deref(),
+            Some("canon-fresh")
+        );
+
+        // Full backend SSE stream -> TuiEvent translation + graceful exit on session.revoked.
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let opts = AttachedTuiOptions {
+            base_url: url,
+            token: Some(expected_token),
+            workspace: std::env::temp_dir(),
+            model: "alex".into(),
+            thinking: ThinkingLevel::High,
+            fast: false,
+        };
+        let backend = tokio::spawn(run_attached_tui_backend(client, opts, cmd_rx, ev_tx));
+
+        let mut saw_remote_user = false;
+        let mut saw_delta = false;
+        let mut saw_revoked = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_revoked {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, ev_rx.recv()).await.unwrap().unwrap();
+            match ev {
+                TuiEvent::RemoteUserMessage { source, text } if source.as_deref() == Some("web") && text == "hello from web" => {
+                    saw_remote_user = true;
+                }
+                TuiEvent::ContentDelta { delta, .. } if delta == "hi!" => saw_delta = true,
+                TuiEvent::SessionRevoked(_) => saw_revoked = true,
+                _ => {}
+            }
+        }
+        assert!(saw_remote_user);
+        assert!(saw_delta);
+        assert!(saw_revoked);
+
+        drop(cmd_tx);
+        let _ = backend.await;
+        server.abort();
     }
 }

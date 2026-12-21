@@ -57,7 +57,7 @@ export function subscribeExtractEvents(handlers: ExtractSubscriptionHandlers): (
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
     return () => {};
   }
-  const es = new EventSource('/_alex/connect/extract/events');
+  const es = new EventSource('/_alex/connect/extract/events', { withCredentials: true });
 
   es.addEventListener('snapshot', (ev) => {
     try {

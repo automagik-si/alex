@@ -25,6 +25,7 @@ import { useAlex } from './flow/useAlex';
 import { ConnectContext, useConnect } from './flow/useConnect';
 import { useInlineVoice } from './flow/useInlineVoice';
 import { createAlexRegistry } from './jsonRender/registry';
+import { fetchCardsSnapshot, resetCardsStore } from './lib/cardsApi';
 import {
   applyIdentityToDocument,
   fetchAuthSession,
@@ -37,10 +38,16 @@ import {
 } from './lib/identityApi';
 import { fetchOntologyState } from './lib/ontologyApi';
 import { createPersonalStateCoordinator, type PersonalAuthState } from './lib/personalState';
-import { useRuntime } from './lib/runtime';
+import { isModelId, useRuntime } from './lib/runtime';
+import {
+  startSettingsLiveSync,
+  updateSettingLive,
+  useSettingsStore,
+} from './lib/settingsRuntime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
 import type { Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
+import { buildTrainerSystemContext } from './lib/trainerPurpose';
 import {
   applyDirectConversationUpdate,
   applyDirectMessageAdded,
@@ -205,7 +212,6 @@ export function App() {
   const runtime = useRuntime();
   const connect = useConnect();
   const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
-  const alex = useAlex(runtime, connect, identitySnap?.soul);
   const [route, setRoute] = useState<RouteState>(parseRouteFromLocation);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [streamOpen, setStreamOpen] = useState(initialStream);
@@ -222,6 +228,7 @@ export function App() {
   const [csrfToken, setCsrfToken] = useState<string | undefined>(undefined);
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
   const [identityOpen, setIdentityOpen] = useState(false);
+  const [identityModalBeat, setIdentityModalBeat] = useState<1 | 2 | 3>(1);
   const [jobsOpen, setJobsOpen] = useState(false);
   const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
@@ -277,14 +284,64 @@ export function App() {
   // (no JSON stream button/shortcut, no Jobs drawer/SSE, no Studio rooms).
   const allowTechnicalChrome = Boolean(authMe && (allowDiagnose || allowTrainingXray));
 
+  const openAdvancedIdentityModal = useCallback((beat: 1 | 2 | 3 = 1) => {
+    setIdentityModalBeat(beat);
+    setIdentityOpen(true);
+  }, []);
+
+  const identityBridge = useMemo(
+    () => ({
+      snapshot: identitySnap,
+      authReady: authState === 'ready',
+      csrfToken,
+      allowOwnerIdentity,
+      onPreviewIdentity: setPreviewIdentity,
+      onCommitted: (snap: IdentitySnapshot) => {
+        setIdentitySnap(snap);
+        setPreviewIdentity(null);
+      },
+      onJobQueued: () => {
+        if (allowTechnicalChrome) {
+          void personalCoord.refreshJobs();
+        }
+      },
+      onOpenAdvancedEditor: (beat?: 1 | 2 | 3) => {
+        openAdvancedIdentityModal(beat ?? 1);
+      },
+    }),
+    [identitySnap, authState, csrfToken, allowOwnerIdentity, allowTechnicalChrome, personalCoord, openAdvancedIdentityModal],
+  );
+
+  const alex = useAlex(runtime, connect, identitySnap?.soul, identityBridge);
+  const settingsStore = useSettingsStore();
+
   useEffect(() => {
-    if (authState !== 'ready' || !allowTechnicalChrome) return;
-    return subscribeJobEvents({
-      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
-      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
-      onStatus: setSseConnected,
-    });
-  }, [authState, allowTechnicalChrome, personalCoord]);
+    if (authState !== 'ready') return;
+    return startSettingsLiveSync();
+  }, [authState]);
+
+  // Keep reactive runtime state synced from the Dynamic Settings Ontology SSE stream.
+  useEffect(() => {
+    const d = settingsStore.derived;
+    setTheme(d.theme);
+    if (allowTechnicalChrome) {
+      setStreamOpen(d.streamOpen);
+    }
+    if (allowTrainingXray) {
+      setTrainingXrayOn(d.trainingXray);
+    }
+    if (isModelId(d.model) && d.model !== alex.model) {
+      alex.setModel(d.model);
+    }
+  }, [settingsStore.derived, allowTechnicalChrome, allowTrainingXray, alex.model, alex.setModel]);
+
+  useEffect(() => {
+    if (authState !== 'ready') {
+      resetCardsStore();
+      return;
+    }
+    void fetchCardsSnapshot();
+  }, [authState]);
 
   const revokeSupervisionSession = useCallback(() => {
     supEpochRef.current += 1;
@@ -578,6 +635,20 @@ export function App() {
     [jobs],
   );
 
+  // Lazy-gate `/_alex/jobs/events` SSE: only open when Jobs drawer is open or a job is active,
+  // preventing Chrome HTTP/1.1 6-socket per-origin exhaustion on idle tabs.
+  useEffect(() => {
+    if (authState !== 'ready' || !allowTechnicalChrome || (!jobsOpen && activeJobsCount === 0)) {
+      setSseConnected(false);
+      return;
+    }
+    return subscribeJobEvents({
+      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
+      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
+      onStatus: setSseConnected,
+    });
+  }, [authState, allowTechnicalChrome, jobsOpen, activeJobsCount, personalCoord]);
+
   useEffect(() => {
     if (activeIdentity) {
       applyIdentityToDocument(activeIdentity, theme);
@@ -699,17 +770,26 @@ export function App() {
   }, [theme, route.frozen]);
 
   const toggleStream = useCallback(() => {
-    setStreamOpen((v) => {
-      const next = !v;
-      try { localStorage.setItem(STREAM_KEY, next ? '1' : '0'); } catch { /* ignore */ }
-      return next;
-    });
-  }, []);
+    const next = !streamOpen;
+    setStreamOpen(next);
+    try { localStorage.setItem(STREAM_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+    void updateSettingLive('dev.json-stream', next, csrfToken);
+  }, [streamOpen, csrfToken]);
   const toggleMenu = useCallback(() => setMenuOpen((v) => !v), []);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
-  const toggleTheme = useCallback(() => setTheme((t) => (t === 'day' ? 'night' : 'day')), []);
+  const toggleTheme = useCallback(() => {
+    const next: Theme = theme === 'day' ? 'night' : 'day';
+    setTheme(next);
+    void updateSettingLive('appearance.theme', next, csrfToken);
+  }, [theme, csrfToken]);
+  const voiceInstructions = useMemo(() => {
+    const base = identitySnap?.soul?.trim() ?? '';
+    const trainerCtx = alex.trainer.active ? buildTrainerSystemContext(alex.trainer).trim() : '';
+    const combined = [base, trainerCtx].filter(Boolean).join('\n\n');
+    return combined || null;
+  }, [identitySnap?.soul, alex.trainer]);
   const inlineVoice = useInlineVoice({
-    instructions: identitySnap?.soul ?? null,
+    instructions: voiceInstructions,
     level,
     recentHistory: alex.recentHistory,
     onUserWords: alex.recordVoiceUser,
@@ -738,6 +818,11 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        if (inConversation) alex.openSettingsOverview();
+        return;
+      }
       if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyV') { e.preventDefault(); openVoice(); return; }
       const el = e.target;
       const typing = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
@@ -746,7 +831,7 @@ export function App() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [allowTechnicalChrome, inConversation, toggleStream, openVoice]);
+  }, [allowTechnicalChrome, inConversation, toggleStream, openVoice, alex]);
 
   const orbState: OrbState = inlineVoice.open ? VOICE_ORB[inlineVoice.phase]
     : voiceOpen ? VOICE_ORB[voicePhase]
@@ -777,7 +862,7 @@ export function App() {
           activeJobsCount={activeJobsCount}
           jobsOpen={allowTechnicalChrome && jobsOpen}
           onToggleJobs={allowTechnicalChrome ? () => setJobsOpen((v) => !v) : undefined}
-          onOpenIdentity={allowOwnerIdentity && identitySnap ? () => setIdentityOpen(true) : undefined}
+          onOpenIdentity={allowOwnerIdentity && identitySnap ? () => openAdvancedIdentityModal(1) : undefined}
           allowTechnicalChrome={allowTechnicalChrome}
         />
 
@@ -846,7 +931,7 @@ export function App() {
                       type="button"
                       className="rfc-arrival-shape wake"
                       style={wake(1140)}
-                      onClick={() => setIdentityOpen(true)}
+                      onClick={() => alex.startIdentityOnboarding()}
                     >
                       <span className="rfc-identity-dot" aria-hidden="true" />
                       <span>Moldar minha identidade</span>
@@ -882,7 +967,12 @@ export function App() {
 
             <JSONUIProvider registry={registry} handlers={handlers}>
               <ConnectContext.Provider value={connect}>
-                <Conversation turns={alex.turns} registry={registry} />
+                <Conversation
+                  turns={alex.turns}
+                  registry={registry}
+                  identityName={activeIdentityName}
+                  onCardAction={alex.actions.triggerCardAction}
+                />
               </ConnectContext.Provider>
             </JSONUIProvider>
 
@@ -984,6 +1074,7 @@ export function App() {
       {allowOwnerIdentity && identitySnap && (
         <MetamorphosisModal
           open={identityOpen}
+          initialBeat={identityModalBeat}
           snapshot={identitySnap}
           csrfToken={csrfToken}
           onPreviewIdentity={setPreviewIdentity}

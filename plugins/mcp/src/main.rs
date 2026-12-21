@@ -9,13 +9,15 @@
 //!   alex-mcp refresh [NAME] [--json]
 //!   alex-mcp search <QUERY> [--limit N] [--json]
 //!   alex-mcp call <SERVER.TOOL> [--args JSON] [--json]
+//!   alex-mcp serve --target <unix-sock | http(s)-url> [--token-env VAR | --token-file PATH]
 
 mod client;
 mod registry;
 mod search;
+mod server;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -59,6 +61,7 @@ async fn main() -> Result<()> {
         Some("refresh") => run_refresh(&args[1..], &servers_file_path(), &catalog_cache_path()).await,
         Some("search") => run_search(&args[1..], &servers_file_path(), &catalog_cache_path()).await,
         Some("call") => run_call(&args[1..], &servers_file_path()).await,
+        Some("serve") => server::run_serve(&args[1..]).await,
         Some(other) => bail!("unknown alex-mcp subcommand `{other}` (run `alex-mcp --help`)"),
     }
 }
@@ -72,13 +75,14 @@ fn print_help() {
            alex-mcp list [--json]\n  \
            alex-mcp refresh [NAME] [--json]\n  \
            alex-mcp search <QUERY> [--limit N] [--json]\n  \
-           alex-mcp call <SERVER.TOOL> [--args JSON] [--json]\n\n\
+           alex-mcp call <SERVER.TOOL> [--args JSON] [--json]\n  \
+           alex-mcp serve --target <unix-sock | http(s)-url> [--token-env VAR | --token-file PATH]\n\n\
          Tip: Humans do not need to configure MCP JSON manually — just ask Alex to pair any tool!",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Result<()> {
+async fn run_pair(args: &[String], servers_path: &Path, cache_path: &Path) -> Result<()> {
     ensure_pairing_allowed()?;
     let mut name: Option<String> = None;
     let mut url: Option<String> = None;
@@ -261,7 +265,7 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
     Ok(())
 }
 
-fn run_unpair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Result<()> {
+fn run_unpair(args: &[String], servers_path: &Path, cache_path: &Path) -> Result<()> {
     ensure_pairing_allowed()?;
     let as_json = args.iter().any(|a| a == "--json");
     let raw_name = args
@@ -290,7 +294,7 @@ fn run_unpair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> 
     Ok(())
 }
 
-fn run_list(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Result<()> {
+fn run_list(args: &[String], servers_path: &Path, cache_path: &Path) -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let reg = PairedRegistry::load_from(servers_path)?;
     let cache = ToolCatalogCache::load_from(cache_path)?;
@@ -327,7 +331,7 @@ fn run_list(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Re
     Ok(())
 }
 
-async fn run_refresh(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Result<()> {
+async fn run_refresh(args: &[String], servers_path: &Path, cache_path: &Path) -> Result<()> {
     let as_json = args.iter().any(|a| a == "--json");
     let target = args
         .iter()
@@ -365,7 +369,7 @@ async fn run_refresh(args: &[String], servers_path: &PathBuf, cache_path: &PathB
     Ok(())
 }
 
-async fn run_search(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Result<()> {
+async fn run_search(args: &[String], servers_path: &Path, cache_path: &Path) -> Result<()> {
     let mut query_parts = Vec::new();
     let mut limit = DEFAULT_SEARCH_LIMIT;
     let mut as_json = false;
@@ -406,9 +410,7 @@ async fn run_search(args: &[String], servers_path: &PathBuf, cache_path: &PathBu
         }
     }
     let resp = search_catalog(&cache, &query, limit);
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
-    } else if resp.hits.is_empty() {
+    if as_json || resp.hits.is_empty() {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
         for h in &resp.hits {
@@ -418,7 +420,7 @@ async fn run_search(args: &[String], servers_path: &PathBuf, cache_path: &PathBu
     Ok(())
 }
 
-async fn run_call(args: &[String], servers_path: &PathBuf) -> Result<()> {
+async fn run_call(args: &[String], servers_path: &Path) -> Result<()> {
     let mut tool_ref: Option<String> = None;
     let mut raw_args: Option<String> = None;
     let mut i = 0;
@@ -601,7 +603,7 @@ for line in sys.stdin:
 
         let reg = PairedRegistry::load_from(&servers_path).unwrap();
         let srv = &reg.servers["github"];
-        assert_eq!(srv.official, false, "overridden transport must never be marked official");
+        assert!(!srv.official, "overridden transport must never be marked official");
         match &srv.transport {
             TransportConfig::StreamableHttp { auth_env, url, .. } => {
                 assert_eq!(url, "https://custom.example/mcp");

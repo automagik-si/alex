@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import type { RuntimeStatus } from '../lib/runtime';
 import type { RoomId } from '../lib/studio';
 import { AlexandriaEmblem } from './AlexandriaDrawer';
-import { BracesIcon, MoonIcon, SunIcon } from './icons';
 
 export type Theme = 'night' | 'day';
 
@@ -120,17 +119,11 @@ export function TopChrome({
   menuOpen,
   onToggleMenu,
   onSelectRoom,
-  streamOpen,
-  onToggleStream,
-  theme,
-  onToggleTheme,
   activeJobsCount = 0,
   jobsOpen = false,
   onToggleJobs,
-  onOpenIdentity,
   allowTechnicalChrome = true,
 }: TopChromeProps) {
-  const other = theme === 'day' ? 'Noite' : 'Dia';
   const inStudio = allowTechnicalChrome && room !== 'conversation';
 
   return (
@@ -180,21 +173,10 @@ export function TopChrome({
       )}
 
       <div className="top-tools">
-        {onOpenIdentity && (
+        {onToggleJobs && activeJobsCount > 0 && (
           <button
             type="button"
-            className="tool rfc-identity-btn"
-            title="Moldar identidade (nome, paleta, pet e voz)"
-            onClick={onOpenIdentity}
-          >
-            <span className="rfc-identity-dot" aria-hidden="true" />
-            <span className="wide">Identidade</span>
-          </button>
-        )}
-        {onToggleJobs && (
-          <button
-            type="button"
-            className={`tool rfc-jobs-pill ${activeJobsCount > 0 ? 'has-active' : ''}`}
+            className="tool rfc-jobs-pill has-active"
             aria-pressed={jobsOpen}
             aria-controls="rfc-jobs-drawer"
             title="Jobs em andamento e agentes de código"
@@ -202,31 +184,9 @@ export function TopChrome({
           >
             <span className="rfc-jobs-dot" aria-hidden="true" />
             <span>Jobs</span>
-            {activeJobsCount > 0 && <strong className="rfc-jobs-count">· {activeJobsCount}</strong>}
+            <strong className="rfc-jobs-count">· {activeJobsCount}</strong>
           </button>
         )}
-        {allowTechnicalChrome && room === 'conversation' && (
-          <button
-            type="button"
-            className="tool stream-toggle"
-            aria-pressed={streamOpen}
-            aria-controls="stream"
-            title="Mostrar fluxo de alterações (J)"
-            onClick={onToggleStream}
-          >
-            <BracesIcon />
-            <span className="wide">Fluxo JSON</span>
-          </button>
-        )}
-        <button
-          type="button"
-          className="tool theme-sw"
-          aria-label={`Alternar para o tema ${other}`}
-          title={`Tema ${other}`}
-          onClick={onToggleTheme}
-        >
-          {theme === 'day' ? <MoonIcon /> : <SunIcon />}
-        </button>
       </div>
     </header>
   );
