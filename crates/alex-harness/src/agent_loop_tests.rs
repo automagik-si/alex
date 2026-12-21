@@ -162,6 +162,9 @@ async fn visual_qc_gate_blocks_premature_done_and_replays_full_think_and_inline_
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -271,6 +274,9 @@ async fn parallel_spawn_agent_fans_out_workers_and_writes_subagent_logs() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -397,6 +403,9 @@ async fn recovers_from_hard_http_400_context_overflow_via_compaction_and_dynamic
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -486,6 +495,9 @@ async fn mixed_turn_executes_tools_in_emitted_order() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -555,6 +567,9 @@ async fn exhausted_spiral_cap_exits_spiral_exhausted_never_empty_completed() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -651,6 +666,9 @@ async fn gate_rejects_substring_bypass_and_bash_sed_edits_without_real_pass() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -873,6 +891,9 @@ async fn media_bad_request_retries_once_with_stubbed_png_and_sets_media_degraded
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -909,13 +930,14 @@ async fn thinking_spiral_holds_header_effort_constant_and_recovers_via_append_on
         )
         .await;
 
-        // Turn 2 (Attempt 1): MUST hold reasoning_effort="high" constant (zero KV prefix bust!),
-        // keep full max_tokens budget (never choke mid-thought!), and append <turn_recovery>!
+        // Turn 2 (Attempt 1 on length-only spiral): MUST immediately step down effective provider
+        // effort ("high" -> "low"), keep full max_tokens budget (never choke mid-thought!), and
+        // append <turn_recovery>!
         let (mut s, _) = listener.accept().await.unwrap();
         let req2 = read_body(&mut s).await;
         assert_eq!(
-            req2["chat_template_kwargs"]["reasoning_effort"], "high",
-            "Attempt 1 spiral recovery MUST keep header reasoning_effort constant for KV reuse"
+            req2["chat_template_kwargs"]["reasoning_effort"], "low",
+            "Attempt 1 length-only spiral recovery MUST immediately step down effective provider effort"
         );
         let rec_max_tokens = req2["max_tokens"].as_u64().unwrap();
         assert_eq!(
@@ -966,6 +988,9 @@ async fn thinking_spiral_holds_header_effort_constant_and_recovers_via_append_on
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1034,6 +1059,9 @@ async fn truncated_length_turn_refuses_mutating_write_with_error_tool_result() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1169,6 +1197,9 @@ async fn visual_verifier_rejects_defect_then_approves_fresh_png_with_thinking_lo
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1237,6 +1268,9 @@ async fn visual_verifier_skips_when_remaining_turns_below_headroom() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1330,6 +1364,9 @@ async fn images_remain_append_only_below_compaction_threshold_without_mid_run_fo
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1416,6 +1453,9 @@ async fn verify_after_edit_reminds_once_without_blocking_when_bash_skipped_after
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1486,6 +1526,9 @@ async fn repeated_identical_tool_failures_inject_non_blocking_stuck_hint_without
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1613,6 +1656,9 @@ async fn task_tool_discovers_plugin_enforces_read_only_falls_back_from_swarm_and
         fast: true,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1708,6 +1754,9 @@ async fn disposable_eco_worker_stays_on_eco_and_exits_without_compaction_on_over
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1808,6 +1857,9 @@ async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost
         fast: true,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1841,7 +1893,7 @@ async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost
 
 #[test]
 fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
-    let mut live: HashMap<String, (u64, String)> = HashMap::new();
+    let mut live = LivePngHistory::default();
     let png_a = StoredPng {
         sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         width: 512,
@@ -1860,13 +1912,17 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
     };
 
     // Turn 2 attaches png_a (new) + duplicate png_a in same batch -> only 1 image part!
+    let mut msgs = Vec::new();
     let msg1 = build_pending_png_message(
         vec![("frame_1".into(), png_a.clone()), ("frame_1_again".into(), png_a.clone())],
         2,
         "yes",
+        &msgs,
+        &[],
+        DEFAULT_MAX_MEDIA_REQUEST_BYTES,
         &mut live,
     );
-    match msg1 {
+    match &msg1 {
         ChatMessage::User { parts } => {
             let img_count = parts.iter().filter(|p| p.is_multimodal()).count();
             assert_eq!(img_count, 1, "same-turn duplicate PNG sha256 must be deduplicated");
@@ -1882,12 +1938,16 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
         }
         _ => panic!("expected user message"),
     }
+    msgs.push(msg1);
 
     // Turn 5 re-views png_a (already live -> deduped!) and views new png_b (attached!)
     let msg2 = build_pending_png_message(
         vec![("recheck_a".into(), png_a), ("frame_2".into(), png_b)],
         5,
         "yes",
+        &msgs,
+        &[],
+        DEFAULT_MAX_MEDIA_REQUEST_BYTES,
         &mut live,
     );
     match msg2 {
@@ -2183,6 +2243,9 @@ async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_h
             fast: false,
             delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
+            role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
         }),
     )
     .await
@@ -2340,6 +2403,9 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2365,4 +2431,1357 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         report.task_bench
     );
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn mom_routes_orchestrator_worker_and_verifier_to_separate_endpoints_with_xhigh_sampling() {
+    use crate::roles::{RoleCliOverrides, RolePolicy, RolesFile};
+
+    let dir = std::env::temp_dir().join(format!("alex-mom-3role-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+    std::fs::write(ws.join("shot2.png"), valid_png_bytes(128, 128)).unwrap();
+
+    let orch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let orch_addr = orch_listener.local_addr().unwrap();
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_addr = worker_listener.local_addr().unwrap();
+    let verifier_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let verifier_addr = verifier_listener.local_addr().unwrap();
+
+    let worker_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_hits_srv = Arc::clone(&worker_hits);
+
+    // 1. Dedicated Worker endpoint: receives `worker-swift` @ `xhigh`, edits `scene.js`.
+    let worker_srv = tokio::spawn(async move {
+        // Worker turn 1: write scene.js
+        let (mut s, _) = worker_listener.accept().await.unwrap();
+        let req1 = read_body(&mut s).await;
+        worker_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(req1["model"], "worker-swift");
+        assert_eq!(req1["reasoning_effort"], "xhigh");
+        assert_eq!(req1["chat_template_kwargs"]["reasoning_effort"], "xhigh");
+        assert_eq!(req1["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(req1["max_tokens"].as_u64().unwrap() <= 16_384);
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ww1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"// worker draft v1\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Worker turn 2: complete
+        let (mut s, _) = worker_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote initial scene.js\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":15}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    // 2. Dedicated Verifier endpoint: receives `verifier-vlm` @ `high`, rejects round 1, approves round 2.
+    let verifier_srv = tokio::spawn(async move {
+        let (mut s, _) = verifier_listener.accept().await.unwrap();
+        let v1 = read_body(&mut s).await;
+        assert_eq!(v1["model"], "verifier-vlm");
+        assert_eq!(v1["reasoning_effort"], "high");
+        assert_eq!(v1["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(v1["max_tokens"], 16_384);
+        assert!(v1.get("tools").is_none());
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"underexposed hero specular\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":22}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+
+        let (mut s, _) = verifier_listener.accept().await.unwrap();
+        let v2 = read_body(&mut s).await;
+        assert_eq!(v2["model"], "verifier-vlm");
+        assert_eq!(v2["reasoning_effort"], "high");
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"approve\\\",\\\"reason\\\":\\\"specular highlights calibrated\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":950,\"completion_tokens\":18}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    // 3. Dedicated Orchestrator endpoint: delegates once -> views shot1 -> gets REJECT & latch ->
+    //    attempts re-delegation (refused!) -> edits directly -> views shot2 -> gets APPROVE!
+    let orch_srv = tokio::spawn(async move {
+        // Turn 1: delegate via single-task shorthand
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r1 = read_body(&mut s).await;
+        assert_eq!(r1["model"], "orch-vanilla");
+        assert_eq!(r1["reasoning_effort"], "high");
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"scene\\\",\\\"objective\\\":\\\"Create scene.js\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 2: inspect shot1.png
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 3: claim done -> triggers verifier round 1 (REJECT -> latches delegation OFF)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Draft v1 ready.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+
+        // Turn 4: receives <delegation_latched_off files_touched="scene.js">, tries calling `task` anyway!
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r4 = read_body(&mut s).await;
+        let last4 = r4["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            last4.contains("<delegation_latched_off") && last4.contains("scene.js"),
+            "latch notice must list worker-mutated files: {last4}"
+        );
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"retry\\\",\\\"objective\\\":\\\"Fix specular\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 5: sees `delegation via task is latched OFF` error, repairs scene.js directly + views shot2.png
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r5 = read_body(&mut s).await;
+        let r5_dump = serde_json::to_string(&r5).unwrap();
+        assert!(
+            r5_dump.contains("latched OFF"),
+            "orchestrator must receive deterministic latch denial: {r5_dump}"
+        );
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e2\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"old_string\\\":\\\"draft v1\\\",\\\"new_string\\\":\\\"repaired v2\\\"}\"}},{\"index\":1,\"id\":\"v2\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot2.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 6: final answer -> triggers verifier round 2 (APPROVE)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Repaired v2 verified.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let roles_json = format!(
+        r#"{{
+          "routes": {{
+            "orch": {{ "base_url": "http://{orch_addr}/v1" }},
+            "worker": {{ "base_url": "http://{worker_addr}/v1" }},
+            "verifier": {{ "base_url": "http://{verifier_addr}/v1", "supports_vision": true }}
+          }},
+          "orchestrator": {{ "route": "orch", "model": "orch-vanilla", "effort": "high" }},
+          "worker": {{ "route": "worker", "model": "worker-swift", "effort": "xhigh" }},
+          "verifier": {{ "route": "verifier", "model": "verifier-vlm", "effort": "high" }}
+        }}"#
+    );
+    let rf = RolesFile::parse_json(&roles_json).unwrap();
+    let policy = RolePolicy::resolve(
+        Some(&rf),
+        &RoleCliOverrides {
+            orchestrator_base_url: format!("http://{orch_addr}/v1"),
+            orchestrator_model: "alex".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            ..RoleCliOverrides::default()
+        },
+    )
+    .unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://{orch_addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    llm = policy.apply_to_orchestrator_config(llm).unwrap();
+
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-3role".into(),
+        prompt: "Build scene.js".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: true,
+        visual_verifier: true,
+        verify_after_edit: false,
+        check_cmd: Some("true".into()),
+        in_realism_bench: false,
+        max_turns: 40,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: policy,
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+
+    orch_srv.await.unwrap();
+    worker_srv.await.unwrap();
+    verifier_srv.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert!(report.visual_qc_passed);
+    assert!(report.delegation_latched_off);
+    assert_eq!(worker_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "latched task must never hit worker server");
+    assert_eq!(report.task_bench.len(), 1);
+    assert_eq!(report.task_bench[0].worker_model, "worker-swift");
+    assert_eq!(report.task_bench[0].worker_effort.as_deref(), Some("xhigh"));
+    assert_eq!(report.task_bench[0].worker_route.as_deref(), Some("worker"));
+    assert_eq!(report.task_bench[0].mutated_files, vec!["scene.js".to_string()]);
+    assert_eq!(report.verifier_history.len(), 2);
+    assert_eq!(report.verifier_history[0].decision, "reject");
+    assert_eq!(report.verifier_history[0].model.as_deref(), Some("verifier-vlm"));
+    assert_eq!(report.verifier_history[0].effort.as_deref(), Some("high"));
+    assert_eq!(report.verifier_history[0].route.as_deref(), Some("verifier"));
+    assert_eq!(report.verifier_history[1].decision, "approve");
+    assert_ne!(
+        report.verifier_history[0].candidate_digest,
+        report.verifier_history[1].candidate_digest,
+        "repair round must verify a fresh workspace digest"
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("scene.js")).unwrap(), "// worker repaired v2\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mom_identical_digest_replay_after_reject_halts_as_verifier_rejected() {
+    let dir = std::env::temp_dir().join(format!("alex-mom-same-digest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // Turn 1: write scene.js + view shot1.png
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+        // Turn 2: claim done -> verifier call 1 rejects
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done v1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        // Verifier call 1 -> REJECT
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"clipped frame\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        // Turn 3: agent claims done AGAIN without modifying workspace -> must halt immediately without calling verifier!
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"retrying unchanged\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-same-digest".into(),
+        prompt: "Build scene".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: true,
+        visual_verifier: true,
+        verify_after_edit: false,
+        check_cmd: Some("true".into()),
+        in_realism_bench: false,
+        max_turns: 40,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(report.status, "verifier_rejected");
+    assert!(!report.visual_qc_passed);
+    assert!(report.delegation_latched_off);
+    assert_eq!(report.verifier_calls, 1, "identical rejected digest must not re-query verifier");
+    assert_eq!(report.verifier_rejects, 2);
+    assert!(
+        report
+            .verifier_last_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("identical rejected workspace digest"),
+        "expected duplicate-digest rejection reason: {:?}",
+        report.verifier_last_reason
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mom_rejects_unapproved_worker_override_and_disables_silent_parent_fallback() {
+    use crate::roles::{RoleCliOverrides, RolePolicy};
+
+    let dir = std::env::temp_dir().join(format!("alex-mom-no-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let orch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let orch_addr = orch_listener.local_addr().unwrap();
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_addr = worker_listener.local_addr().unwrap();
+
+    let worker_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_hits_srv = Arc::clone(&worker_hits);
+    let orch_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let orch_hits_srv = Arc::clone(&orch_hits);
+
+    // Worker endpoint returns HTTP 404 model_not_found to test no silent parent fallback.
+    let worker_srv = tokio::spawn(async move {
+        let (mut s, _) = worker_listener.accept().await.unwrap();
+        let req = read_body(&mut s).await;
+        worker_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(req["model"], "worker-swift");
+        let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"model worker-swift not found\",\"type\":\"invalid_request_error\"}}";
+        let _ = s.write_all(resp.as_bytes()).await;
+        let _ = s.shutdown().await;
+    });
+
+    let orch_srv = tokio::spawn(async move {
+        // Turn 1: call task with unapproved model override -> refused before spawning!
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        orch_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"hi\\\",\\\"model\\\":\\\"rogue-model\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 2: sees role_routing_rejected error, calls task with default explicit worker-swift -> 404 (NO parent fallback!)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r2 = read_body(&mut s).await;
+        orch_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let r2_dump = serde_json::to_string(&r2).unwrap();
+        assert!(
+            r2_dump.contains("unapproved worker model"),
+            "unapproved worker override must fail closed before spawn: {r2_dump}"
+        );
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ok1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w2\\\",\\\"objective\\\":\\\"hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 3: orchestrator sees failed worker result and finishes cleanly (no 4th call from silent fallback!)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        orch_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Worker endpoint unavailable; reported honestly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let policy = RolePolicy::resolve(
+        None,
+        &RoleCliOverrides {
+            orchestrator_base_url: format!("http://{orch_addr}/v1"),
+            orchestrator_model: "orch-vanilla".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            worker_model: Some("worker-swift".into()),
+            worker_effort: Some(ThinkingLevel::High),
+            worker_base_url: Some(format!("http://{worker_addr}/v1")),
+            ..RoleCliOverrides::default()
+        },
+    )
+    .unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://{orch_addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-no-fallback".into(),
+        prompt: "Test worker routing".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 6,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: policy,
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+
+    orch_srv.await.unwrap();
+    worker_srv.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(worker_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        orch_hits.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "explicit worker failure must NEVER silently fall back to orchestrator endpoint"
+    );
+    assert_eq!(report.task_bench.len(), 1);
+    assert!(!report.task_bench[0].ok);
+    assert_eq!(report.task_bench[0].worker_model, "worker-swift");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mom_strict_verifier_gate_terminates_as_unverified_on_low_headroom() {
+    use crate::roles::{RoleCliOverrides, RolePolicy};
+
+    let dir = std::env::temp_dir().join(format!("alex-mom-strict-unverified-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let policy = RolePolicy::resolve(
+        None,
+        &RoleCliOverrides {
+            orchestrator_base_url: format!("http://{addr}/v1"),
+            orchestrator_model: "orch-vanilla".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            verifier_model: Some("verifier-vlm".into()),
+            verifier_effort: Some(ThinkingLevel::High),
+            ..RoleCliOverrides::default()
+        },
+    )
+    .unwrap();
+    assert!(policy.strict_verifier_gate);
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-strict-unverified".into(),
+        prompt: "Build scene".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: true,
+        visual_verifier: true,
+        verify_after_edit: false,
+        check_cmd: Some("true".into()),
+        in_realism_bench: false,
+        max_turns: 5, // < MIN_VERIFIER_HEADROOM_TURNS (20)
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: policy,
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(report.status, "unverified");
+    assert_eq!(report.verifier_status, "unverified");
+    assert!(!report.visual_qc_passed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_task_files_field_accepts_stringified_json_array_and_rejects_malformed() {
+    // Standard JSON array of paths
+    let v_arr = json!(["src/water.js", " src/sky.js "]);
+    assert_eq!(
+        parse_task_files_field("w1", Some(&v_arr)).unwrap(),
+        vec!["src/water.js".to_string(), "src/sky.js".to_string()]
+    );
+
+    // Stringified JSON array (real Qwen4 single-object task failure mode from trace audit!)
+    let v_str = json!(r#"["src/tumbler.js", "src/ice.js"]"#);
+    assert_eq!(
+        parse_task_files_field("w1", Some(&v_str)).unwrap(),
+        vec!["src/tumbler.js".to_string(), "src/ice.js".to_string()]
+    );
+
+    // None / Null / empty string -> empty ownership cleanly
+    assert!(parse_task_files_field("w1", None).unwrap().is_empty());
+    assert!(parse_task_files_field("w1", Some(&Value::Null)).unwrap().is_empty());
+    assert!(parse_task_files_field("w1", Some(&json!("  "))).unwrap().is_empty());
+
+    // Malformed stringified array, plain non-array string, non-string element -> explicit Err (NEVER silent empty!)
+    assert!(parse_task_files_field("w1", Some(&json!(r#"["src/a.js"#))).is_err());
+    assert!(parse_task_files_field("w1", Some(&json!("src/a.js"))).is_err());
+    assert!(parse_task_files_field("w1", Some(&json!([123]))).is_err());
+    assert!(parse_task_files_field("w1", Some(&json!({"a": 1}))).is_err());
+}
+
+#[tokio::test]
+async fn media_400_recovery_preserves_newest_three_full_frame_pngs_instead_of_nuking_all() {
+    let dir = std::env::temp_dir().join(format!("alex-media-keep3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Create 5 distinct valid tiny PNG files on disk so each has a unique sha256.
+    for idx in 1..=5u8 {
+        let mut buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut buf, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let px: Vec<u8> = (0u8..64).map(|i| i.wrapping_add(idx.wrapping_mul(37))).collect();
+            w.write_image_data(&px).unwrap();
+        }
+        std::fs::write(ws.join(format!("f{idx}.png")), buf).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Turn 1: view all 5 PNGs in one batch.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                "{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f1.png\\\"}\"}},",
+                "{\"index\":1,\"id\":\"v2\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f2.png\\\"}\"}},",
+                "{\"index\":2,\"id\":\"v3\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f3.png\\\"}\"}},",
+                "{\"index\":3,\"id\":\"v4\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f4.png\\\"}\"}},",
+                "{\"index\":4,\"id\":\"v5\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f5.png\\\"}\"}}",
+                "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 2 attempt 1: receives 5 PNGs -> simulate vLLM Rust frontend HTTP 400 body-limit error!
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let b2 = read_body(&mut s2).await;
+        let b2_str = serde_json::to_string(&b2).unwrap();
+        assert_eq!(b2_str.matches("data:image/png;base64,").count(), 5);
+        let err_body = r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Bad Request","code":400}}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        );
+        s2.write_all(resp.as_bytes()).await.unwrap();
+
+        // Turn 2 retry: MUST still contain the newest 3 full-frame PNGs (NOT 0!).
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let b3 = read_body(&mut s3).await;
+        let b3_str = serde_json::to_string(&b3).unwrap();
+        assert_eq!(
+            b3_str.matches("data:image/png;base64,").count(),
+            3,
+            "selective MediaBadRequest recovery must preserve 3 newest full-frame PNGs"
+        );
+        send_sse(
+            &mut s3,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Inspected newest 3 frames cleanly.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":12}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "media-keep3".into(),
+        prompt: "Inspect frames.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: false,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert!(report.media_degraded);
+    let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+    assert!(jsonl.contains("\"type\":\"media_degraded\""));
+    assert!(jsonl.contains("\"stubbed_images\":2"));
+    assert!(jsonl.contains("\"kept_images\":3"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_window_exhausted_after_work_triggers_trimmed_zero_tool_handoff() {
+    let dir = std::env::temp_dir().join(format!("alex-worker-exhausted-handoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Parent delegates single task with stringified `files` array!
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"Write helper\\\",\\\"files\\\":\\\"[\\\\\\\"helper.js\\\\\\\"]\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 2. Worker turn 1: verifies owned file `helper.js` arrived in prompt (NOT empty!) and
+        //    writes `helper.js` while server reports prompt_tokens=64500 (past hard_cutoff 63488!).
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let b2 = read_body(&mut s2).await;
+        let b2_str = serde_json::to_string(&b2).unwrap();
+        assert!(
+            b2_str.contains("helper.js"),
+            "stringified `files` array must be parsed into worker ownership prompt: {b2_str}"
+        );
+        send_sse(
+            &mut s2,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w_call\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"helper.js\\\",\\\"content\\\":\\\"export const ok = 1;\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64500,\"completion_tokens\":25}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 3. Worker hits `worker_window_exhausted` on turn 2 pre-check -> MUST emit bounded
+        //    zero-tool `worker_handoff` request with ACTUAL trimmed history & zero consecutive
+        //    User messages!
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let (hdr3, b3) = read_request_headers_and_body(&mut s3).await;
+        assert!(
+            hdr3.to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+            "expected worker_handoff header, got: {hdr3}"
+        );
+        assert!(b3.get("tools").is_none(), "handoff must disable tools");
+        let h_msgs = b3["messages"].as_array().unwrap();
+        let roles: Vec<&str> = h_msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        for w in roles.windows(2) {
+            assert!(
+                !(w[0] == "user" && w[1] == "user"),
+                "trimmed handoff history must never contain consecutive User messages: {roles:?}"
+            );
+        }
+        let b3_str = serde_json::to_string(&b3).unwrap();
+        assert!(
+            b3_str.contains("trimmed to fit bounded handoff budget") || h_msgs.len() <= 2,
+            "drift-aware handoff trim must actually reduce history when measured prompt exceeded window: {roles:?}"
+        );
+        send_sse(
+            &mut s3,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote helper.js; remaining: wire import.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":14}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        // 4. Parent receives BOTH `<worker_handoff status=\"worker_window_exhausted\"` AND recovered summary!
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let b4 = read_body(&mut s4).await;
+        let tool_msg = b4["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let parsed_tool: Value = serde_json::from_str(tool_msg).unwrap();
+        let summary = parsed_tool["workers"][0]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("<worker_handoff status=\"worker_window_exhausted\""),
+            "expected worker_handoff block in summary: {summary}"
+        );
+        assert!(
+            summary.contains("Wrote helper.js; remaining: wire import."),
+            "expected recovered handoff summary: {summary}"
+        );
+        send_sse(
+            &mut s4,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Finished parent with recovered handoff.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "worker-exhausted-handoff".into(),
+        prompt: "Delegate helper.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.task_bench.len(), 1);
+    assert_eq!(report.task_bench[0].exit_reason, "worker_window_exhausted");
+    assert!(report.task_bench[0].mutated_workspace);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
+    let mk_png = |sha: &str, byte: u8, raw_len: usize| StoredPng {
+        sha256: sha.to_string(),
+        width: 512,
+        height: 512,
+        bytes: raw_len as u64,
+        path: None,
+        raw_png: vec![byte; raw_len],
+    };
+    // 750 raw bytes -> exactly 1,022 data-URL bytes ("data:image/png;base64," (22) + 1000 b64).
+    let a = mk_png("000000000000000000000000000000000000000000000000000000000000000a", 1, 750);
+    let b = mk_png("111111111111111111111111111111111111111111111111111111111111111b", 2, 750);
+    let c = mk_png("222222222222222222222222222222222222222222222222222222222222222c", 3, 750);
+    let d = mk_png("333333333333333333333333333333333333333333333333333333333333333d", 4, 750);
+    let e = mk_png("444444444444444444444444444444444444444444444444444444444444444e", 5, 750);
+    let e_big = mk_png("444444444444444444444444444444444444444444444444444444444444444e", 5, 1_500);
+    assert_eq!(png_data_url_bytes(&a), a.to_data_url().len());
+    assert_eq!(png_data_url_bytes(&e_big), e_big.to_data_url().len());
+    assert_eq!(png_data_url_bytes(&a), 1_022);
+    assert_eq!(png_data_url_bytes(&e_big), 2_022);
+
+    let assert_zero_orphan_backrefs = |msgs: &[ChatMessage]| {
+        let mut live_shas: HashSet<&str> = HashSet::new();
+        for m in msgs {
+            if let ChatMessage::User { parts } = m {
+                for p in parts {
+                    if let ContentPart::ImagePng { sha256, .. } = p {
+                        live_shas.insert(sha256.as_str());
+                    }
+                }
+            }
+        }
+        for m in msgs {
+            if let ChatMessage::User { parts } = m {
+                for p in parts {
+                    if let ContentPart::Text(t) = p
+                        && t.contains("duplicate image payload omitted.")
+                    {
+                        let sha12 = t
+                            .split("sha256=")
+                            .nth(1)
+                            .and_then(|s| s.split(')').next())
+                            .expect("back-ref must contain sha256=<12>");
+                        assert!(
+                            live_shas.iter().any(|s| s.starts_with(sha12)),
+                            "orphan back-reference for sha256={sha12} with surviving={live_shas:?}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    // Case 1: Turn 1 attaches [A, B, C, D] (A has lexicographically smallest SHA, oldest slot!).
+    // Turn 2 attaches [E, A]: A would be evicted if deduplicated, so A MUST be re-attached at tail!
+    let mut live1 = LivePngHistory::default();
+    let mut msgs1 = Vec::new();
+    let m1 = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &msgs1,
+        &[],
+        4_500,
+        &mut live1,
+    );
+    msgs1.push(m1);
+    let msg2 = build_pending_png_message(
+        vec![("e.png".into(), e.clone()), ("a_again.png".into(), a.clone())],
+        2,
+        "yes",
+        &msgs1,
+        &[],
+        4_500,
+        &mut live1,
+    );
+    let img_shas_msg2: Vec<&str> = match &msg2 {
+        ChatMessage::User { parts } => parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ImagePng { sha256, .. } => Some(sha256.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => panic!("expected user msg"),
+    };
+    assert_eq!(
+        img_shas_msg2,
+        vec![e.sha256.as_str(), a.sha256.as_str()],
+        "A must be re-attached at tail instead of emitting an orphan back-ref"
+    );
+    msgs1.push(msg2);
+    let rep1 = prune_oldest_media_for_budget(&mut msgs1, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep1.kept_images, 4);
+    live1.reconcile(&msgs1);
+    assert_zero_orphan_backrefs(&msgs1);
+
+    // Case 2: Single-batch [A, B, C, D, E, A, B] with 4-frame window — BOTH trailing A and B
+    // must be attached verbatim so pruning to {D, E, A, B} leaves zero orphan back-refs!
+    let mut live_batch = LivePngHistory::default();
+    let mut msgs_batch = Vec::new();
+    let msg_ab = build_pending_png_message(
+        vec![
+            ("a0.png".into(), a.clone()),
+            ("b1.png".into(), b.clone()),
+            ("c2.png".into(), c.clone()),
+            ("d3.png".into(), d.clone()),
+            ("e4.png".into(), e.clone()),
+            ("a5.png".into(), a.clone()),
+            ("b6.png".into(), b.clone()),
+        ],
+        1,
+        "yes",
+        &msgs_batch,
+        &[],
+        4_500,
+        &mut live_batch,
+    );
+    let img_count_ab = match &msg_ab {
+        ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
+        _ => 0,
+    };
+    assert_eq!(img_count_ab, 7, "both trailing A and B must emit verbatim to avoid orphaning B");
+    msgs_batch.push(msg_ab);
+    let rep_ab = prune_oldest_media_for_budget(&mut msgs_batch, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep_ab.kept_images, 4);
+    assert_zero_orphan_backrefs(&msgs_batch);
+
+    // Case 3: Byte-budget eviction of a protected frame:
+    // [A, B, C, D] at 1,022 B each + text turn + [E(2,022 B), B(1,022 B)] under a 4,500 B cap.
+    // Pass-2 byte pruning evicts BOTH A and B; B MUST re-attach verbatim (zero orphan back-ref!).
+    let mut live_cap = LivePngHistory::default();
+    let mut msgs_cap = Vec::new();
+    let cap_m1 = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &msgs_cap,
+        &[],
+        4_500,
+        &mut live_cap,
+    );
+    msgs_cap.push(cap_m1);
+    msgs_cap.push(ChatMessage::user_text("intermediate text turn"));
+    let cap_m3 = build_pending_png_message(
+        vec![("e_big.png".into(), e_big.clone()), ("b_recheck.png".into(), b.clone())],
+        3,
+        "yes",
+        &msgs_cap,
+        &[],
+        4_500,
+        &mut live_cap,
+    );
+    let cap_img_shas: Vec<&str> = match &cap_m3 {
+        ChatMessage::User { parts } => parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ImagePng { sha256, .. } => Some(sha256.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => panic!("expected user msg"),
+    };
+    assert_eq!(
+        cap_img_shas,
+        vec![e_big.sha256.as_str(), b.sha256.as_str()],
+        "B must re-attach verbatim when E_big pushes B out of the 4,500-byte cap"
+    );
+    msgs_cap.push(cap_m3);
+    let rep_cap = prune_oldest_media_for_budget(&mut msgs_cap, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert!(rep_cap.bytes_after <= 4_500);
+    assert_zero_orphan_backrefs(&msgs_cap);
+
+    // Case 4: Turn 1 attaches [A, B, C, D], text-only Turn 2, Turn 3 re-views [D] ->
+    // D IS deduplicated (zero duplicate payload, A stays protected and un-evicted!).
+    let mut live3 = LivePngHistory::default();
+    let mut msgs3 = Vec::new();
+    let m3_1 = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &msgs3,
+        &[],
+        4_500,
+        &mut live3,
+    );
+    msgs3.push(m3_1);
+    let msg_d = build_pending_png_message(
+        vec![("d_recheck.png".into(), d.clone())],
+        3,
+        "yes",
+        &msgs3,
+        &[],
+        4_500,
+        &mut live3,
+    );
+    let img_count_d = match &msg_d {
+        ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
+        _ => 0,
+    };
+    assert_eq!(img_count_d, 0, "already-protected D after text turn must deduplicate cleanly");
+    msgs3.push(msg_d);
+    let rep3 = prune_oldest_media_for_budget(&mut msgs3, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep3.stubbed_count, 0, "A must NOT be evicted when D is deduplicated");
+    assert_eq!(rep3.kept_images, 4);
+    assert_zero_orphan_backrefs(&msgs3);
+
+    // Case 5: Trailing `pending_media` containing a normalized full-frame `ContentPart::ImagePng`
+    // (e.g. grayscale JPEG converted to RGB8 PNG via `read`) under a 4,088-byte cap:
+    // Existing [A, B, C, D] @ 1,022 B each + re-request A alongside trailing_media [E @ 1,022 B].
+    // Simulation accounts for E so A re-attaches verbatim; pruning retains {C, D, A(new), E}
+    // with zero orphan back-refs!
+    let mut live5 = LivePngHistory::default();
+    let mut msgs5 = Vec::new();
+    let m5_1 = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &msgs5,
+        &[],
+        4_088,
+        &mut live5,
+    );
+    msgs5.push(m5_1);
+    let trailing_gray_e = vec![("gray.jpg".to_string(), ContentPart::from_png(&e))];
+    let m5_2 = build_pending_png_message(
+        vec![("a_again.png".into(), a.clone())],
+        2,
+        "yes",
+        &msgs5,
+        &trailing_gray_e,
+        4_088,
+        &mut live5,
+    );
+    let img_count_m5 = match &m5_2 {
+        ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
+        _ => 0,
+    };
+    assert_eq!(
+        img_count_m5, 1,
+        "A must re-attach verbatim when trailing pending_media E pushes old A out of protected window"
+    );
+    msgs5.push(m5_2);
+    msgs5.push(ChatMessage::User {
+        parts: vec![
+            ContentPart::Text("Inline multimodal attachment `gray.jpg`:".into()),
+            ContentPart::from_png(&e),
+        ],
+    });
+    let rep5 = prune_oldest_media_for_budget(&mut msgs5, 4_088, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep5.kept_images, 4);
+    assert!(rep5.bytes_after <= 4_088);
+    assert_zero_orphan_backrefs(&msgs5);
+}
+
+#[tokio::test]
+async fn worker_final_turn_oversized_png_handoff_prunes_media_and_coalesces_users() {
+    let dir = std::env::temp_dir().join(format!("alex-worker-handoff-png-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // Create a valid PNG whose base64 data URL easily exceeds our 512-byte test media cap.
+    let big_png = valid_png_bytes(128, 128);
+    assert!(big_png.len() > 512);
+    std::fs::write(ws.join("shot.png"), &big_png).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Orchestrator spawns worker with max_turns=1.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"Inspect shot.png\\\",\\\"max_turns\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 2. Worker turn 1 (final turn): calls view_image(shot.png), attaching an oversized PNG
+        //    as a trailing User message right before hitting max_turns_reached!
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s2).await;
+        send_sse(
+            &mut s2,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 3. Worker handoff request MUST prune the oversized PNG (under 512-byte cap) AND
+        //    coalesce the trailing PNG User message with `<auto_handoff>` (zero consecutive Users).
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let (hdr3, b3) = read_request_headers_and_body(&mut s3).await;
+        assert!(
+            hdr3.to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+            "expected worker_handoff header, got: {hdr3}"
+        );
+        let h_msgs = b3["messages"].as_array().unwrap();
+        let roles: Vec<&str> = h_msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        for w in roles.windows(2) {
+            assert!(
+                !(w[0] == "user" && w[1] == "user"),
+                "handoff after final-turn PNG must never send consecutive User messages: {roles:?}"
+            );
+        }
+        let b3_str = serde_json::to_string(&b3).unwrap();
+        assert!(
+            !b3_str.contains("data:image/png;base64,"),
+            "oversized final-turn PNG must be pruned before dispatching worker_handoff"
+        );
+        assert!(
+            b3_str.contains("<auto_handoff"),
+            "coalesced final User message must retain <auto_handoff> prompt"
+        );
+        send_sse(
+            &mut s3,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Inspected shot.png; handoff clean.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":10}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        // 4. Orchestrator finishes.
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s4).await;
+        send_sse(
+            &mut s4,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "worker-handoff-png-budget".into(),
+        prompt: "Delegate inspection.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: Some(512),
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.task_bench[0].exit_reason, "max_turns_reached");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_server_context_overflow_turn2_trims_and_coalesces_handoff() {
+    let dir = std::env::temp_dir().join(format!("alex-worker-server-ov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // Bulk file read on turn 1 so trimming turn 1 recovers enough budget under server tokenizer drift.
+    std::fs::write(ws.join("big.txt"), "payload_line_with_substantial_context_tokens\n".repeat(400))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Orchestrator delegates a worker.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"Inspect big.txt and build module\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 2. Worker turn 1 succeeds by reading big.txt (adds large tool output to history).
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s2).await;
+        send_sse(
+            &mut s2,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 3. Worker turn 2 receives server HTTP 400 ContextOverflow reporting tokenizer drift
+        //    (max_context=12000, input_tokens=14500 even though local char estimate is ~5K!).
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let b3 = read_body(&mut s3).await;
+        let turn2_bytes = serde_json::to_string(&b3).unwrap().len();
+        let err_body = r#"{"error":{"message":"This model's maximum context length is 12000 tokens. However, your messages resulted in 14500 tokens. Please reduce the length of the messages."}}"#;
+        let resp3 = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        s3.write_all(resp3.as_bytes()).await.unwrap();
+
+        // 4. Worker auto-handoff MUST propagate ov.max_context/ov.input_tokens, trim history
+        //    strictly smaller than turn 2, and keep zero consecutive User messages!
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let (hdr4, b4) = read_request_headers_and_body(&mut s4).await;
+        assert!(
+            hdr4.to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+            "expected worker_handoff after turn-2 ContextOverflow, got: {hdr4}"
+        );
+        let b4_str = serde_json::to_string(&b4).unwrap();
+        assert!(
+            b4_str.len() < turn2_bytes
+                && (b4_str.contains("trimmed") || b4["messages"].as_array().unwrap().len() <= 2),
+            "server overflow drift must trim handoff payload (got {} bytes vs turn2 {} bytes)",
+            b4_str.len(),
+            turn2_bytes
+        );
+        let h_msgs = b4["messages"].as_array().unwrap();
+        let roles: Vec<&str> = h_msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        for w in roles.windows(2) {
+            assert!(
+                !(w[0] == "user" && w[1] == "user"),
+                "server-overflow trimmed handoff must never contain consecutive User messages: {roles:?}"
+            );
+        }
+        send_sse(
+            &mut s4,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Read big.txt before server context overflow.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":12}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        // 5. Parent receives recovered handoff and completes.
+        let (mut s5, _) = listener.accept().await.unwrap();
+        let b5 = read_body(&mut s5).await;
+        let tool_msg = b5["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let parsed_tool: Value = serde_json::from_str(tool_msg).unwrap();
+        let summary = parsed_tool["workers"][0]["summary"].as_str().unwrap();
+        assert!(summary.contains("Read big.txt before server context overflow."));
+        send_sse(
+            &mut s5,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "worker-server-ov-handoff".into(),
+        prompt: "Delegate module.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.task_bench[0].exit_reason, "worker_window_exhausted");
+    let _ = std::fs::remove_dir_all(&dir);
 }

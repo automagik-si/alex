@@ -561,6 +561,7 @@ impl LiveView {
         rejects: u64,
         max_rejects: u32,
         reason: &str,
+        truncated_attempts: &[crate::verifier::VerifierTruncatedAttempt],
     ) {
         self.emit_tui(TuiEvent::VisualVerifier {
             turn,
@@ -579,6 +580,7 @@ impl LiveView {
                 "rejects": rejects,
                 "max_rejects": max_rejects,
                 "reason": reason,
+                "truncated_attempts": truncated_attempts,
             })),
             ViewMode::Terminal { .. } => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
