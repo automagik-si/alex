@@ -101,6 +101,20 @@ pub fn is_mutating_or_side_effect_tool(name: &str) -> bool {
     matches!(name, "write" | "edit" | "bash" | "bash_input" | "task" | "spawn_agent")
 }
 
+/// Step down thinking effort by one effective provider tier on length-only thinking spirals:
+/// - `XHigh` (`"xhigh"`) -> `High` (`"high"`)
+/// - `High` (`"high"`) / `Medium` (`"high"` on Qwen4) -> `Low` (`"low"`)
+/// - `Low` (`"low"`) / `Off` -> `Off`
+/// Guarantees the serialized `reasoning_effort` actually decreases on attempt 1 so workers never
+/// burn a second full output budget at the exact effective effort that just exhausted `max_tokens`.
+pub fn step_down_one_tier(current: ThinkingLevel) -> ThinkingLevel {
+    match current {
+        ThinkingLevel::XHigh => ThinkingLevel::High,
+        ThinkingLevel::High | ThinkingLevel::Medium => ThinkingLevel::Low,
+        ThinkingLevel::Low | ThinkingLevel::Off => ThinkingLevel::Off,
+    }
+}
+
 /// Step down thinking effort for one anti-spiral recovery turn (`xhigh`/`high`/`medium` -> `low`).
 pub fn step_down_effort_for_recovery(current: ThinkingLevel) -> ThinkingLevel {
     match current {
@@ -171,14 +185,16 @@ impl TurnGuardState {
             }
 
             // Anti-thinking-spiral 3-tier recovery ladder:
-            //   Attempt 1: Hold header `reasoning_effort` constant (KV-warm, zero prefix bust)
-            //              with NO artificial 8K `max_tokens` choke (choking max_tokens while
-            //              effort=high causes guaranteed mid-thought truncation loops!).
-            //   Attempt 2: Step down `reasoning_effort` (`low`) for 1 turn to break a genuine
-            //              high-effort thinking lock-up.
-            //   Attempt 3: Turn reasoning `off` for 1 turn to guarantee a concrete tool call.
-            //   Attempt 4: Exhausted (`spiral_exhausted`).
+            //   - `LengthNoTools { has_content: false }` (hard `finish_reason=length` exhaustion
+            //     with zero content/tools): step down effort IMMEDIATELY on attempt 1 (`xhigh->high`,
+            //     `high->medium`, `medium->low`, `low->off`) so we never burn a second full output
+            //     budget at the exact effort tier that just spiraled. Attempt 2 drops to `low`/`off`,
+            //     Attempt 3 drops to `off`, Attempt 4 exhausts (`spiral_exhausted`).
+            //   - `ThoughtOnly` (non-length reasoning-only turn): Attempt 1 holds header effort
+            //     constant (KV-warm nudge), Attempt 2 steps down to `low`, Attempt 3 drops to `off`.
             TurnVerdict::ThoughtOnly | TurnVerdict::LengthNoTools { has_content: false } => {
+                let is_length_exhaustion =
+                    matches!(verdict, TurnVerdict::LengthNoTools { has_content: false });
                 self.consecutive_length_resumes = 0;
                 self.consecutive_empty = 0;
                 if self.consecutive_spirals >= MAX_SPIRAL_RECOVERIES {
@@ -191,9 +207,22 @@ impl TurnGuardState {
                 self.stats.spiral_recoveries += 1;
                 let attempt = self.consecutive_spirals;
                 let thinking_override = match attempt {
+                    1 if is_length_exhaustion => {
+                        let stepped = step_down_one_tier(base_thinking);
+                        (stepped != base_thinking).then_some(stepped)
+                    }
                     1 => None,
                     2 => {
-                        let stepped = step_down_effort_for_recovery(base_thinking);
+                        let stepped = if is_length_exhaustion
+                            && matches!(
+                                base_thinking,
+                                ThinkingLevel::High | ThinkingLevel::Medium | ThinkingLevel::Low
+                            )
+                        {
+                            ThinkingLevel::Off
+                        } else {
+                            step_down_effort_for_recovery(base_thinking)
+                        };
                         if stepped != base_thinking {
                             Some(stepped)
                         } else if base_thinking != ThinkingLevel::Off {
@@ -205,8 +234,12 @@ impl TurnGuardState {
                     _ => (base_thinking != ThinkingLevel::Off).then_some(ThinkingLevel::Off),
                 };
                 let (mode_note, instruction) = match attempt {
+                    1 if is_length_exhaustion => (
+                        "Your previous turn exhausted its full output length budget on internal reasoning without emitting a tool call or response. Effort is stepped down one tier for this turn.",
+                        "Stop solving the whole problem in your head — emit a concrete tool call (`bash`, `write`, `edit`, or `read`) now to prototype, inspect, or verify, and iterate from real output.",
+                    ),
                     1 => (
-                        "Your previous turn spent its entire reasoning budget without emitting a tool call or response.",
+                        "Your previous turn spent its reasoning without emitting a tool call or response.",
                         "Stop solving the whole problem in your head — emit a concrete tool call (`bash`, `write`, `edit`, or `read`) now to prototype, inspect, or verify, and iterate from real output.",
                     ),
                     2 => (
@@ -340,10 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn spiral_recovery_escalates_kv_warm_then_low_then_off_without_choking_max_tokens() {
+    fn length_only_spiral_steps_down_effort_immediately_without_choking_max_tokens() {
         let mut guard = TurnGuardState::default();
 
-        // Attempt 1: KV-warm tail nudge, constant header effort, NO max_tokens choke!
+        // Attempt 1 on LengthNoTools { has_content: false }: IMMEDIATELY steps down XHigh -> High
+        // (never burning a second 16K+ turn at the exact effort that just exhausted max_tokens!).
         let a1 = guard.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::XHigh);
         match a1 {
             RecoveryAction::SteerAndContinue {
@@ -355,17 +389,21 @@ mod tests {
             } => {
                 assert!(!keep_assistant_turn);
                 assert_eq!(kind, "thinking_spiral");
-                assert_eq!(next_turn_thinking_override, None, "Attempt 1 must preserve KV prefix");
+                assert_eq!(
+                    next_turn_thinking_override,
+                    Some(ThinkingLevel::High),
+                    "Attempt 1 on length-only spiral must immediately step down one effort tier"
+                );
                 assert_eq!(next_turn_max_tokens_override, None, "Must never choke max_tokens mid-thought");
                 assert!(user_nudge.find("<turn_recovery").unwrap() < user_nudge.find("Stop solving").unwrap());
             }
             other => panic!("expected SteerAndContinue, got {other:?}"),
         }
-        assert_eq!(guard.take_next_thinking_override(), None);
+        assert_eq!(guard.take_next_thinking_override(), Some(ThinkingLevel::High));
         assert_eq!(guard.take_next_max_tokens_override(), None);
 
-        // Attempt 2: step down to Low to break a genuine high-effort lock-up.
-        let a2 = guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High);
+        // Attempt 2: drops to Low.
+        let a2 = guard.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::XHigh);
         assert!(matches!(
             a2,
             RecoveryAction::SteerAndContinue {
@@ -376,8 +414,8 @@ mod tests {
         ));
         assert_eq!(guard.take_next_thinking_override(), Some(ThinkingLevel::Low));
 
-        // Attempt 3: disable reasoning (Off) for one turn to guarantee tool/answer emission.
-        let a3 = guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High);
+        // Attempt 3: drops to Off.
+        let a3 = guard.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::XHigh);
         assert!(matches!(
             a3,
             RecoveryAction::SteerAndContinue {
@@ -390,13 +428,73 @@ mod tests {
 
         // Attempt 4: consecutive cap reached -> explicit spiral_exhausted.
         assert_eq!(
-            guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High),
+            guard.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::XHigh),
             RecoveryAction::Exhausted {
                 status: "spiral_exhausted",
                 keep_assistant_turn: false,
             }
         );
         assert_eq!(guard.stats.spiral_recoveries, 3);
+
+        // Verify High -> Low -> Off -> Exhausted actually steps down effective Qwen4 effort on every attempt!
+        let mut g_high = TurnGuardState::default();
+        let h1 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Low),
+                ..
+            }
+        ));
+        assert_ne!(
+            ThinkingLevel::High.qwen4_effort(),
+            ThinkingLevel::Low.qwen4_effort(),
+            "High length-only attempt 1 must reduce effective serialized effort"
+        );
+        let h2 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h2,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
+
+        // Low -> Off immediately on length-only attempt 1.
+        let mut g_low = TurnGuardState::default();
+        let l1 = g_low.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::Low);
+        assert!(matches!(
+            l1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn non_length_thought_only_holds_effort_on_attempt_1_then_steps_down() {
+        let mut guard = TurnGuardState::default();
+        let a1 = guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High);
+        assert!(matches!(
+            a1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: None,
+                next_turn_max_tokens_override: None,
+                ..
+            }
+        ));
+        assert_eq!(guard.take_next_thinking_override(), None);
+
+        let a2 = guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High);
+        assert!(matches!(
+            a2,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Low),
+                next_turn_max_tokens_override: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -426,6 +524,41 @@ mod tests {
         ));
         assert_eq!(guard.consecutive_spirals, 1);
         assert_eq!(guard.stats.spiral_recoveries, 3);
+
+        // Verify High -> Low -> Off -> Exhausted actually steps down effective Qwen4 effort on every attempt!
+        let mut g_high = TurnGuardState::default();
+        let h1 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Low),
+                ..
+            }
+        ));
+        assert_ne!(
+            ThinkingLevel::High.qwen4_effort(),
+            ThinkingLevel::Low.qwen4_effort(),
+            "High length-only attempt 1 must reduce effective serialized effort"
+        );
+        let h2 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h2,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
+
+        // Low -> Off immediately on length-only attempt 1.
+        let mut g_low = TurnGuardState::default();
+        let l1 = g_low.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::Low);
+        assert!(matches!(
+            l1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
     }
 
     #[test]

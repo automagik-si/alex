@@ -15,6 +15,7 @@ pub mod multimodal;
 pub mod plugins;
 pub mod prompt;
 pub mod pty_exec;
+pub mod roles;
 pub mod runtime_token;
 pub mod session_log;
 pub mod skills;

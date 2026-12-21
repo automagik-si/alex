@@ -169,14 +169,25 @@ fn sample_bundle_json() -> Value {
                     }
                 },
                 "error_response_schema": {
-                    "type": "object",
-                    "required": ["error_code", "status_code", "detail"],
-                    "additionalProperties": false,
-                    "properties": {
-                        "error_code": { "type": "string" },
-                        "status_code": { "type": "integer" },
-                        "detail": { "type": "string", "minLength": 1 }
-                    }
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "required": ["error_code", "status_code", "detail"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "error_code": { "type": "string" },
+                                "status_code": { "type": "integer" },
+                                "detail": { "type": "string", "minLength": 1 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["error"],
+                            "properties": {
+                                "error": { "type": "string" }
+                            }
+                        }
+                    ]
                 },
                 "fallback_response": { "quote_id": "", "status": "finalized", "message": "D0 finalized." },
                 "state_rules": {
@@ -1000,6 +1011,278 @@ fn verify_bundle_rejects_holdout_leak_and_real_pii() {
     assert!(!out_pii.status.success());
     assert!(String::from_utf8_lossy(&out_pii.stderr).contains("zero-PII clean-room guard"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_api_non_loopback_enforces_operator_auth_and_loopback_control_port() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let bin = env!("CARGO_BIN_EXE_alex-simworld");
+    let dir = unique_tmp_dir("non-loopback-sep");
+    let bundle_path = dir.join("bundle.json");
+    fs::write(&bundle_path, serde_json::to_string_pretty(&sample_bundle_json()).unwrap()).unwrap();
+
+    // 1. `--allow-non-loopback` WITHOUT `--operator-token-*` or `--control-bind` MUST fail closed!
+    let bare_non_loopback = Command::new(bin)
+        .args([
+            "serve-api",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--bind",
+            "0.0.0.0:0",
+            "--allow-non-loopback",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bare_non_loopback.status.success());
+    assert!(
+        String::from_utf8_lossy(&bare_non_loopback.stderr).contains("operator separation"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bare_non_loopback.stderr)
+    );
+
+    // 2. Non-loopback `--control-bind` MUST fail closed (operator control port is loopback-only)!
+    let bad_ctrl = Command::new(bin)
+        .args([
+            "serve-api",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--bind",
+            "0.0.0.0:0",
+            "--allow-non-loopback",
+            "--control-bind",
+            "0.0.0.0:0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ctrl.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_ctrl.stderr).contains("loopback-only"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_ctrl.stderr)
+    );
+
+    let http = reqwest::Client::new();
+
+    // 3. Non-loopback with `--operator-token-env`: data plane works unauthenticated, while
+    // `/__sim/reset`, `/__sim/faults`, `/__sim/state/*` require `Authorization: Bearer <token>`.
+    let op_port = free_loopback_port();
+    let op_base = format!("http://127.0.0.1:{op_port}");
+    let mut op_child = Command::new(bin)
+        .env("SIMWORLD_TEST_OP_TOKEN", "op-secret-token-v1")
+        .args([
+            "serve-api",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--bind",
+            &format!("0.0.0.0:{op_port}"),
+            "--allow-non-loopback",
+            "--operator-token-env",
+            "SIMWORLD_TEST_OP_TOKEN",
+            "--telescope-mode",
+            "d0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_healthz(&http, &op_base).await;
+
+    // Data plane route succeeds without operator token.
+    let dp_ok = http
+        .post(format!("{op_base}/v1/plans/quote"))
+        .header("X-Sim-Session-Id", "sess-op")
+        .json(&json!({"branch": "001", "ages": [30]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dp_ok.status(), 200);
+
+    // Operator routes fail with 401 when missing or using wrong token.
+    assert_eq!(
+        http.post(format!("{op_base}/__sim/reset"))
+            .json(&json!({"session_id": "sess-op", "seed": 5}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.post(format!("{op_base}/__sim/faults"))
+            .header("Authorization", "Bearer wrong-token")
+            .json(&json!({
+                "fault_id": "f-unauth",
+                "endpoint_id": "quote_plans",
+                "kind": { "type": "http5xx", "status": 503 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{op_base}/__sim/state/sess-op"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Operator routes succeed with valid Bearer token.
+    assert_eq!(
+        http.post(format!("{op_base}/__sim/reset"))
+            .header("Authorization", "Bearer op-secret-token-v1")
+            .json(&json!({"session_id": "sess-op", "seed": 5}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{op_base}/__sim/faults"))
+            .header("Authorization", "Bearer op-secret-token-v1")
+            .json(&json!({
+                "fault_id": "f-auth",
+                "endpoint_id": "quote_plans",
+                "session_id": "sess-op",
+                "kind": { "type": "http5xx", "status": 503 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{op_base}/__sim/state/sess-op"))
+            .header("Authorization", "Bearer op-secret-token-v1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let _ = op_child.kill();
+    let _ = op_child.wait();
+
+    // 4. Non-loopback with loopback-only `--control-bind`:
+    // data-plane listener returns 403 on operator routes, while loopback control port serves them
+    // and rejects data-plane routes with 404.
+    let data_port = free_loopback_port();
+    let ctrl_port = free_loopback_port();
+    let data_base = format!("http://127.0.0.1:{data_port}");
+    let ctrl_base = format!("http://127.0.0.1:{ctrl_port}");
+    let mut split_child = Command::new(bin)
+        .args([
+            "serve-api",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--bind",
+            &format!("0.0.0.0:{data_port}"),
+            "--allow-non-loopback",
+            "--control-bind",
+            &format!("127.0.0.1:{ctrl_port}"),
+            "--telescope-mode",
+            "d0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_healthz(&http, &data_base).await;
+    wait_for_healthz(&http, &ctrl_base).await;
+
+    // Data plane works on data port; operator routes return 403 on data port.
+    assert_eq!(
+        http.post(format!("{data_base}/v1/plans/quote"))
+            .header("X-Sim-Session-Id", "sess-ctrl")
+            .json(&json!({"branch": "001", "ages": [30]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{data_base}/__sim/reset"))
+            .json(&json!({"session_id": "sess-ctrl"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.post(format!("{data_base}/__sim/faults"))
+            .json(&json!({
+                "fault_id": "f-denied",
+                "endpoint_id": "quote_plans",
+                "kind": { "type": "http5xx", "status": 503 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http.get(format!("{data_base}/__sim/state/sess-ctrl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Control port serves operator routes and rejects data-plane routes with 404.
+    assert_eq!(
+        http.post(format!("{ctrl_base}/__sim/reset"))
+            .json(&json!({"session_id": "sess-ctrl", "seed": 9}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{ctrl_base}/__sim/faults"))
+            .json(&json!({
+                "fault_id": "f-ctrl",
+                "endpoint_id": "quote_plans",
+                "session_id": "sess-ctrl",
+                "kind": { "type": "http5xx", "status": 503 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{ctrl_base}/__sim/state/sess-ctrl"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.post(format!("{ctrl_base}/v1/plans/quote"))
+            .json(&json!({"branch": "001", "ages": [30]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let _ = split_child.kill();
+    let _ = split_child.wait();
     let _ = fs::remove_dir_all(&dir);
 }
 

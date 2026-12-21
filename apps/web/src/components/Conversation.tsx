@@ -1,3 +1,4 @@
+import { modelNotice, accessMessage } from '../lib/modelAccess';
 import { memo, useEffect, useRef, type ReactNode } from 'react';
 import { Renderer, type ComponentRegistry } from '@json-render/react';
 import { Streamdown, type ControlsConfig, type LinkSafetyConfig } from 'streamdown';
@@ -79,6 +80,9 @@ const AlexLine = memo(function AlexLine({
   onCardAction?: (payload: DynamicCardActionPayload) => void;
 }) {
   const { derived } = useSettingsStore();
+  if (modelNotice(turn)) {
+    return <article className="turn turn-alex" role="status"><p className="prose">{accessMessage}</p></article>;
+  }
   return (
     <article className="turn turn-alex" data-bt-enter="new">
       <p className="turn-author">

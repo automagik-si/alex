@@ -1307,6 +1307,14 @@ mod tests {
         ));
 
         // Untrusted X-Forwarded-Proto: http MUST NOT downgrade non-loopback hosts!
+        let local = Some("alex.localhost:18088");
+        assert!(!is_secure_request(local, Some("http")));
+        assert!(is_secure_request(local, Some("https")));
+        assert!(is_secure_request(Some("alex.localhost.example.org:18088"), None));
+        // Dev accepts every RFC 6761 `*.localhost` name as loopback, so the Arca
+        // authority above needs no special case.
+        assert!(check_same_origin(local, Some("http://alex.localhost:18088"), Some("same-origin"), None, None, false, false));
+        assert!(!check_same_origin(local, Some("http://alex.localhost:18089"), None, None, None, false, false));
         assert!(is_secure_request(Some("alex.example.test"), Some("http")));
         assert!(is_secure_request(Some("alex.example.test"), Some("http, http")));
         assert!(!is_secure_request(Some("127.0.0.1:7700"), None));
