@@ -17,6 +17,7 @@ use alex_agentd::alex_llm::{
     stub_oldest_images_keeping_newest, validate_fast_mode_for_model,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
+use alex_agentd::otel_export::{OtelAgentRole, OtelExporter, TurnOtelSpan};
 use alex_protocol::utc_ms;
 use alex_protocol::workflow::{CoreToPlugin, PluginToCore};
 use anyhow::Result;
@@ -351,11 +352,14 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             sem,
             run_id: cfg.run_id.clone(),
             session_id: cfg.run_id.clone(),
+            tui_run_id: None,
+            worker_logical_id: None,
             workspace: cfg.workspace.clone(),
             turn_progress: None,
             role_policy: Arc::new(cfg.role_policy.clone()),
             compact_at_tokens: cfg.compact_at_tokens,
             max_media_request_bytes: cfg.max_media_request_bytes,
+            steering_queue: None,
         },
     )
     .await?;
@@ -993,6 +997,12 @@ pub(crate) struct LoopOpts {
     pub run_id: String,
     /// Stable session identifier sent via `X-Alex-Session-ID` (+ `X-Session-ID`) for KV replica affinity.
     pub session_id: String,
+    /// Optional interactive TUI submission ID used exclusively to fence late TUI events across
+    /// cancel -> resubmit boundaries without perturbing the stable gateway `session_id`.
+    pub tui_run_id: Option<String>,
+    /// Logical task ID for subagent workers (distinct from per-instance `run_id`) so JSONL and
+    /// TUI progress events preserve the same logical `id` as `subagent_start` / `subagent_end`.
+    pub worker_logical_id: Option<String>,
     pub workspace: PathBuf,
     /// Optional live turn-progress recorder for interactive cancellation recovery (TUI).
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
@@ -1002,6 +1012,9 @@ pub(crate) struct LoopOpts {
     pub compact_at_tokens: Option<u64>,
     /// Optional proactive inline media request-body byte budget (`None` -> 10 MiB default).
     pub max_media_request_bytes: Option<usize>,
+    /// Optional interactive user steering queue `(raw_user_text, assembled_prompt)` populated
+    /// during automatic mid-turn compaction (`codex-rs` #66531) and drained right before the next LLM call.
+    pub steering_queue: Option<Arc<std::sync::Mutex<VecDeque<(String, String)>>>>,
 }
 
 #[allow(dead_code)]
@@ -1098,6 +1111,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
     let mut verifier = VerifierState::new(opts.verifier.clone());
     let mut turn_guard = TurnGuardState::default();
+    let otel = OtelExporter::from_env_for_gateway(&client.config.base_url, client.config.api_key.as_deref());
 
     // Optional RFC 0003 DataGuard + System-1 Lego Pipeline (0 B overhead when .alex/ config absent!).
     let mut dataguard = DataGuardSession::maybe_start(&opts.workspace).await?;
@@ -1374,6 +1388,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             if decision.should_compact {
                 let before_msgs = messages.len();
                 let comp_started = Instant::now();
+                opts.view.on_compaction_started(&opts.agent_label, decision.reason_label());
                 let mut stage_opt: Option<&'static str> = None;
 
                 if let Some(handle) = pending_prewarm.take() {
@@ -1440,7 +1455,28 @@ pub(crate) fn run_loop_on_messages<'a>(
                         comp_wall_ms,
                     );
                     TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
+                } else {
+                    opts.view.on_compaction_finished(&opts.agent_label);
                 }
+            }
+        }
+
+        // Drain any user steering messages submitted during automatic compaction BEFORE the
+        // next model call (`codex-rs` #66531) so steering applies immediately without waiting
+        // for `RunComplete`.
+        if let Some(sq) = opts.steering_queue.as_ref() {
+            let drained: Vec<(String, String)> = {
+                let mut g = sq.lock().unwrap_or_else(|e| e.into_inner());
+                g.drain(..).collect()
+            };
+            if !drained.is_empty() {
+                for (raw_text, steer_prompt) in drained {
+                    let preview: String = raw_text.lines().next().unwrap_or("").chars().take(72).collect();
+                    messages.push(ChatMessage::user_text(steer_prompt));
+                    opts.view.on_steering_accepted(&preview);
+                }
+                *known_input_tokens = estimate_messages_tokens(messages, &tools);
+                TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             }
         }
 
@@ -1542,6 +1578,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         let before_tokens = ov.input_tokens.unwrap_or(cur_known);
                         let before_msgs = messages.len();
                         let comp_started = Instant::now();
+                        opts.view.on_compaction_started(&opts.agent_label, "HTTP 400 context-overflow recovery");
                         let stage = compact_messages_tiered_async(
                             client,
                             messages,
@@ -1570,6 +1607,17 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "HTTP 400 context-overflow recovery",
                         );
                         log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len(), comp_wall_ms);
+                        if let Some(sq) = opts.steering_queue.as_ref() {
+                            let drained: Vec<(String, String)> = {
+                                let mut g = sq.lock().unwrap_or_else(|e| e.into_inner());
+                                g.drain(..).collect()
+                            };
+                            for (raw_text, steer_prompt) in drained {
+                                let preview: String = raw_text.lines().next().unwrap_or("").chars().take(72).collect();
+                                messages.push(ChatMessage::user_text(steer_prompt));
+                                opts.view.on_steering_accepted(&preview);
+                            }
+                        }
                         TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                         continue;
                     }
@@ -1682,6 +1730,70 @@ pub(crate) fn run_loop_on_messages<'a>(
         if let Some(sa) = &result.timing.gateway_headers.x_alex_speed_applied {
             economics.speed_applied = Some(sa.clone());
         }
+        if opts.alex_role == "subagent"
+            && let Some(sub_key) = opts.agent_label.strip_prefix("task:")
+        {
+            let ctx_pct = if result.usage.prompt_tokens > 0 && effective_ctx_window > 0 {
+                ((result.usage.prompt_tokens as f64 / f64::from(effective_ctx_window)) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            } else {
+                0
+            };
+            let handoff_pending = ctx_pct >= 85
+                || opts
+                    .single_window_budget
+                    .is_some_and(|(soft, _)| result.usage.prompt_tokens >= soft);
+            let effective_effort = result
+                .timing
+                .gateway_headers
+                .x_alex_effort_applied
+                .as_deref()
+                .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str());
+            let logical_id = opts.worker_logical_id.as_deref().unwrap_or(sub_key);
+            opts.view.on_subagent_progress_scoped(
+                logical_id,
+                Some(opts.run_id.as_str()),
+                opts.tui_run_id.as_deref(),
+                turn,
+                opts.max_turns,
+                Some(&client.config.model),
+                Some(effective_effort),
+                ctx_pct,
+                None,
+                handoff_pending,
+            );
+        } else if opts.alex_role == "orchestrator" {
+            let served_model = result
+                .timing
+                .gateway_headers
+                .x_alex_pool_served
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&client.config.model);
+            let effective_effort = result
+                .timing
+                .gateway_headers
+                .x_alex_effort_applied
+                .as_deref()
+                .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str());
+            let escalated = result
+                .timing
+                .gateway_headers
+                .x_alex_router_escalated
+                .unwrap_or(false);
+            let spin_cut = result
+                .timing
+                .gateway_headers
+                .x_alex_router_spin_cut
+                .unwrap_or(false);
+            opts.view.on_router_meta(
+                Some(served_model),
+                Some(effective_effort),
+                escalated,
+                spin_cut,
+            );
+        }
         if let Some(c) = result.timing.gateway_headers.x_alex_cost_usd {
             *economics.parent_cost_usd.get_or_insert(0.0) += c;
         }
@@ -1740,16 +1852,54 @@ pub(crate) fn run_loop_on_messages<'a>(
             prev_prefix_tokens = Some(next_prefix);
         }
 
+        let turn_elapsed = turn_started.elapsed();
         opts.view.on_turn_end(
             &opts.agent_label,
             turn,
-            turn_started.elapsed(),
+            turn_elapsed,
             &result.usage,
             &result.timing,
             result.tool_calls.len(),
             !result.content.is_empty(),
             result.finish_reason.as_deref(),
         );
+
+        if otel.is_enabled() {
+            let otel_model = result
+                .timing
+                .gateway_headers
+                .x_alex_pool_served
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| client.config.model.clone());
+            let otel_effort = result
+                .timing
+                .gateway_headers
+                .x_alex_effort_applied
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str().to_string());
+            otel.record_turn(TurnOtelSpan {
+                session_id: opts.session_id.clone(),
+                submission_id: opts.tui_run_id.clone(),
+                role: OtelAgentRole::from_role_str(opts.alex_role),
+                turn,
+                model: otel_model,
+                effort: otel_effort,
+                elapsed_ms: turn_elapsed.as_millis() as u64,
+                ttft_ms: result.timing.ttft_ms,
+                decode_tok_s: result.timing.decode_tok_s,
+                prompt_tokens: result.usage.prompt_tokens,
+                completion_tokens: result.usage.completion_tokens,
+                reasoning_tokens: result.usage.reasoning_tokens,
+                cached_tokens: result.usage.cached_tokens,
+                cached_tokens_reported: result.usage.cached_tokens_reported,
+                worker_count: orch.subagents_spawned,
+                router_escalated: result.timing.gateway_headers.x_alex_router_escalated.unwrap_or(false),
+                router_spin_cut: result.timing.gateway_headers.x_alex_router_spin_cut.unwrap_or(false),
+                verifier_status: None,
+            });
+        }
 
         turn_latencies.push(TurnLatency {
             turn,
@@ -2093,6 +2243,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             }
                         };
                     let prefill_before = verifier.prefill_tokens;
+                    let verifier_started = Instant::now();
                     let decision = run_visual_verifier_with_effort(
                         &v_client,
                         &mut verifier,
@@ -2103,6 +2254,33 @@ pub(crate) fn run_loop_on_messages<'a>(
                     .await;
                     let round_prefill = verifier.prefill_tokens.saturating_sub(prefill_before);
                     let v_effort_s = v_effort.as_str().to_string();
+                    if otel.is_enabled() {
+                        let v_status = match &decision {
+                            VerifierDecision::Approve { .. } => "approve",
+                            VerifierDecision::Unverified { .. } => "unverified",
+                            VerifierDecision::Reject { .. } => "reject",
+                        };
+                        otel.record_turn(TurnOtelSpan {
+                            session_id: opts.session_id.clone(),
+                            submission_id: opts.tui_run_id.clone(),
+                            role: OtelAgentRole::Verifier,
+                            turn,
+                            model: v_model.clone(),
+                            effort: v_effort_s.clone(),
+                            elapsed_ms: verifier_started.elapsed().as_millis() as u64,
+                            ttft_ms: None,
+                            decode_tok_s: 0.0,
+                            prompt_tokens: round_prefill,
+                            completion_tokens: 0,
+                            reasoning_tokens: 0,
+                            cached_tokens: 0,
+                            cached_tokens_reported: false,
+                            worker_count: 0,
+                            router_escalated: false,
+                            router_spin_cut: false,
+                            verifier_status: Some(v_status.to_string()),
+                        });
+                    }
                     match decision {
                         VerifierDecision::Approve { reason } => {
                             let post_digest = compute_workspace_digest(&opts.workspace).digest;
@@ -2477,12 +2655,20 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let workflows_c = opts.workflows.clone();
                 let role_policy_c = Arc::clone(&opts.role_policy);
                 let include_caps_c = opts.include_capabilities;
-                let run_id = opts.run_id.clone();
+                let session_id = opts.session_id.clone();
+                let tui_run_id_c = opts.tui_run_id.clone();
                 let ws = opts.workspace.clone();
                 let sub_metrics_c = Arc::clone(&turn_subagents);
                 let max_media_c = opts.max_media_request_bytes;
                 handles.push(tokio::spawn(async move {
-                    view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
+                    view_c.on_tool_start_scoped(
+                        &agent_c,
+                        tui_run_id_c.as_deref(),
+                        turn,
+                        Some(&tc.id),
+                        &tc.name,
+                        &tc.arguments,
+                    );
                     let t0 = Instant::now();
                     let (out, bench_rows) = if let Some(msg) = denied_msg {
                         (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
@@ -2507,7 +2693,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                             workflows_c,
                             role_policy_c,
                             view_c.clone(),
-                            &run_id,
+                            &session_id,
+                            tui_run_id_c.as_deref(),
                             &ws,
                             &tc.arguments,
                             sub_metrics_c,
@@ -2535,7 +2722,19 @@ pub(crate) fn run_loop_on_messages<'a>(
                     } else {
                         None
                     };
-                    view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
+                    view_c.on_tool_end_scoped(
+                        &agent_c,
+                        tui_run_id_c.as_deref(),
+                        turn,
+                        Some(&tc.id),
+                        &tc.name,
+                        elapsed,
+                        out.ok,
+                        out.output.len(),
+                        png_info,
+                        err_line.as_deref(),
+                        None,
+                    );
                     (tc, out, elapsed.as_millis() as u64, bench_rows, capture_digest)
                 }));
             }
@@ -2549,7 +2748,14 @@ pub(crate) fn run_loop_on_messages<'a>(
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
             let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
-                opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
+                opts.view.on_tool_start_scoped(
+                    &opts.agent_label,
+                    opts.tui_run_id.as_deref(),
+                    turn,
+                    Some(&tc.id),
+                    &tc.name,
+                    &tc.arguments,
+                );
                 let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
                     snapshot_file_for_diff(&opts.workspace, &tc.arguments)
                 } else {
@@ -2591,7 +2797,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                         opts.workflows.clone(),
                         Arc::clone(&opts.role_policy),
                         opts.view.clone(),
-                        &opts.run_id,
+                        &opts.session_id,
+                        opts.tui_run_id.as_deref(),
                         &opts.workspace,
                         &tc.arguments,
                         Arc::clone(&turn_subagents),
@@ -2631,9 +2838,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                 } else {
                     None
                 };
-                opts.view.on_tool_end_with_diff(
+                opts.view.on_tool_end_scoped(
                     &opts.agent_label,
+                    opts.tui_run_id.as_deref(),
                     turn,
+                    Some(&tc.id),
                     &tc.name,
                     elapsed,
                     out.ok,
@@ -3624,6 +3833,7 @@ async fn run_single_subagent_worker(
     role_policy: Arc<RolePolicy>,
     view_c: LiveView,
     parent_session_id: String,
+    tui_run_id: Option<String>,
     ws: PathBuf,
     task: ValidatedWorkerTask,
     subagent_metrics: Arc<TurnSubagentMetrics>,
@@ -3643,12 +3853,14 @@ async fn run_single_subagent_worker(
     } = task;
     let parent_model = parent_cfg.model.clone();
     let target_worker_model = resolved_target.model.clone();
-    let rid = format!("{parent_session_id}-{id}-{}", utc_ms() % 100_000);
+    static WORKER_INSTANCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let inst_seq = WORKER_INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rid = format!("{parent_session_id}-{id}-{}-{inst_seq}", utc_ms() % 100_000);
 
     let _batch_permit = sem_batch.acquire_owned().await.expect("batch semaphore open");
     let _global_permit = sem_global.acquire_owned().await.expect("semaphore open");
     let _active_worker_guard = subagent_metrics.enter();
-    view_c.on_subagent_start(&id, &display_role);
+    view_c.on_subagent_start_scoped(&id, Some(&rid), tui_run_id.as_deref(), &display_role);
     let sub_log = match plog.open_subagent(&id) {
         Ok(l) => l,
         Err(e) => {
@@ -3793,6 +4005,18 @@ async fn run_single_subagent_worker(
         "explicit_policy": role_policy.worker_explicit,
         "fallback_reason": Value::Null,
     }));
+    view_c.on_subagent_progress_scoped(
+        &id,
+        Some(&rid),
+        tui_run_id.as_deref(),
+        0,
+        max_turns,
+        Some(&worker_client.config.model),
+        Some(worker_client.config.thinking.as_str()),
+        0,
+        None,
+        false,
+    );
     // P1-2: byte-identical worker system prompt + shared tool schema; task_type & identity sit in tail.
     let sys = build_worker_system_prompt();
     let worker_prompt = build_task_worker_initial_user_message(
@@ -3839,16 +4063,19 @@ async fn run_single_subagent_worker(
         )),
         task_types: task_types_c.clone(),
         workflows: workflows_c.clone(),
-        agent_label: format!("task:{id}"),
+        agent_label: format!("task:{rid}"),
         view: view_c.clone(),
         sem: Arc::new(Semaphore::new(1)),
         run_id: rid.clone(),
         session_id: parent_session_id.clone(),
+        tui_run_id: tui_run_id.clone(),
+        worker_logical_id: Some(id.clone()),
         workspace: ws.clone(),
         turn_progress: None,
         role_policy: Arc::clone(&role_policy),
         compact_at_tokens: None,
         max_media_request_bytes,
+        steering_queue: None,
     };
 
     let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
@@ -3926,7 +4153,15 @@ async fn run_single_subagent_worker(
             let truncated_output =
                 res.status == "truncated_output" || looks_like_truncated_json(&res.final_answer);
             let worker_ok = res.status == "completed" && !truncated_output;
-            view_c.on_subagent_end(&id, worker_ok, res.turns, elapsed, &res.usage);
+            view_c.on_subagent_end_scoped(
+                &id,
+                Some(&rid),
+                tui_run_id.as_deref(),
+                worker_ok,
+                res.turns,
+                elapsed,
+                &res.usage,
+            );
             let reason_line = if worker_ok {
                 String::new()
             } else {
@@ -4020,7 +4255,15 @@ async fn run_single_subagent_worker(
         }
         Err(e) => {
             let wall_ms = started.elapsed().as_millis() as u64;
-            view_c.on_subagent_end(&id, false, 0, started.elapsed(), &TokenUsage::default());
+            view_c.on_subagent_end_scoped(
+                &id,
+                Some(&rid),
+                tui_run_id.as_deref(),
+                false,
+                0,
+                started.elapsed(),
+                &TokenUsage::default(),
+            );
             let bench_rec = TaskBenchRecord {
                 task_id: id.clone(),
                 task_type: task_type_name.clone(),
@@ -4093,7 +4336,8 @@ async fn execute_workflow_task(
     workflows: Arc<WorkflowRegistry>,
     role_policy: Arc<RolePolicy>,
     view: LiveView,
-    run_id: &str,
+    parent_session_id: &str,
+    tui_run_id: Option<&str>,
     workspace: &PathBuf,
     workflow_name: &str,
     workflow_args: Value,
@@ -4232,7 +4476,8 @@ async fn execute_workflow_task(
                 let task_types_c = task_types.clone();
                 let workflows_c = workflows.clone();
                 let view_c = view.clone();
-                let parent_session_id = run_id.to_string();
+                let parent_session_id = parent_session_id.to_string();
+                let tui_run_id_c = tui_run_id.map(str::to_string);
                 let ws = workspace.clone();
                 let wf_name = spec.name.clone();
                 let bench_sink = bench_records.clone();
@@ -4361,6 +4606,7 @@ async fn execute_workflow_task(
                         role_policy_c,
                         view_c,
                         parent_session_id,
+                        tui_run_id_c,
                         ws,
                         worker_task,
                         worker_metrics,
@@ -4485,6 +4731,7 @@ async fn execute_task_tool(
         Arc::new(RolePolicy::default()),
         view,
         run_id,
+        None,
         workspace,
         raw_args,
         Arc::new(TurnSubagentMetrics::default()),
@@ -4506,7 +4753,8 @@ async fn execute_task_tool_with_caps(
     workflows: Arc<WorkflowRegistry>,
     role_policy: Arc<RolePolicy>,
     view: LiveView,
-    run_id: &str,
+    parent_session_id: &str,
+    tui_run_id: Option<&str>,
     workspace: &PathBuf,
     raw_args: &str,
     subagent_metrics: Arc<TurnSubagentMetrics>,
@@ -4572,7 +4820,8 @@ async fn execute_task_tool_with_caps(
             workflows,
             Arc::clone(&role_policy),
             view,
-            run_id,
+            parent_session_id,
+            tui_run_id,
             workspace,
             wf_name,
             wf_args,
@@ -4707,7 +4956,8 @@ async fn execute_task_tool_with_caps(
             workflows,
             Arc::clone(&role_policy),
             view,
-            run_id,
+            parent_session_id,
+            tui_run_id,
             workspace,
             wf_name,
             wf_args,
@@ -4879,7 +5129,8 @@ async fn execute_task_tool_with_caps(
         let workflows_c = workflows.clone();
         let role_policy_c = Arc::clone(&role_policy);
         let view_c = view.clone();
-        let parent_session_id = run_id.to_string();
+        let parent_session_id = parent_session_id.to_string();
+        let tui_run_id_c = tui_run_id.map(str::to_string);
         let ws = workspace.clone();
         let worker_metrics = Arc::clone(&subagent_metrics);
         handles.push(tokio::spawn(async move {
@@ -4897,6 +5148,7 @@ async fn execute_task_tool_with_caps(
                 role_policy_c,
                 view_c,
                 parent_session_id,
+                tui_run_id_c,
                 ws,
                 task,
                 worker_metrics,

@@ -100,6 +100,23 @@ pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration)
         .context("building Alex HTTP client")
 }
 
+/// Build a redirect-disabled HTTPS-ready `reqwest::Client` with a bounded total request timeout
+/// (used by best-effort opt-in telemetry exporters so redirects can never forward auth headers).
+pub fn build_alex_http_client_no_redirect(timeout: Duration) -> Result<reqwest::Client> {
+    install_pq_provider();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(build_root_cert_store())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_backend_preconfigured(tls)
+        .build()
+        .context("building redirect-disabled Alex HTTP client")
+}
+
 /// Canonical Automagik Alex inference endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://llm.automagik.si/v1";
 /// Default Alex model alias on `https://llm.automagik.si/v1` (auto-routed paid orchestrator).
@@ -1549,6 +1566,10 @@ pub struct GatewayHeaders {
     pub x_alex_render: Option<String>,
     #[serde(rename = "x-alex-effort-applied", skip_serializing_if = "Option::is_none")]
     pub x_alex_effort_applied: Option<String>,
+    #[serde(rename = "x-alex-router-escalated", skip_serializing_if = "Option::is_none")]
+    pub x_alex_router_escalated: Option<bool>,
+    #[serde(rename = "x-alex-router-spin-cut", skip_serializing_if = "Option::is_none")]
+    pub x_alex_router_spin_cut: Option<bool>,
 }
 
 impl GatewayHeaders {
@@ -1571,6 +1592,13 @@ impl GatewayHeaders {
         let get_nonneg_f64 = |name: &str| -> Option<f64> {
             get_str(name)?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
         };
+        let get_bool = |name: &str| -> Option<bool> {
+            match get_str(name)?.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => None,
+            }
+        };
         Self {
             x_litellm_gateway: get_str("x-litellm-gateway"),
             x_litellm_response_duration_ms: get_ms("x-litellm-response-duration-ms"),
@@ -1590,7 +1618,12 @@ impl GatewayHeaders {
             x_alex_h0_sha: get_str("x-alex-h0-sha"),
             x_alex_replica: get_str("x-alex-replica"),
             x_alex_render: get_str("x-alex-render"),
-            x_alex_effort_applied: get_str("x-alex-effort-applied"),
+            x_alex_effort_applied: get_str("x-alex-effort-applied")
+                .or_else(|| get_str("x-alex-effort")),
+            x_alex_router_escalated: get_bool("x-alex-router-escalated")
+                .or_else(|| get_bool("x-alex-escalated")),
+            x_alex_router_spin_cut: get_bool("x-alex-router-spin-cut")
+                .or_else(|| get_bool("x-alex-spin-loop-cut")),
         }
     }
 
@@ -1619,6 +1652,8 @@ impl GatewayHeaders {
             && self.x_alex_replica.is_none()
             && self.x_alex_render.is_none()
             && self.x_alex_effort_applied.is_none()
+            && self.x_alex_router_escalated.is_none()
+            && self.x_alex_router_spin_cut.is_none()
     }
 }
 
