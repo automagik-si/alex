@@ -100,6 +100,23 @@ pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration)
         .context("building Alex HTTP client")
 }
 
+/// Build a redirect-disabled HTTPS-ready `reqwest::Client` with a bounded total request timeout
+/// (used by best-effort opt-in telemetry exporters so redirects can never forward auth headers).
+pub fn build_alex_http_client_no_redirect(timeout: Duration) -> Result<reqwest::Client> {
+    install_pq_provider();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(build_root_cert_store())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_backend_preconfigured(tls)
+        .build()
+        .context("building redirect-disabled Alex HTTP client")
+}
+
 /// Canonical Automagik Alex inference endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://llm.automagik.si/v1";
 /// Default Alex model alias on `https://llm.automagik.si/v1` (auto-routed paid orchestrator).

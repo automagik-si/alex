@@ -9,6 +9,8 @@ pub enum SlashKind {
     Compact,
     Clear,
     Tools,
+    Diff,
+    Lanes,
     Status,
     Help,
     Quit,
@@ -74,10 +76,24 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         kind: SlashKind::Tools,
     },
     SlashCommand {
+        name: "diff",
+        aliases: &["d"],
+        args_hint: "",
+        description: "Show workspace git diff (excluding .alex-scratch/)",
+        kind: SlashKind::Diff,
+    },
+    SlashCommand {
+        name: "lanes",
+        aliases: &["workers", "lane"],
+        args_hint: "[id|orchestrator]",
+        description: "Focus Orchestrator or a worker lane live stream (Ctrl+])",
+        kind: SlashKind::Lanes,
+    },
+    SlashCommand {
         name: "status",
         aliases: &["stats"],
         args_hint: "",
-        description: "Print current model, effort, TTFT, tok/s, KV-cache, and session log",
+        description: "Show grouped Model/Router, Context/KV, Workers & Verifier status",
         kind: SlashKind::Status,
     },
     SlashCommand {
@@ -139,6 +155,10 @@ mod tests {
         assert_eq!(parse_slash_line("/model alex-eco"), Some((SlashKind::Model, "alex-eco".into())));
         assert_eq!(parse_slash_line("/fast on"), Some((SlashKind::Fast, "on".into())));
         assert_eq!(parse_slash_line("/effort xhigh"), Some((SlashKind::Thinking, "xhigh".into())));
+        assert_eq!(parse_slash_line("/diff"), Some((SlashKind::Diff, String::new())));
+        assert_eq!(parse_slash_line("/d"), Some((SlashKind::Diff, String::new())));
+        assert_eq!(parse_slash_line("/lanes w-1"), Some((SlashKind::Lanes, "w-1".into())));
+        assert_eq!(parse_slash_line("/workers"), Some((SlashKind::Lanes, String::new())));
         assert_eq!(parse_slash_line("/q"), Some((SlashKind::Quit, String::new())));
         assert_eq!(parse_slash_line("not a command"), None);
 
