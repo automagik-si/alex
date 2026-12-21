@@ -864,6 +864,92 @@ fn live_http_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
+/// Normalize an operator/profile language tag (e.g. `"pt"`, `"pt-BR"`, `"en-US"`, `"es-419"`,
+/// `"zh-Hans-CN"`, `"zh-yue-HK"`) into the lowercase ISO-639 primary subtag expected by
+/// OpenAI-compatible `/v1/audio/transcriptions` (`"pt"`, `"en"`, `"es"`, `"zh"`).
+/// Enforces canonical BCP-47 (RFC 5646) subtag ordering & variant uniqueness:
+/// `lang [extlang{0,3}] [script] [region] [variant*]`.
+/// Returns `None` for empty, opt-out (`"auto"`, `"off"`, `"none"`), or structurally invalid tags.
+pub(crate) fn normalize_stt_language(raw: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Stage {
+        Extlang,
+        Script,
+        Region,
+        Variant,
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || trimmed.contains("--")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let mut subtags = trimmed.split('-');
+    let primary = subtags.next()?;
+    if !(2..=3).contains(&primary.len())
+        || !primary.bytes().all(|b| b.is_ascii_alphabetic())
+        || primary.eq_ignore_ascii_case("auto")
+        || primary.eq_ignore_ascii_case("off")
+        || primary.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+
+    let mut stage = Stage::Extlang;
+    let mut extlang_count = 0usize;
+    let mut seen_variants: Vec<String> = Vec::new();
+    for sub in subtags {
+        let len = sub.len();
+        let all_alpha = sub.bytes().all(|b| b.is_ascii_alphabetic());
+        let all_digit = sub.bytes().all(|b| b.is_ascii_digit());
+        if stage == Stage::Extlang && extlang_count < 3 && len == 3 && all_alpha {
+            extlang_count += 1;
+        } else if stage <= Stage::Script && len == 4 && all_alpha {
+            stage = Stage::Region;
+        } else if stage <= Stage::Region
+            && ((len == 2 && all_alpha) || (len == 3 && all_digit))
+        {
+            stage = Stage::Variant;
+        } else if (len == 4 && sub.as_bytes()[0].is_ascii_digit()) || (5..=8).contains(&len) {
+            let lower = sub.to_ascii_lowercase();
+            if seen_variants.contains(&lower) {
+                return None;
+            }
+            seen_variants.push(lower);
+            stage = Stage::Variant;
+        } else {
+            return None;
+        }
+    }
+    Some(primary.to_ascii_lowercase())
+}
+
+/// Resolve the effective `/v1/audio/transcriptions` language with strict operator-env precedence:
+/// nonempty `ALEX_LIVE_LANGUAGE` always wins (including `"auto"` or invalid values safely yielding
+/// `None` without falling back to repo config), otherwise falls back to `.alex/voice.json` `language`.
+pub(crate) fn resolve_stt_language(
+    cfg: &LiveVoiceConfig,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(raw) = read_env("ALEX_LIVE_LANGUAGE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return normalize_stt_language(trimmed);
+        }
+    }
+    cfg.voice_profile
+        .as_ref()
+        .and_then(|p| p.language.as_deref())
+        .and_then(normalize_stt_language)
+}
+
 async fn transcribe_utterance_stt_detailed(
     http: &reqwest::Client,
     stt_url: &str,
@@ -871,9 +957,29 @@ async fn transcribe_utterance_stt_detailed(
     samples_16k: &[i16],
     api_key: Option<&str>,
 ) -> (Result<String, String>, Option<u16>, u64) {
+    transcribe_utterance_stt_detailed_with_env(
+        http,
+        stt_url,
+        cfg,
+        samples_16k,
+        api_key,
+        |k| std::env::var(k).ok(),
+    )
+    .await
+}
+
+async fn transcribe_utterance_stt_detailed_with_env(
+    http: &reqwest::Client,
+    stt_url: &str,
+    cfg: &LiveVoiceConfig,
+    samples_16k: &[i16],
+    api_key: Option<&str>,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> (Result<String, String>, Option<u16>, u64) {
     let started = Instant::now();
     let wav_bytes = encode_mono_wav_16bit(samples_16k, VAD_SAMPLE_RATE);
-    let (content_type, body) = build_stt_multipart(&wav_bytes, &cfg.stt_model, None);
+    let stt_lang = resolve_stt_language(cfg, read_env);
+    let (content_type, body) = build_stt_multipart(&wav_bytes, &cfg.stt_model, stt_lang.as_deref());
     let Some(endpoint) = studio::Endpoint::new(
         stt_url,
         &cfg.llm_base_url,
@@ -5240,5 +5346,146 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn native_stt_multipart_sends_normalized_language_with_env_precedence() {
+        // 1. Unit checks on ISO-639 / BCP-47 normalization & opt-out values (`auto`/`off`/`none`).
+        assert_eq!(normalize_stt_language("pt").as_deref(), Some("pt"));
+        assert_eq!(normalize_stt_language("pt-BR").as_deref(), Some("pt"));
+        assert_eq!(normalize_stt_language("EN-us").as_deref(), Some("en"));
+        assert_eq!(normalize_stt_language("es-419").as_deref(), Some("es"));
+        assert_eq!(normalize_stt_language("zh-Hans-CN").as_deref(), Some("zh"));
+        assert_eq!(normalize_stt_language("zh-yue-HK").as_deref(), Some("zh"));
+        assert_eq!(normalize_stt_language("de-CH-1996").as_deref(), Some("de"));
+        assert_eq!(normalize_stt_language("de-1996-1901").as_deref(), Some("de"));
+        assert_eq!(normalize_stt_language("auto"), None);
+        assert_eq!(normalize_stt_language("AUTO"), None);
+        assert_eq!(normalize_stt_language("off"), None);
+        assert_eq!(normalize_stt_language("OFF"), None);
+        assert_eq!(normalize_stt_language("off-US"), None);
+        assert_eq!(normalize_stt_language("none"), None);
+        assert_eq!(normalize_stt_language("NONE"), None);
+        assert_eq!(normalize_stt_language("bad\nlang"), None);
+        assert_eq!(normalize_stt_language("123"), None);
+        assert_eq!(normalize_stt_language("pt-"), None);
+        assert_eq!(normalize_stt_language("pt--BR"), None);
+        assert_eq!(normalize_stt_language("pt-1"), None);
+        assert_eq!(normalize_stt_language("pt-12"), None);
+        assert_eq!(normalize_stt_language("pt-1234567890123"), None);
+        assert_eq!(normalize_stt_language("pt_BR"), None);
+        // Out-of-order / duplicate BCP-47 subtags MUST be rejected.
+        assert_eq!(normalize_stt_language("pt-BR-Hans"), None);
+        assert_eq!(normalize_stt_language("pt-BR-US"), None);
+        assert_eq!(normalize_stt_language("zh-Hans-Hant"), None);
+        assert_eq!(normalize_stt_language("zh-Hans-yue"), None);
+        assert_eq!(normalize_stt_language("de-1996-1996"), None);
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let origin = spawn_mock_http_server(move |head, body| {
+            assert!(head.starts_with("POST /v1/audio/transcriptions "));
+            captured_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).to_string());
+            (200, "application/json", br#"{"text":"zero um dois"}"#.to_vec())
+        })
+        .await;
+
+        let mut cfg = LiveVoiceConfig {
+            llm_base_url: format!("{origin}/v1"),
+            llm_model: "alex-voice".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: None,
+            stt_url: Some(format!("{origin}/v1/audio/transcriptions")),
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+            voice_persona_prompt: None,
+            voice_profile: Some(ConfinedVoiceProfile {
+                language: Some("pt-BR".into()),
+                ..ConfinedVoiceProfile::default()
+            }),
+        };
+
+        // Env precedence checks (pure, zero global env mutation).
+        assert_eq!(resolve_stt_language(&cfg, |_| None).as_deref(), Some("pt"));
+        assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "es-AR".into()))
+                .as_deref(),
+            Some("es")
+        );
+        assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "auto".into())),
+            None,
+            "ALEX_LIVE_LANGUAGE=auto must omit language instead of falling back to repo profile"
+        );
+        assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "off".into())),
+            None,
+            "ALEX_LIVE_LANGUAGE=off must omit language instead of sending literal 'off'"
+        );
+        assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "none".into())),
+            None,
+            "ALEX_LIVE_LANGUAGE=none must omit language instead of falling back to repo profile"
+        );
+        assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "bad\nval".into())),
+            None,
+            "invalid nonempty ALEX_LIVE_LANGUAGE must fail safe to None, not fall back to repo"
+        );
+        // When neither env nor repo profile sets language, native /v1/live defaults to None (omit).
+        let mut cfg_default = cfg.clone();
+        cfg_default.voice_profile = None;
+        assert_eq!(resolve_stt_language(&cfg_default, |_| None), None);
+
+        // 2. Real loopback HTTP multipart verification: `.alex/voice.json` language `"pt-BR"`
+        //    emits ISO-639-1 `name="language"\r\n\r\npt` on the wire!
+        let http = live_http_builder().build().unwrap();
+        let stt_url = cfg.stt_url.clone().unwrap();
+        let (res, status, _) = transcribe_utterance_stt_detailed_with_env(
+            &http,
+            &stt_url,
+            &cfg,
+            &[800i16; 480],
+            None,
+            |_| None,
+        )
+        .await;
+        assert_eq!(status, Some(200));
+        assert_eq!(res.unwrap(), "zero um dois");
+        let bodies = captured.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("name=\"language\"\r\n\r\npt\r\n"),
+            "native STT multipart MUST send normalized ISO-639-1 language part, got: {}",
+            bodies[0]
+        );
+
+        // 3. When profile sets `"auto"`, `language` form part is cleanly omitted.
+        cfg.voice_profile = Some(ConfinedVoiceProfile {
+            language: Some("auto".into()),
+            ..ConfinedVoiceProfile::default()
+        });
+        let (res2, status2, _) = transcribe_utterance_stt_detailed_with_env(
+            &http,
+            &stt_url,
+            &cfg,
+            &[800i16; 480],
+            None,
+            |_| None,
+        )
+        .await;
+        assert_eq!(status2, Some(200));
+        assert_eq!(res2.unwrap(), "zero um dois");
+        let bodies2 = captured.lock().unwrap().clone();
+        assert_eq!(bodies2.len(), 2);
+        assert!(
+            !bodies2[1].contains("name=\"language\""),
+            "language=auto must omit multipart language field"
+        );
     }
 }
