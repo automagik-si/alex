@@ -14,5 +14,6 @@ pub mod instance;
 pub mod journal;
 pub mod media;
 pub mod openai_realtime;
+pub mod otel_export;
 pub mod persona;
 pub mod updater;

@@ -1862,6 +1862,12 @@ impl Daemon {
                     }
                 }
                 if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                    // Backends that omit cached-token usage are reported as `n/a`, never as a 0% KV hit.
+                    let cached_s = if usage.cached_tokens_reported {
+                        usage.cached_tokens.to_string()
+                    } else {
+                        "n/a".to_string()
+                    };
                     daemon_ev.stamp_and_publish(
                         Event::Log {
                             level: "info".into(),
@@ -1871,7 +1877,7 @@ impl Daemon {
                                 ttft_ms.unwrap_or(0),
                                 decode_tok_s,
                                 usage.prompt_tokens,
-                                usage.cached_tokens,
+                                cached_s,
                                 usage.completion_tokens,
                                 usage.reasoning_tokens,
                             ),
@@ -2300,8 +2306,10 @@ impl Daemon {
         }
 
         let total_ms = turn_started.elapsed().as_millis() as u64;
-        let kv_hit_rate = if turn_usage.prompt_tokens > 0 {
-            Some(((turn_usage.cached_tokens as f64) / (turn_usage.prompt_tokens as f64)).clamp(0.0, 1.0))
+        // Only turns whose backend reported cached-token counts contribute to the KV hit rate.
+        let measured_prompt_tokens = turn_usage.measured_prompt_tokens();
+        let kv_hit_rate = if measured_prompt_tokens > 0 {
+            Some(((turn_usage.cached_tokens as f64) / (measured_prompt_tokens as f64)).clamp(0.0, 1.0))
         } else {
             None
         };
@@ -2323,7 +2331,7 @@ impl Daemon {
                     None
                 },
                 prompt_tokens: Some(turn_usage.prompt_tokens),
-                cached_tokens: Some(turn_usage.cached_tokens),
+                cached_tokens: turn_usage.cached_tokens_reported.then_some(turn_usage.cached_tokens),
                 kv_hit_rate,
                 reasoning_tokens: Some(turn_usage.reasoning_tokens),
                 model: Some(model.clone()),
@@ -6919,24 +6927,30 @@ fn parse_openai_messages(val: &Value) -> Option<Vec<ChatMessage>> {
 
 fn openai_usage_json(u: &TokenUsage) -> Value {
     let total = u.prompt_tokens.saturating_add(u.completion_tokens);
-    json!({
+    let mut obj = json!({
         "prompt_tokens": u.prompt_tokens,
         "completion_tokens": u.completion_tokens,
         "total_tokens": total,
-        "prompt_tokens_details": { "cached_tokens": u.cached_tokens },
         "completion_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
-    })
+    });
+    if u.cached_tokens_reported {
+        obj["prompt_tokens_details"] = json!({ "cached_tokens": u.cached_tokens });
+    }
+    obj
 }
 
 fn responses_usage_json(u: &TokenUsage) -> Value {
     let total = u.prompt_tokens.saturating_add(u.completion_tokens);
-    json!({
+    let mut obj = json!({
         "input_tokens": u.prompt_tokens,
         "output_tokens": u.completion_tokens,
         "total_tokens": total,
-        "input_tokens_details": { "cached_tokens": u.cached_tokens },
         "output_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
-    })
+    });
+    if u.cached_tokens_reported {
+        obj["input_tokens_details"] = json!({ "cached_tokens": u.cached_tokens });
+    }
+    obj
 }
 
 /// Strictly percent-decode a single HTTP path segment (`%XX` only, never `+` -> space),
@@ -8737,13 +8751,20 @@ impl Daemon {
             }
         }
 
-        let kv_hit_rate = {
+        let (kv_hit_rate, kv_hit_rate_measured) = {
             let s = self.session.lock().await;
-            let inp = s.telemetry.usage.prompt_tokens;
-            if inp == 0 {
-                1.0
+            let measured = s.telemetry.usage.measured_prompt_tokens();
+            if measured > 0 {
+                (
+                    ((s.telemetry.usage.cached_tokens as f64) / (measured as f64)).clamp(0.0, 1.0),
+                    Some(true),
+                )
+            } else if s.telemetry.usage.prompt_tokens > 0 {
+                // Positive prompt usage with zero reported cache counts: do not publish a fake 100%.
+                (0.0, Some(false))
             } else {
-                ((s.telemetry.usage.cached_tokens as f64) / (inp as f64)).clamp(0.0, 1.0)
+                // Fresh/idle daemon before any LLM prompts have been served.
+                (1.0, Some(false))
             }
         };
 
@@ -8756,6 +8777,7 @@ impl Daemon {
             repo_commit,
             binary_sha256: self.binary_sha256.clone(),
             kv_hit_rate,
+            kv_hit_rate_measured,
             system1_p95_ms: self.flight_recorder.system1_p95_ms().await,
             compliance_block_rate: self.flight_recorder.compliance_block_rate().await,
             uptime_s: self.started.elapsed().as_secs(),

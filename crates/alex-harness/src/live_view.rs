@@ -329,10 +329,11 @@ impl LiveView {
                 let dim = self.style("\x1b[2m");
                 let green = self.style("\x1b[32m");
                 let reset = self.style("\x1b[0m");
-                let cache_pct = if usage.prompt_tokens > 0 {
-                    (usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0
+                let cache_note = if usage.cached_tokens_reported && usage.prompt_tokens > 0 {
+                    let cache_pct = (usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0;
+                    format!("{green}cache {cache_pct:.0}%{reset}{dim}")
                 } else {
-                    0.0
+                    "cache n/a".to_string()
                 };
                 let mut lat_parts = Vec::new();
                 if let Some(t) = timing.ttft_ms {
@@ -355,7 +356,7 @@ impl LiveView {
                 };
                 let _ = writeln!(
                     err,
-                    "{cyan}[t{turn}]{reset} {dim}{secs:.2}s{lat_note} · in={in_tok} ({green}cache {cache_pct:.0}%{reset}{dim}) · out={out_tok} (reason={reason}){tools_note}{reset}",
+                    "{cyan}[t{turn}]{reset} {dim}{secs:.2}s{lat_note} · in={in_tok} ({cache_note}) · out={out_tok} (reason={reason}){tools_note}{reset}",
                     secs = elapsed.as_secs_f64(),
                     in_tok = fmt_count(usage.prompt_tokens),
                     out_tok = fmt_count(usage.completion_tokens),
@@ -367,10 +368,35 @@ impl LiveView {
     }
 
     pub fn on_tool_start(&self, agent: &str, turn: u64, name: &str, raw_args: &str) {
+        self.on_tool_start_with_id(agent, turn, None, name, raw_args);
+    }
+
+    pub fn on_tool_start_with_id(
+        &self,
+        agent: &str,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        raw_args: &str,
+    ) {
+        self.on_tool_start_scoped(agent, None, turn, call_id, name, raw_args);
+    }
+
+    pub fn on_tool_start_scoped(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        raw_args: &str,
+    ) {
         let summary = summarize_tool_args(name, raw_args);
         self.emit_tui(TuiEvent::ToolStart {
             agent: agent.to_string(),
+            run_id: run_id.map(str::to_string),
             turn,
+            call_id: call_id.map(str::to_string),
             name: name.to_string(),
             summary: summary.clone(),
         });
@@ -430,13 +456,50 @@ impl LiveView {
         error_line: Option<&str>,
         diff: Option<String>,
     ) {
+        self.on_tool_end_with_id(agent, turn, None, name, elapsed, ok, output_bytes, png, error_line, diff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_with_id(
+        &self,
+        agent: &str,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
+        self.on_tool_end_scoped(agent, None, turn, call_id, name, elapsed, ok, output_bytes, png, error_line, diff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_scoped(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
         let png_summary = png.map(|(label, w, h, sha)| {
             let short = &sha[..sha.len().min(12)];
             format!("{label} ({w}×{h}, sha={short})")
         });
         self.emit_tui(TuiEvent::ToolEnd {
             agent: agent.to_string(),
+            run_id: run_id.map(str::to_string),
             turn,
+            call_id: call_id.map(str::to_string),
             name: name.to_string(),
             elapsed_ms: elapsed.as_millis() as u64,
             ok,
@@ -491,13 +554,29 @@ impl LiveView {
     }
 
     pub fn on_subagent_start(&self, id: &str, role: &str) {
-        self.emit_tui(TuiEvent::SubagentStart { id: id.to_string(), role: role.to_string() });
+        self.on_subagent_start_scoped(id, None, None, role);
+    }
+
+    pub fn on_subagent_start_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        role: &str,
+    ) {
+        self.emit_tui(TuiEvent::SubagentStart {
+            id: id.to_string(),
+            role: role.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
                 "type": "subagent_start",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "role": role,
             })),
             ViewMode::Terminal { .. } => {
@@ -513,9 +592,119 @@ impl LiveView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_progress(
+        &self,
+        id: &str,
+        turn: u64,
+        max_turns: u64,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ctx_pct: u8,
+        active_tool: Option<&str>,
+        handoff_pending: bool,
+    ) {
+        self.on_subagent_progress_scoped(
+            id,
+            None,
+            None,
+            turn,
+            max_turns,
+            model,
+            effort,
+            ctx_pct,
+            active_tool,
+            handoff_pending,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_progress_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        turn: u64,
+        max_turns: u64,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ctx_pct: u8,
+        active_tool: Option<&str>,
+        handoff_pending: bool,
+    ) {
+        self.emit_tui(TuiEvent::SubagentProgress {
+            id: id.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+            turn,
+            max_turns,
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            ctx_pct: ctx_pct.min(100),
+            active_tool: active_tool.map(str::to_string),
+            handoff_pending,
+        });
+        if self.mode == ViewMode::EventsJsonl {
+            self.emit_json(json!({
+                "type": "subagent_progress",
+                "ts_utc_ms": utc_ms(),
+                "id": id,
+                "instance_id": instance_id,
+                "turn": turn,
+                "max_turns": max_turns,
+                "model": model,
+                "effort": effort,
+                "ctx_pct": ctx_pct.min(100),
+                "active_tool": active_tool,
+                "handoff_pending": handoff_pending,
+            }));
+        }
+    }
+
+    pub fn on_router_meta(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        escalated: bool,
+        spin_loop_cut: bool,
+    ) {
+        self.emit_tui(TuiEvent::RouterMeta {
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            escalated,
+            spin_loop_cut,
+        });
+        if self.mode == ViewMode::EventsJsonl {
+            self.emit_json(json!({
+                "type": "router_meta",
+                "ts_utc_ms": utc_ms(),
+                "model": model,
+                "effort": effort,
+                "escalated": escalated,
+                "spin_loop_cut": spin_loop_cut,
+            }));
+        }
+    }
+
     pub fn on_subagent_end(&self, id: &str, ok: bool, turns: u64, elapsed: Duration, usage: &TokenUsage) {
+        self.on_subagent_end_scoped(id, None, None, ok, turns, elapsed, usage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_end_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        ok: bool,
+        turns: u64,
+        elapsed: Duration,
+        usage: &TokenUsage,
+    ) {
         self.emit_tui(TuiEvent::SubagentEnd {
             id: id.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             ok,
             turns,
             elapsed_ms: elapsed.as_millis() as u64,
@@ -527,6 +716,7 @@ impl LiveView {
                 "type": "subagent_end",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "ok": ok,
                 "turns": turns,
                 "wall_ms": elapsed.as_millis() as u64,
@@ -548,6 +738,66 @@ impl LiveView {
                     fmt_count(usage.prompt_tokens),
                     fmt_count(usage.completion_tokens),
                 );
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_visual_verifier(
+        &self,
+        turn: u64,
+        decision: &str,
+        rejects: u64,
+        max_rejects: u32,
+        reason: &str,
+        truncated_attempts: &[crate::verifier::VerifierTruncatedAttempt],
+    ) {
+        self.emit_tui(TuiEvent::VisualVerifier {
+            turn,
+            decision: decision.to_string(),
+            rejects,
+            max_rejects,
+            detail: truncate_single_line(reason, 180),
+        });
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "visual_verifier",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "decision": decision,
+                "rejects": rejects,
+                "max_rejects": max_rejects,
+                "reason": reason,
+                "truncated_attempts": truncated_attempts,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let green = self.style("\x1b[1;32m");
+                let yellow = self.style("\x1b[1;33m");
+                let red = self.style("\x1b[1;31m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let snip = truncate_single_line(reason, 160);
+                match decision {
+                    "approve" => {
+                        let _ = writeln!(err, "  {green}✓ visual verifier approved{reset} {dim}(turn {turn}): {snip}{reset}");
+                    }
+                    "reject" => {
+                        let _ = writeln!(
+                            err,
+                            "  {red}✗ visual verifier rejected{reset} {dim}(turn {turn}, reject {rejects}/{max_rejects}): {snip}{reset}"
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "  {yellow}⚠ visual verifier {decision}{reset} {dim}(turn {turn}): {snip}{reset}"
+                        );
+                    }
+                }
                 let _ = err.flush();
             }
         }
@@ -589,13 +839,37 @@ impl LiveView {
         }
     }
 
-    pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
-        self.emit_tui(TuiEvent::Compaction {
-            stage: stage.to_string(),
-            before_tokens,
-            after_tokens,
-            reason: reason.to_string(),
+    pub fn on_compaction_started(&self, agent: &str, reason: &str) {
+        if agent == "orchestrator" {
+            self.emit_tui(TuiEvent::CompactionStarted {
+                compaction_id: None,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    pub fn on_compaction_finished(&self, agent: &str) {
+        if agent == "orchestrator" {
+            self.emit_tui(TuiEvent::CompactionFinished { compaction_id: None });
+        }
+    }
+
+    pub fn on_steering_accepted(&self, preview: &str) {
+        self.emit_tui(TuiEvent::SteeringAccepted {
+            preview: preview.to_string(),
         });
+    }
+
+    pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
+        if agent == "orchestrator" {
+            self.emit_tui(TuiEvent::Compaction {
+                compaction_id: None,
+                stage: stage.to_string(),
+                before_tokens,
+                after_tokens,
+                reason: reason.to_string(),
+            });
+        }
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -656,9 +930,25 @@ impl LiveView {
                         gw_s.push_str(&format!(" gw={gw}"));
                     }
                 }
+                let cached_s = if report.usage.cached_tokens_reported {
+                    report.usage.cached_tokens.to_string()
+                } else {
+                    "n/a".to_string()
+                };
+                let verifier_s = if report.verifier_calls > 0
+                    || report.status == "verifier_rejected"
+                    || (report.verifier_status != "not_run" && report.verifier_status != "disabled")
+                {
+                    format!(
+                        " verifier={}({}/{})",
+                        report.verifier_status, report.verifier_rejects, report.verifier_calls
+                    )
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     err,
-                    "{bold}{green}■ alex{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={} session={}",
+                    "{bold}{green}■ alex{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={}{verifier_s} session={}",
                     report.status,
                     report.turns,
                     report.wall_ms,
@@ -667,7 +957,7 @@ impl LiveView {
                     report.decode_tok_s,
                     report.e2e_tok_s,
                     report.usage.uncached_input(),
-                    report.usage.cached_tokens,
+                    cached_s,
                     report.usage.completion_tokens,
                     report.usage.reasoning_tokens,
                     report.orchestration.tool_calls_total,
@@ -675,6 +965,19 @@ impl LiveView {
                     report.pngs_inspected,
                     report.session_log
                 );
+                if (report.status == "verifier_rejected"
+                    || report.verifier_status == "rejected"
+                    || report.verifier_status == "unverified"
+                    || report.verifier_status == "skipped_low_headroom")
+                    && let Some(reason) = report.verifier_last_reason.as_deref()
+                    && !reason.trim().is_empty()
+                {
+                    let _ = writeln!(
+                        err,
+                        "  verifier_reason: {}",
+                        truncate_single_line(reason, 240)
+                    );
+                }
                 let _ = err.flush();
             }
         }
@@ -724,16 +1027,33 @@ pub fn summarize_tool_args(name: &str, raw_args: &str) -> String {
             format!("view_image({p})")
         }
         "task" | "spawn_agent" => {
+            if let Some(wf) = v.get("workflow").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return format!("{name}(workflow={wf})");
+            }
             let ids: Vec<String> = v
                 .get("tasks")
                 .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
                 .map(|arr| {
                     arr.iter()
                         .enumerate()
                         .map(|(i, t)| t.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("t{}", i + 1)))
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if v.get("objective").or_else(|| v.get("prompt")).and_then(Value::as_str).is_some() {
+                        vec![
+                            v.get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("task-1")
+                                .to_string(),
+                        ]
+                    } else {
+                        Vec::new()
+                    }
+                });
             format!("{name} ×{} [{}]", ids.len(), ids.join(", "))
         }
         _ => format!("{name}({})", truncate_single_line(raw_args, 80)),

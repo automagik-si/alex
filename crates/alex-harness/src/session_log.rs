@@ -169,6 +169,10 @@ pub struct TaskBenchRecord {
     pub task_type: String,
     pub parent_model: String,
     pub worker_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_route: Option<String>,
     pub fast: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_applied: Option<String>,
@@ -190,6 +194,8 @@ pub struct TaskBenchRecord {
     pub ok: bool,
     pub exit_reason: String,
     pub mutated_workspace: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutated_files: Vec<String>,
 }
 
 /// Per-operation (`read`, `edit`, `write`, `bash`, `grep`, `glob`, `task`, `compaction`, ...)
@@ -522,6 +528,7 @@ impl SessionLog {
                 "usage": {
                     "input": usage.uncached_input(),
                     "cacheRead": usage.cached_tokens,
+                    "cacheReadReported": usage.cached_tokens_reported,
                     "cacheWrite": 0,
                     "output": usage.completion_tokens,
                     "reasoningTokens": usage.reasoning_tokens,
@@ -714,6 +721,7 @@ impl SessionLog {
                 "prompt_tokens": usage.prompt_tokens,
                 "uncached_input_tokens": usage.uncached_input(),
                 "cached_tokens": usage.cached_tokens,
+                "cached_tokens_reported": usage.cached_tokens_reported,
                 "completion_tokens": usage.completion_tokens,
                 "reasoning_tokens": usage.reasoning_tokens,
             },
