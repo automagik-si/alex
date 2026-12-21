@@ -50,6 +50,8 @@ pub const RADIX_DEFER_NO_PRESSURE_PCT: u64 = 85;
 pub const RADIX_STANDARD_PCT: u64 = 78;
 pub const RADIX_EARLY_RELIEF_PCT: u64 = 60;
 pub const RADIX_PREWARM_RATIO_PCT: u64 = 80;
+/// Minimum allowed explicit `--compact-at-tokens` ceiling so misconfiguration cannot thrash.
+pub const COMPACTION_MIN_CAP_TOKENS: u64 = 16_384;
 const WARM_FORK_HEADROOM_TOKENS: u64 = 2_800;
 
 /// Operating zone chosen by [`decide_radix_compaction`].
@@ -111,6 +113,15 @@ impl RadixCompactionDecision {
 
 /// Pure, calibrated 3-zone Radix-native compaction trigger (`automagik-si/alexandria#46`).
 pub fn decide_radix_compaction(obs: &RadixCompactionInput) -> RadixCompactionDecision {
+    decide_radix_compaction_with_cap(obs, None)
+}
+
+/// Same calibrated 3-zone trigger as [`decide_radix_compaction`], with an optional explicit
+/// `--compact-at-tokens` ceiling so 262K windows can proactively compact at e.g. 100K–120K.
+pub fn decide_radix_compaction_with_cap(
+    obs: &RadixCompactionInput,
+    compact_at_tokens: Option<u64>,
+) -> RadixCompactionDecision {
     let w = obs.context_window as u64;
     let high_pressure = obs.last_kv_pressure.is_some_and(|p| p >= RADIX_HIGH_KV_PRESSURE);
     let cold_evicted = obs.last_kv_hit_pct.is_some_and(|h| h < RADIX_COLD_EVICTED_HIT_PCT);
@@ -129,7 +140,12 @@ pub fn decide_radix_compaction(obs: &RadixCompactionInput) -> RadixCompactionDec
         (RadixCompactionZone::Standard, RADIX_STANDARD_PCT, true)
     };
 
-    let threshold_tokens = (w.saturating_mul(threshold_pct)) / 100;
+    let mut threshold_tokens = (w.saturating_mul(threshold_pct)) / 100;
+    if let Some(cap) = compact_at_tokens
+        && cap > 0
+    {
+        threshold_tokens = threshold_tokens.min(cap.max(COMPACTION_MIN_CAP_TOKENS));
+    }
     let prewarm_tokens = (threshold_tokens.saturating_mul(RADIX_PREWARM_RATIO_PCT)) / 100;
     let enough_msgs = obs.message_count > 6;
     let should_compact = enough_msgs && obs.est_tokens >= threshold_tokens && threshold_tokens > 0;
@@ -2002,5 +2018,31 @@ mod tests {
         assert!(serialized.contains("NEW_TURN_APPENDED_DURING_PREWARM"), "{serialized}");
         assert!(serialized.contains("LATEST_USER_TURN_AFTER_PREWARM"), "{serialized}");
         assert!(!serialized.contains("OLD_TURN_0"), "older middle must be folded: {serialized}");
+    }
+
+    #[test]
+    fn compact_at_tokens_caps_262k_proactive_compaction_and_prewarm() {
+        let obs = RadixCompactionInput {
+            est_tokens: 112_000,
+            context_window: 262_144,
+            message_count: 20,
+            last_kv_hit_pct: None,
+            last_kv_pressure: None,
+        };
+        let uncapped = decide_radix_compaction_with_cap(&obs, None);
+        assert!(!uncapped.should_compact);
+        assert_eq!(uncapped.threshold_tokens, (262_144 * 78) / 100);
+
+        let capped = decide_radix_compaction_with_cap(&obs, Some(110_000));
+        assert!(capped.should_compact);
+        assert_eq!(capped.threshold_tokens, 110_000);
+
+        let prewarm_obs = RadixCompactionInput { est_tokens: 90_000, ..obs };
+        let prewarm = decide_radix_compaction_with_cap(&prewarm_obs, Some(110_000));
+        assert!(!prewarm.should_compact);
+        assert!(prewarm.should_prewarm);
+
+        let min_clamped = decide_radix_compaction_with_cap(&obs, Some(1_000));
+        assert_eq!(min_clamped.threshold_tokens, COMPACTION_MIN_CAP_TOKENS);
     }
 }

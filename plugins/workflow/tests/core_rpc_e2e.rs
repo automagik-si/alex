@@ -288,6 +288,8 @@ return {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
