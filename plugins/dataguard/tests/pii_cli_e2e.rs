@@ -433,10 +433,62 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     assert_eq!(v_json["purge_events"], 1);
     assert_eq!(v_json["viewer_register_events"], 1);
     assert_eq!(v_json["viewer_revoke_events"], 1);
+    assert_eq!(v_json["hwm_bind_events"], 1);
     assert_eq!(v_json["pii_leak_findings"], 0);
     assert_eq!(v_json["head_anchor_verified"], true);
     let verified_head = v_json["head_hash"].as_str().unwrap().to_string();
     let verified_entries = v_json["entries"].as_u64().unwrap().to_string();
+
+    // 7a-ii. Issue #94 CLI ancestor verification (--expected-ancestor-seq + --expected-ancestor-head)
+    let first_receipt_line = fs::read_to_string(store_dir.join("pii_receipts.jsonl"))
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let first_receipt: Value = serde_json::from_str(&first_receipt_line).unwrap();
+    let ancestor1_hash = first_receipt["event_hash"].as_str().unwrap().to_string();
+    let verify_anc_ok = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--pubkey-file",
+            ledger_pk_file.to_str().unwrap(),
+            "--expected-ancestor-seq",
+            "1",
+            "--expected-ancestor-head",
+            &ancestor1_hash,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_anc_ok.status.success(),
+        "audit-verify with valid ancestor MUST pass: {}",
+        String::from_utf8_lossy(&verify_anc_ok.stderr)
+    );
+    let verify_anc_bad = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--pubkey-file",
+            ledger_pk_file.to_str().unwrap(),
+            "--expected-ancestor-seq",
+            "1",
+            "--expected-ancestor-head",
+            &"0".repeat(128),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !verify_anc_bad.status.success(),
+        "audit-verify with wrong ancestor hash MUST fail"
+    );
 
     // 7b. Out-of-band --expected-signing-pks-hash + --expected-seq + --expected-head passes when
     //     matching and fails on hash or head mismatch; --allow-self-attested-key labels trust.
@@ -608,6 +660,90 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     );
     let bad_json: Value = serde_json::from_slice(&bad_verify.stdout).unwrap();
     assert_eq!(bad_json["valid"], false);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn pii_serve_reveal_handles_sigterm_cleanly_r7_7() {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "alex-dg-pii-sigterm-e2e-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let store_dir = tmp.join("store");
+    let key_file = tmp.join("master.key");
+    let hwm_file = tmp.join("reveal.hwm.json");
+
+    let init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-sigterm",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--high-water-file",
+            hwm_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));
+
+    let mut child = Command::new(bin())
+        .args([
+            "pii",
+            "serve-reveal",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--high-water-file",
+            hwm_file.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--allow-insecure-loopback-http",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for the listening banner on stderr so signal handlers are installed.
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = std::io::BufReader::new(stderr);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0 && line.contains("listening on"), "unexpected banner: {line}");
+
+    // Send SIGTERM to the child process and confirm clean exit (exit code 0).
+    let pid = child.id() as libc::pid_t;
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill(SIGTERM) failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pii serve-reveal did not exit cleanly within 5s after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        status.success(),
+        "pii serve-reveal must exit 0 on SIGTERM (got {status:?})"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

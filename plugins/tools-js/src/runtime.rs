@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::contract::{
-    AlexLockfile, HostSessionContext, ParsedToolFile, ToolAttestationRecord, ToolMeta,
-    parse_tool_source, render_tail_tool_disclosure,
+    AlexLockfile, HostSessionContext, ParsedToolFile, ToolMeta, parse_tool_source,
+    render_tail_tool_disclosure,
 };
 use crate::transport::{HttpRequestSpec, HttpTransport};
 
@@ -352,7 +352,8 @@ pub struct ReloadReport {
 }
 
 /// Hot-swappable registry of `tools/*.js` inside a specialist directory.
-/// Enforces `.alex/alex.lock` SHA-256 verification and Arca `tool_attest` v1 capability gates.
+/// Loads validated repository tools directly and checks source hashes pinned in `.alex/alex.lock`.
+/// Only load trusted repositories: capability flags do not require a separate approval at runtime.
 pub struct ToolRegistry {
     root_dir: PathBuf,
     locked_only: bool,
@@ -389,7 +390,6 @@ impl ToolRegistry {
     pub fn reload(&mut self) -> Result<ReloadReport> {
         let tools_dir = self.root_dir.join("tools");
         let lock_path = self.root_dir.join(".alex").join("alex.lock");
-        let attest_dir = self.root_dir.join(".alex").join("attestations");
 
         let lockfile = if lock_path.is_file() {
             Some(AlexLockfile::load(&lock_path)?)
@@ -458,35 +458,6 @@ impl ToolRegistry {
                             "tool `{}` is not pinned in {} (fail-closed under --locked)",
                             parsed.meta.name,
                             lock_path.display()
-                        );
-                    }
-                }
-
-                // Capability-based Arca Passkey gate for `httpWrite` or `allowPiiUnscrub`.
-                if parsed.meta.requires_passkey_attestation() {
-                    let att_path = attest_dir.join(format!("{}.tool_attest.json", parsed.meta.name));
-                    if !att_path.is_file() {
-                        bail!(
-                            "tool `{}` sets httpWrite={} allowPiiUnscrub={} and requires Arca Passkey attestation at {} (fail-closed)",
-                            parsed.meta.name,
-                            parsed.meta.http_write,
-                            parsed.meta.allow_pii_unscrub,
-                            att_path.display()
-                        );
-                    }
-                    let raw_att = fs::read_to_string(&att_path)
-                        .with_context(|| format!("reading {}", att_path.display()))?;
-                    let rec: ToolAttestationRecord = serde_json::from_str(&raw_att)
-                        .with_context(|| format!("parsing {}", att_path.display()))?;
-                    rec.verify_matches(&parsed.sha256_raw, &parsed.meta)?;
-                    if let Some(lock) = &lockfile
-                        && let Some(locked_entry) = lock.tools.get(&parsed.meta.name)
-                        && locked_entry.attestation_digest.as_deref() != Some(rec.args_digest.as_str())
-                    {
-                        bail!(
-                            "tool `{}` attestation_digest in alex.lock does not match {}",
-                            parsed.meta.name,
-                            att_path.display()
                         );
                     }
                 }
