@@ -74,7 +74,13 @@ import {
   type CanonicalTurn,
 } from '../lib/canonicalSession';
 import type { ConnectState, ExploreReport, ExploreStep } from '../lib/connect';
-import { subscribeExtractEvents, type ExtractProgressEvent, type ExtractSummaryEvent } from '../lib/extract';
+import {
+  collectActiveExtractJobIds,
+  createLazyExtractStream,
+  type ExtractProgressEvent,
+  type ExtractSummaryEvent,
+  type LazyExtractStream,
+} from '../lib/extract';
 import {
   CURATED_PETS,
   createAlexJob,
@@ -797,6 +803,11 @@ export function useAlex(
 
   const authReady = identityBridge?.authReady ?? true;
   const allowCanonicalSession = authReady && Boolean(identityBridge?.allowOwnerIdentity);
+  const extractStreamRef = useRef<LazyExtractStream | null>(null);
+  const syncStepTwo = useCallback((next: StepTwo) => {
+    live.current.stepTwo = next;
+    extractStreamRef.current?.sync({ stepTwoOpen: next === 'open' });
+  }, []);
   const canonicalStreams = useRef<
     Map<string, { mixed: MixedResponseStream; channel: SpecChannel; consumed: number; flushed: boolean }>
   >(new Map());
@@ -966,6 +977,7 @@ export function useAlex(
           live.current.originChosen = false;
           live.current.origin = null;
           live.current.stepTwo = 'none';
+          extractStreamRef.current?.reset();
           live.current.invites.clear();
           live.current.wizards = [];
           live.current.activeCards = [];
@@ -990,15 +1002,15 @@ export function useAlex(
     };
   }, [allowCanonicalSession, applyCanonicalSnapshotToUi, runner]);
 
-  // Authoritative single-immutable-session hydration + live zero-PII extraction stream.
+  // Authoritative single-immutable-session hydration + lazy zero-PII extraction stream.
   // 1) Reconcile with ~/.alex/live-runtime/ui-session.json first so browser refresh,
   //    another device/tab, or a server restart resumes the EXACT live screen.
-  // 2) Connect to /_alex/connect/extract/events right after hydration so live or
-  //    persisted extraction cards patch seamlessly in place with zero duplicates.
+  // 2) Keep /_alex/connect/extract/events strictly lazy: 0 idle EventSource sockets on
+  //    boot; only open while Step II is open or an extraction job is actively running,
+  //    closing cleanly once idle so Chrome's 6-socket HTTP/1.1 pool is never starved.
   useEffect(() => {
     if (!authReady) return;
     let cancelled = false;
-    let unsubExtract: (() => void) | null = null;
 
     const hydrateFromServer = (s: PersistedUiSession) => {
       const normalizedTurns = normalizeRestoredTurns(s.turns);
@@ -1197,34 +1209,37 @@ export function useAlex(
 
       sessionMeta.current.hydrated = true;
 
-      // Lazy-gate `/_alex/connect/extract/events` SSE: only connect when Step II is settled
-      // or an extraction job is already tracked, preventing HTTP/1.1 6-socket starvation on boot.
-      if (live.current.stepTwo === 'done' || live.current.extractTurns.size > 0) {
-        unsubExtract = subscribeExtractEvents({
-          onSnapshot: (jobs) => {
-            for (const j of jobs) {
-              upsertJob(j.progress, j.label, j.summary);
-            }
-          },
-          onProgress: (progress, meta) => {
-            upsertJob(progress, meta.label, null);
-          },
-          onSummary: (jobId, summary) => {
-            const existing = live.current.extractTurns.get(jobId);
-            if (!existing) return;
-            amend(existing.turnId, extractSummaryPatches(summary));
-            patch(existing.turnId, {
-              prose: formatExtractSummaryHeadline(summary),
-              meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
-            });
-          },
-        });
-      }
+      const stream = createLazyExtractStream({
+        onSnapshot: (jobs) => {
+          for (const j of jobs) {
+            upsertJob(j.progress, j.label, j.summary);
+          }
+        },
+        onProgress: (progress, meta) => {
+          upsertJob(progress, meta.label, null);
+        },
+        onSummary: (jobId, summary) => {
+          const existing = live.current.extractTurns.get(jobId);
+          if (!existing) return;
+          amend(existing.turnId, extractSummaryPatches(summary));
+          patch(existing.turnId, {
+            prose: formatExtractSummaryHeadline(summary),
+            meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
+          });
+        },
+      });
+      extractStreamRef.current = stream;
+      stream.sync({
+        authReady: true,
+        stepTwoOpen: live.current.stepTwo === 'open',
+        restoredActiveJobIds: collectActiveExtractJobIds(live.current.turns),
+      });
     })();
 
     return () => {
       cancelled = true;
-      unsubExtract?.();
+      extractStreamRef.current?.dispose();
+      extractStreamRef.current = null;
     };
   }, [authReady, amend, ensureChannel, log, patch, push]);
 
@@ -1295,6 +1310,10 @@ export function useAlex(
             live.current.extractTurns = new Map(
               res.session.extractTurns.map((e) => [e.jobId, { turnId: e.turnId, label: e.label }]),
             );
+            extractStreamRef.current?.sync({
+              stepTwoOpen: res.session.stepTwo === 'open',
+              restoredActiveJobIds: collectActiveExtractJobIds(normalized),
+            });
             counters.current.turn = Math.max(counters.current.turn, res.session.counters.turn);
             counters.current.wire = Math.max(counters.current.wire, res.session.counters.wire);
             sessionMeta.current.lastSavedKey = JSON.stringify({
@@ -1733,7 +1752,7 @@ export function useAlex(
    * - Coding / GitHub origin: keeps the sleek slidy ConnectWizard.
    */
   const connectTurn = async (run: Run, origin: string, wait: string, editing = false) => {
-    live.current.stepTwo = 'open';
+    syncStepTwo('open');
     const turn = alexTurn(wait, { numeral: 'II', title: 'Conectar' });
     const state = (await live.current.connect.refresh()) ?? live.current.connect.current();
     if (!run.alive()) throw CANCELLED;
@@ -2086,7 +2105,7 @@ export function useAlex(
         amend(turn, [...vaultSealDonePatches(res.sealed, needsManual), ...collapseTool(turn)]);
         live.current.activeCards = live.current.activeCards.filter((c) => !(c.turn === turn && c.kind === 'vault-seal'));
         setShimmer((n) => n + 1);
-        live.current.stepTwo = 'done';
+        syncStepTwo('done');
         retireInvites();
         patch(turn, { meta: ['Alex Vault', `${res.vault.suite} · ${res.vault.entryCount} selada(s)`] });
 
@@ -2120,7 +2139,7 @@ export function useAlex(
       const origin = opts?.origin ?? live.current.origin ?? 'khal';
       userTurn({ text: opts?.preselected?.length ? 'Informar credenciais manualmente' : 'Adicionar serviços manualmente', seed: true });
       const turn = alexTurn('Abrindo conexão manual');
-      live.current.stepTwo = 'open';
+      syncStepTwo('open');
       live.current.wizards.push(turn);
       await say(run, turn, 'Escolha qualquer serviço que deseja conectar manualmente — cada credencial informada vai direto para o Alex Vault, nunca para o chat.');
       await draw(run, turn, connectWizardPatches(turn, origin, live.current.purpose));
@@ -2139,7 +2158,7 @@ export function useAlex(
       live.current.activeCards = live.current.activeCards.filter((c) => c.turn !== turn);
       const state = live.current.connect.current();
       const tally = connectTally(state);
-      live.current.stepTwo = tally.ready ? 'done' : 'later';
+      syncStepTwo(tally.ready ? 'done' : 'later');
       retireInvites();
       userTurn({ text: 'Pular por enquanto', seed: true });
       const reply = alexTurn('Deixando a porta aberta');
@@ -2158,7 +2177,7 @@ export function useAlex(
       const connected = outcome.connected.map((id) => sourceName(id, tally));
       const skipped = outcome.skipped.map((id) => SOURCES[id].name);
       const any = connected.length > 0;
-      live.current.stepTwo = any ? 'done' : 'later';
+      syncStepTwo(any ? 'done' : 'later');
       retireInvites();
       amend(turn, [...connectSettlePatches(any ? 'done' : 'skipped'), ...collapseTool(turn)]);
       await run.sleep(360);
@@ -3100,6 +3119,7 @@ export function useAlex(
     live.current.originChosen = false;
     live.current.origin = null;
     live.current.stepTwo = 'none';
+    extractStreamRef.current?.reset();
     live.current.invites.clear();
     live.current.wizards = [];
     live.current.activeCards = [];
