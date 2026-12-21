@@ -224,7 +224,7 @@ pub async fn run_tui_backend(
         };
 
         match cmd {
-            TuiCommand::Cancel => {}
+            TuiCommand::Cancel | TuiCommand::RefreshPersonal => {}
             TuiCommand::SetModel(m) => {
                 apply_model(&mut opts.llm, &m);
             }
@@ -1492,6 +1492,8 @@ pub async fn run_attached_tui_backend(
                     "Tool policy is managed by the attached canonical server.".to_string(),
                 ));
             }
+            // Only the personal bridge TUI emits this; the SSE stream keeps attach mode current.
+            TuiCommand::RefreshPersonal => {}
         }
     }
 

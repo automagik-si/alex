@@ -21,6 +21,7 @@ use crate::streaming::StreamController;
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
     pub workspace: PathBuf,
+    pub personal: bool,
     pub model: String,
     pub fast: bool,
     pub thinking: ThinkingLevel,
@@ -38,6 +39,7 @@ impl TuiConfig {
     pub fn with_defaults(workspace: PathBuf, model: String, thinking: ThinkingLevel, base_url: String) -> Self {
         Self {
             workspace,
+            personal: false,
             model,
             fast: false,
             thinking,
@@ -56,6 +58,7 @@ impl TuiConfig {
 /// Commands sent from the TUI to the Alex harness runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiCommand {
+    RefreshPersonal,
     Submit { text: String, file_mentions: Vec<String> },
     Cancel,
     SetModel(String),
@@ -69,6 +72,7 @@ pub enum TuiCommand {
 /// Live events pushed from the Alex harness runner into the TUI.
 #[derive(Debug, Clone)]
 pub enum TuiEvent {
+    PersonalHistory { user: bool, text: String },
     TurnStart {
         agent: String,
         turn: u64,
@@ -286,6 +290,14 @@ impl TuiApp {
     }
 
     fn push_welcome_banner(&mut self) {
+        if self.config.personal {
+            self.pending_scrollback.push(Line::from(vec![
+                Span::styled("  Alex  ", Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
+                Span::styled("Personal conversation", Style::default().fg(accent_violet())),
+            ]));
+            self.pending_scrollback.push(Line::default());
+            return;
+        }
         let cyan = accent_cyan();
         let violet = accent_violet();
         let muted = muted_gray();
@@ -342,6 +354,14 @@ impl TuiApp {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        if self.config.personal && ctrl && matches!(key.code, KeyCode::Char('r' | 'R')) {
+            if !self.busy {
+                self.outgoing_commands.push(TuiCommand::RefreshPersonal);
+                self.flash("Refreshing conversation…");
+            }
+            return;
+        }
 
         // Global: Ctrl+T toggles live reasoning_content drawer anytime.
         if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
@@ -488,7 +508,10 @@ impl TuiApp {
     pub fn refresh_popup(&mut self) {
         match self.composer.active_popup_trigger() {
             Some(ComposerPopupTrigger::Slash { query, start_byte, end_byte }) => {
-                let items = filter_slash_commands(&query);
+                let mut items = filter_slash_commands(&query);
+                if self.config.personal {
+                    items.retain(|item| matches!(item.kind, SlashKind::Quit | SlashKind::Help | SlashKind::Status));
+                }
                 if items.is_empty() {
                     self.popup = None;
                 } else {
@@ -559,7 +582,7 @@ impl TuiApp {
             return;
         }
 
-        let mentions = extract_file_mentions(trimmed);
+        let mentions = if self.config.personal { vec![] } else { extract_file_mentions(trimmed) };
         // Echo user prompt in Codex's clean shaded full-width row style.
         let bg = surface_bg();
         let row_style = Style::default().bg(bg);
@@ -596,6 +619,14 @@ impl TuiApp {
     }
 
     fn execute_slash(&mut self, kind: SlashKind, arg: &str) {
+        if self.config.personal && kind != SlashKind::Quit {
+            self.push_notice(match kind {
+                SlashKind::Help => "Ctrl+R refresh · ↑ previous message · Esc stop · /status connection · /quit exit",
+                SlashKind::Status => "Arca · Personal conversation · Host files and local tools disabled",
+                _ => "Unavailable in the personal conversation. Type /help for shortcuts.",
+            });
+            return;
+        }
         match kind {
             SlashKind::Quit => {
                 if self.busy {
@@ -788,6 +819,16 @@ impl TuiApp {
     pub fn handle_tui_event(&mut self, ev: TuiEvent) {
         let width = self.viewport_width.max(24);
         match ev {
+            TuiEvent::PersonalHistory { user, text } => {
+                let (prefix, color) = if user { ("› ", accent_cyan()) } else { ("• ", accent_violet()) };
+                for (i, line) in text.lines().enumerate() {
+                    self.pending_scrollback.push(Line::from(vec![
+                        Span::styled(if i == 0 { prefix } else { "  " }, Style::default().fg(color)),
+                        Span::raw(line.to_owned()),
+                    ]));
+                }
+                self.pending_scrollback.push(Line::default());
+            }
             TuiEvent::TurnStart { agent, turn } => {
                 if agent == "orchestrator" {
                     self.busy = true;

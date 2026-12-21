@@ -67,7 +67,11 @@ pub async fn run_tui(
     cmd_tx: mpsc::UnboundedSender<TuiCommand>,
     mut ev_rx: mpsc::UnboundedReceiver<TuiEvent>,
 ) -> Result<()> {
-    let file_index = WorkspaceFileIndex::spawn(config.workspace.clone());
+    let file_index = if config.personal {
+        WorkspaceFileIndex::disabled()
+    } else {
+        WorkspaceFileIndex::spawn(config.workspace.clone())
+    };
     let mut app = TuiApp::new(config, file_index);
 
     let _guard = TerminalGuard::enter()?;
@@ -242,6 +246,26 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn personal_chat_never_attaches_files_or_enables_tools() {
+        let mut config = TuiConfig::with_defaults(Default::default(), "Alex".into(), ThinkingLevel::Off, String::new());
+        config.personal = true;
+        config.tools_enabled = false;
+        let mut app = TuiApp::new(config, WorkspaceFileIndex::disabled());
+        let narrow = render_to_string(&app, 18, 6);
+        assert!(narrow.contains("Arca · Personal"));
+        for line in ["/tools on", "@notes.txt"] {
+            for c in line.chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert!(!app.config.tools_enabled);
+        assert_eq!(app.outgoing_commands, vec![TuiCommand::Submit {
+            text: "@notes.txt".into(), file_mentions: vec![],
+        }]);
     }
 
     #[test]
