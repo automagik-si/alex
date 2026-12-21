@@ -612,6 +612,26 @@ pub fn normalize_attach_base_url(raw: &str) -> Result<String> {
     if after_scheme.is_empty() || after_scheme.starts_with('/') {
         bail!("--attach URL is missing a host (got `{trimmed}`)");
     }
+    if base.starts_with("http://") {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let host_lower = host.to_ascii_lowercase();
+        let is_loopback = host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower == "::1"
+            || host_lower
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            bail!(
+                "plaintext http:// --attach is only permitted for loopback hosts (localhost, *.localhost, 127.0.0.0/8, ::1); use https:// for `{host}`"
+            );
+        }
+    }
     Ok(base)
 }
 
@@ -2258,6 +2278,12 @@ mod tests {
             normalize_attach_base_url("  http://localhost:8080/_alex/session/  ").unwrap(),
             "http://localhost:8080"
         );
+        assert_eq!(
+            normalize_attach_base_url("http://alex-hands.localhost:18088").unwrap(),
+            "http://alex-hands.localhost:18088"
+        );
+        assert!(normalize_attach_base_url("http://example.com:8080").is_err());
+        assert!(normalize_attach_base_url("https://example.com:8080").is_ok());
         assert!(normalize_attach_base_url("").is_err());
         assert!(normalize_attach_base_url("ws://localhost:8080").is_err());
         assert!(normalize_attach_base_url("http://").is_err());

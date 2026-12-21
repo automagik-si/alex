@@ -252,12 +252,26 @@ impl CanonicalSessionStore {
         let ts = now_ms();
         let mut needs_persist = false;
         let snapshot = match read_confined_regular_optional(&session_dir, SESSION_FILE)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<CanonicalSessionSnapshot>(&bytes).ok())
-            .filter(|s| s.schema == CANONICAL_SESSION_SCHEMA && !s.session_id.is_empty())
-        {
-            Some(mut loaded) => {
+            .with_context(|| {
+                format!(
+                    "reading canonical session {}",
+                    session_dir.join(SESSION_FILE).display()
+                )
+            })? {
+            Some(bytes) => {
+                let mut loaded: CanonicalSessionSnapshot = serde_json::from_slice(&bytes)
+                    .with_context(|| {
+                        format!(
+                            "corrupt canonical session {}",
+                            session_dir.join(SESSION_FILE).display()
+                        )
+                    })?;
+                if loaded.schema != CANONICAL_SESSION_SCHEMA || loaded.session_id.is_empty() {
+                    anyhow::bail!(
+                        "invalid canonical session schema/id in {}",
+                        session_dir.join(SESSION_FILE).display()
+                    );
+                }
                 // Reconcile any interrupted streaming turn left behind by a crash/restart.
                 let mut reconciled = false;
                 for turn in &mut loaded.turns {
@@ -1485,6 +1499,23 @@ mod tests {
                 "failed reset must NOT broadcast a fake session.reset event"
             );
         }
+
+        // Corrupt canonical.json must fail closed on open() and NEVER silently overwrite the file.
+        let corrupt_dir = temp_runtime("corrupt-open");
+        let corrupt_session_dir = corrupt_dir.join(SESSION_SUBDIR);
+        std::fs::create_dir_all(&corrupt_session_dir).unwrap();
+        let corrupt_path = corrupt_session_dir.join(SESSION_FILE);
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        assert!(
+            CanonicalSessionStore::open(corrupt_dir.clone()).is_err(),
+            "open() must fail closed on corrupt canonical.json instead of overwriting it"
+        );
+        assert_eq!(
+            std::fs::read(&corrupt_path).unwrap(),
+            b"{not valid json",
+            "open() must leave corrupt canonical.json untouched for forensic recovery"
+        );
+        let _ = std::fs::remove_dir_all(&corrupt_dir);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6350,10 +6350,16 @@ where
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\nevent: session.snapshot\ndata: {snap_json}\n\n"
             );
-            if stream.write_all(header.as_bytes()).await.is_err() {
+            let sse_write_timeout = Duration::from_secs(5);
+            if tokio::time::timeout(sse_write_timeout, async {
+                stream.write_all(header.as_bytes()).await?;
+                stream.flush().await
+            })
+            .await
+            .map_or(true, |r| r.is_err())
+            {
                 return;
             }
-            let _ = stream.flush().await;
             let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -6373,29 +6379,29 @@ where
                             None => std::future::pending::<()>().await,
                         }
                     } => {
-                        let _ = stream
-                            .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_expired\"}\n\n")
-                            .await;
-                        let _ = stream.flush().await;
+                        let _ = tokio::time::timeout(sse_write_timeout, async {
+                            stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_expired\"}\n\n").await?;
+                            stream.flush().await
+                        }).await;
                         break;
                     }
                     rev = revocations.recv() => {
                         match rev {
                             Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
-                                let _ = stream
-                                    .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                    .await;
-                                let _ = stream.flush().await;
+                                let _ = tokio::time::timeout(sse_write_timeout, async {
+                                    stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                    stream.flush().await
+                                }).await;
                                 break;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 if let Some(ref d) = bound_cookie_digest
                                     && !daemon.sessions.is_digest_active(d).await
                                 {
-                                    let _ = stream
-                                        .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                        .await;
-                                    let _ = stream.flush().await;
+                                    let _ = tokio::time::timeout(sse_write_timeout, async {
+                                        stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                        stream.flush().await
+                                    }).await;
                                     break;
                                 }
                             }
@@ -6407,16 +6413,21 @@ where
                         if let Some(ref d) = bound_cookie_digest
                             && !daemon.sessions.is_digest_active(d).await
                         {
-                            let _ = stream
-                                .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                .await;
-                            let _ = stream.flush().await;
+                            let _ = tokio::time::timeout(sse_write_timeout, async {
+                                stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                stream.flush().await
+                            }).await;
                             break;
                         }
-                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                        if tokio::time::timeout(sse_write_timeout, async {
+                            stream.write_all(b": keepalive\n\n").await?;
+                            stream.flush().await
+                        })
+                        .await
+                        .map_or(true, |r| r.is_err())
+                        {
                             break;
                         }
-                        let _ = stream.flush().await;
                     }
                     ev = rx.recv() => {
                         match ev {
@@ -6427,19 +6438,24 @@ where
                                 if let Some(ref d) = bound_cookie_digest
                                     && !daemon.sessions.is_digest_active(d).await
                                 {
-                                    let _ = stream
-                                        .write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n")
-                                        .await;
-                                    let _ = stream.flush().await;
+                                    let _ = tokio::time::timeout(sse_write_timeout, async {
+                                        stream.write_all(b"event: session.revoked\ndata: {\"reason\":\"session_revoked\"}\n\n").await?;
+                                        stream.flush().await
+                                    }).await;
                                     break;
                                 }
                                 last_seq = sess_ev.seq;
                                 if let Ok(data) = serde_json::to_string(&sess_ev) {
                                     let frame = format!("event: {}\ndata: {data}\n\n", sess_ev.event);
-                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                    if tokio::time::timeout(sse_write_timeout, async {
+                                        stream.write_all(frame.as_bytes()).await?;
+                                        stream.flush().await
+                                    })
+                                    .await
+                                    .map_or(true, |r| r.is_err())
+                                    {
                                         break;
                                     }
-                                    let _ = stream.flush().await;
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {

@@ -2714,7 +2714,20 @@ export function useAlex(
           setPresence({ phase: 'thinking', label: 'Alcançando meu motor' });
           return;
         }
-        // Fallback cleanly to local /v1/chat/completions when canonical endpoint is unavailable (404/offline).
+        // Fallback cleanly to local /v1/chat/completions ONLY when the canonical endpoint is unsupported (404/405/501).
+        // Never silently retry over /v1/chat/completions on 401/403/5xx/network timeout (risk of double inference).
+        if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+          userTurn({ text: message });
+          const reply = alexTurn('Erro no envio');
+          patch(reply, {
+            wait: null,
+            prose: `Não consegui enviar sua mensagem para a sessão canônica (${res.error || `HTTP ${res.status}`}). Tente novamente.`,
+            typing: false,
+            meta: ['Erro no motor'],
+          });
+          setPresence(READY);
+          return;
+        }
       }
 
       userTurn({ text: message });
