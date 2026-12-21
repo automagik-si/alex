@@ -76,7 +76,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.100.1"
           targets: ${{ matrix.musl && 'x86_64-unknown-linux-musl' || '' }}
 
       - name: Install musl-tools (static Linux build)
@@ -108,14 +108,18 @@ jobs:
       # can `alex update` seamlessly; switch archives to Core-only `alex` in Phase 2.
       - name: Build release binaries (native)
         if: ${{ !matrix.musl }}
-        run: cargo build --release -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-serve --bin alex-serve -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-dataguard --bin alex-dataguard -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd
+        run: |
+          cargo build --release -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-dataguard --bin alex-dataguard -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd
+          cargo build --release -p alex-serve --features mounts,live-tsx --bin alex-serve
 
       - name: Build static musl release binaries (universal Linux container portability)
         if: matrix.musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-serve --bin alex-serve -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-dataguard --bin alex-dataguard -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-dataguard --bin alex-dataguard -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd
+          cargo build --release --target x86_64-unknown-linux-musl -p alex-serve --features mounts,live-tsx --bin alex-serve
 
       - name: Smoke test built binaries
         run: |

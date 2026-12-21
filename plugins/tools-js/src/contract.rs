@@ -1081,7 +1081,54 @@ fn strip_tool_exports(
     Ok(out)
 }
 
-fn find_top_level_export_default(src: &str) -> Option<usize> {
+/// Remove optional `export const meta = { ... }` and `export const examples = [ ... ]`
+/// declarations and detect whether the remaining script uses modern `export default` or
+/// legacy top-level workflow syntax.
+///
+/// Returns `(runnable_source, is_modern_export_default)`.
+/// When `is_modern_export_default` is `true`, `export default` is rewritten to
+/// `const __tool_default =` so it can be evaluated inside the hardened function scope.
+pub fn prepare_merged_js_source(source: &str) -> (String, bool) {
+    let mut remove_spans: Vec<(usize, usize)> = Vec::new();
+    let extend_semi = |end: usize| -> usize {
+        let mut e = skip_ws(source.as_bytes(), end);
+        if e < source.len() && source.as_bytes()[e] == b';' {
+            e += 1;
+        }
+        e
+    };
+    if let Some((s, _, e)) = locate_export_const_literal(source, "meta", b'{', b'}') {
+        remove_spans.push((s, extend_semi(e)));
+    }
+    if let Some((s, _, e)) = locate_export_const_literal(source, "examples", b'[', b']') {
+        remove_spans.push((s, extend_semi(e)));
+    }
+    remove_spans.sort_by_key(|(s, _)| *s);
+
+    let mut stripped = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (s, e) in remove_spans {
+        if s > cursor {
+            stripped.push_str(&source[cursor..s]);
+        }
+        cursor = e;
+    }
+    if cursor < source.len() {
+        stripped.push_str(&source[cursor..]);
+    }
+
+    if let Some(idx) = find_top_level_export_default(&stripped) {
+        let mut out = String::with_capacity(stripped.len() + 32);
+        out.push_str(&stripped[..idx]);
+        out.push_str("const __tool_default =");
+        out.push_str(&stripped[idx + "export default".len()..]);
+        (out, true)
+    } else {
+        (stripped, false)
+    }
+}
+
+pub(crate) fn find_top_level_export_default(src: &str) -> Option<usize> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;

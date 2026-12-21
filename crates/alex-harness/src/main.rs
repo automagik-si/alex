@@ -26,7 +26,9 @@ use alex_harness::plugins::{
 };
 use alex_harness::roles::{RoleCliOverrides, RolePolicy, RolesFile};
 use alex_harness::session_log::default_sessions_root;
-use alex_harness::tui_session::{TuiSessionOptions, launch_interactive_tui};
+use alex_harness::tui_session::{
+    AttachedTuiOptions, TuiSessionOptions, launch_attached_tui, launch_interactive_tui,
+};
 use alex_protocol::utc_ms;
 use anyhow::{Context, Result, bail};
 
@@ -88,6 +90,7 @@ async fn main() -> Result<()> {
         }
         Some("stop") => return run_stop_cmd(),
         Some("tui") => return run_tui(&args[1..]).await,
+        Some("--attach") => return run_tui(&args).await,
         Some("models") => return run_models(&args[1..]).await,
         Some("run") => return run_headless(&args[1..]).await,
         // Third-party installed plugin passthrough (`~/.alex/plugins/alex-<cmd>`), else headless prompt.
@@ -240,8 +243,11 @@ fn render_help(topics: &[&str]) -> String {
              FEATURES:\n  \
                Native scrollback (no alt-screen), fuzzy @file picker, streaming markdown,\n  \
                colored unified diffs, collapsible reasoning drawer (Ctrl+T), and live\n  \
-               /model, /thinking, and /fast slash commands.\n\n\
+               /model, /thinking, /fast, and /new slash commands.\n\n\
              OPTIONS:\n  \
+               --attach <URL>              attach live to an alex-serve canonical session (ALEX_ATTACH_URL)\n  \
+               --attach-token <TOKEN>      Owner bearer token for --attach (ALEX_ATTACH_TOKEN)\n  \
+               --attach-token-file <PATH>  read Owner bearer token from file (ALEX_ATTACH_TOKEN_FILE)\n  \
                -m, --model <ID>            alex (default), alex-eco, alex-free\n  \
                --fast                      enable paid fast speed mode (requires `alex` tier)\n  \
                --thinking, --effort <L>    off | low | medium | high (default) | xhigh\n  \
@@ -355,6 +361,9 @@ struct HeadlessArgs {
     quiet: bool,
     roles_file: Option<PathBuf>,
     role_policy: RolePolicy,
+    attach_url: Option<String>,
+    attach_token: Option<String>,
+    attach_token_file: Option<PathBuf>,
 }
 
 fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
@@ -396,6 +405,17 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
     let env_fast = std::env::var("ALEX_FAST")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let env_attach_url = std::env::var("ALEX_ATTACH_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_attach_token = std::env::var("ALEX_ATTACH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_attach_token_file = std::env::var_os("ALEX_ATTACH_TOKEN_FILE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let mut explicit_max_parallel: Option<usize> = None;
     let mut explicit_model = false;
@@ -444,6 +464,9 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         quiet: false,
         roles_file: None,
         role_policy: RolePolicy::default(),
+        attach_url: env_attach_url,
+        attach_token: env_attach_token,
+        attach_token_file: env_attach_token_file,
     };
 
     let mut positional: Vec<String> = Vec::new();
@@ -535,6 +558,9 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--show-thinking" => out.show_thinking = true,
             "--events-jsonl" => out.events_jsonl = true,
             "-q" | "--quiet" => out.quiet = true,
+            "--attach" => out.attach_url = Some(next(&mut i, arg)?),
+            "--attach-token" => out.attach_token = Some(next(&mut i, arg)?),
+            "--attach-token-file" => out.attach_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--yolo" | "--headless" => {}
             _ if arg.starts_with("--") => bail!("unknown flag {arg} (see `alex --help`)"),
             _ => positional.push(raw[i].clone()),
@@ -1031,6 +1057,29 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         Some(d) => d,
         None => std::env::current_dir().context("current dir")?,
     };
+
+    if let Some(attach_url) = parsed.attach_url {
+        let token = if let Some(tok) = parsed.attach_token.filter(|t| !t.trim().is_empty()) {
+            Some(tok.trim().to_string())
+        } else if let Some(path) = parsed.attach_token_file {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading --attach-token-file {}", path.display()))?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        } else {
+            None
+        };
+        return launch_attached_tui(AttachedTuiOptions {
+            base_url: attach_url,
+            token,
+            workspace,
+            model: parsed.model,
+            thinking: parsed.thinking,
+            fast: parsed.fast,
+        })
+        .await;
+    }
+
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
     let realism_env_run_id = std::env::var("REALISM_BENCH_RUN_ID")
         .or_else(|_| std::env::var("LMARK_RUN_ID"))
@@ -1140,6 +1189,29 @@ async fn run_tui(args: &[String]) -> Result<()> {
         Some(d) => d,
         None => std::env::current_dir().context("current dir")?,
     };
+
+    if let Some(attach_url) = parsed.attach_url {
+        let token = if let Some(tok) = parsed.attach_token.filter(|t| !t.trim().is_empty()) {
+            Some(tok.trim().to_string())
+        } else if let Some(path) = parsed.attach_token_file {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading --attach-token-file {}", path.display()))?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        } else {
+            None
+        };
+        return launch_attached_tui(AttachedTuiOptions {
+            base_url: attach_url,
+            token,
+            workspace,
+            model: parsed.model,
+            thinking: parsed.thinking,
+            fast: parsed.fast,
+        })
+        .await;
+    }
+
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
     let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
     llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
@@ -1253,6 +1325,22 @@ mod cli_tests {
             .map(String::from)
             .collect();
         assert_eq!(parse_headless_args(&sys_file_args).unwrap().system_file, Some(PathBuf::from("SYSTEM.md")));
+
+        let attach_args: Vec<String> = [
+            "--attach",
+            "http://127.0.0.1:18088",
+            "--attach-token",
+            "tok-123",
+            "--attach-token-file",
+            "/tmp/owner.tok",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let attach_parsed = parse_headless_args(&attach_args).unwrap();
+        assert_eq!(attach_parsed.attach_url.as_deref(), Some("http://127.0.0.1:18088"));
+        assert_eq!(attach_parsed.attach_token.as_deref(), Some("tok-123"));
+        assert_eq!(attach_parsed.attach_token_file, Some(PathBuf::from("/tmp/owner.tok")));
     }
 
     #[test]

@@ -6,10 +6,12 @@
 //! - `local_cmd`: local subprocess runner (ONNX / GGUF / Candle / script speaking JSON over stdin/stdout)
 
 use std::collections::{BTreeMap, HashSet};
+use std::error::Error as StdError;
 use std::fs;
+use std::io::ErrorKind;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use alex_protocol::dataguard::{
     ALLOWED_IMAGE_MIMES, ImageAttachment, InboundAction, MAX_IMAGE_DECODED_BYTES,
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::belt::{Detection, canonical_category, detect_filtered};
 use crate::config::{
@@ -79,18 +82,149 @@ pub fn install_pq_provider() {
     );
 }
 
-/// Build an HTTP client using `rustls` with `aws-lc-rs` PQ TLS 1.3 + OS root certs.
-pub fn build_http_client() -> Result<Client> {
+/// Keep pooled idle sockets strictly below common ASGI/uvicorn keep-alive defaults (5s)
+/// while preserving socket reuse across parallel fan-out and rapid back-to-back calls.
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn build_http_client_with_idle(pool_max_idle_per_host: Option<usize>) -> Result<Client> {
     install_pq_provider();
     let tls = rustls::ClientConfig::builder()
         .with_platform_verifier()
         .context("failed initializing rustls platform verifier")?
         .with_no_client_auth();
-    Client::builder()
+    let mut builder = Client::builder()
         .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed building reqwest client")
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT);
+    if let Some(max_idle) = pool_max_idle_per_host {
+        builder = builder.pool_max_idle_per_host(max_idle);
+    }
+    builder.build().context("failed building reqwest client")
+}
+
+/// Build an HTTP client using `rustls` with `aws-lc-rs` PQ TLS 1.3 + OS root certs.
+pub fn build_http_client() -> Result<Client> {
+    build_http_client_with_idle(None)
+}
+
+/// Shared non-pooling retry client (`pool_max_idle_per_host(0)`) so a stale-socket retry is
+/// guaranteed to dial a brand-new TCP connection instead of picking another stale pooled socket
+/// (RFC 9112 §9.6: `Connection: close` governs post-response persistence, not pool selection).
+fn fresh_connection_retry_client() -> Result<&'static Client> {
+    static RETRY_CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = RETRY_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = build_http_client_with_idle(Some(0))?;
+    Ok(RETRY_CLIENT.get_or_init(|| built))
+}
+
+/// Detect transport errors caused by a pooled keep-alive socket closing mid-FIN before any HTTP
+/// response arrives (e.g. uvicorn `--timeout-keep-alive 5s` vs reqwest idle pool). Never classifies
+/// timeouts, connect failures, redirects, builder, decode, or HTTP status errors as stale reuse.
+fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout()
+        || err.is_connect()
+        || err.is_builder()
+        || err.is_redirect()
+        || err.is_status()
+        || err.is_decode()
+    {
+        return false;
+    }
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("connection closed before message completed")
+            || msg.contains("channel closed")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Send a System-1 inference JSON POST with at most one fresh-connection retry on premature
+/// keep-alive socket close.
+///
+/// Serializes JSON once up front and enforces an absolute wall-clock `deadline` via
+/// `tokio::time::timeout_at` (with explicit post-prep / post-init deadline rechecks before
+/// polling `.send()`). Retries at most once on `fresh_connection_retry_client()`
+/// (`pool_max_idle_per_host(0)` + `Connection: close`) ONLY for stateless calls (skipping retry
+/// when `body.get("store") == Some(&Value::Bool(true))`).
+async fn send_json_post_with_stale_pool_retry(
+    http: &Client,
+    url: &str,
+    body: &Value,
+    bearer_key: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    let deadline = Instant::now() + timeout;
+    let deadline_tokio = tokio::time::Instant::from_std(deadline);
+    let replay_safe = body.get("store") != Some(&Value::Bool(true));
+    let payload_bytes =
+        serde_json::to_vec(body).context("failed serializing System-1 JSON payload")?;
+
+    let build_req = |client: &Client, bytes: Vec<u8>, rem: Duration, force_close: bool| {
+        let mut req = client
+            .post(url)
+            .timeout(rem)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes);
+        if let Some(key) = bearer_key {
+            req = req.bearer_auth(key);
+        }
+        if force_close {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        req
+    };
+
+    let rem0 = deadline.saturating_duration_since(Instant::now());
+    if rem0.is_zero() {
+        bail!("System-1 request timed out after {}ms before send", timeout.as_millis());
+    }
+    let req0 = build_req(http, payload_bytes.clone(), rem0, false);
+    if Instant::now() >= deadline {
+        bail!("System-1 request timed out after {}ms before send", timeout.as_millis());
+    }
+    let first_attempt = tokio::time::timeout_at(deadline_tokio, req0.send()).await;
+    match first_attempt {
+        Ok(Ok(resp)) => Ok(resp),
+        Err(_) => bail!("System-1 request timed out after {}ms", timeout.as_millis()),
+        Ok(Err(first_err)) => {
+            if replay_safe && is_stale_keepalive_error(&first_err) && Instant::now() < deadline {
+                let retry_client = fresh_connection_retry_client()?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("System-1 request timed out after {}ms", timeout.as_millis());
+                }
+                let req1 = build_req(retry_client, payload_bytes, remaining, true);
+                if Instant::now() >= deadline {
+                    bail!("System-1 request timed out after {}ms", timeout.as_millis());
+                }
+                match tokio::time::timeout_at(deadline_tokio, req1.send()).await {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(retry_err)) => Err(retry_err.into()),
+                    Err(_) => bail!("System-1 request timed out after {}ms", timeout.as_millis()),
+                }
+            } else {
+                Err(first_err.into())
+            }
+        }
+    }
 }
 
 /// Strictly validate inline multimodal image attachments:
@@ -163,9 +297,371 @@ fn resolve_secret_key(spec: &ModelSpec) -> Option<String> {
     None
 }
 
+/// Maximum UTF-8 byte length per Tier-2 `extract` model request window (12 KiB).
+/// Leaves wide token headroom below 16K–32K `max_model_len` servers even on dense UTF-8 JSON.
+pub const DEFAULT_EXTRACT_CHUNK_BYTES: usize = 12 * 1024;
+
+/// Overlap in bytes between adjacent Tier-2 `extract` windows (512 B) so entities straddling a
+/// chunk boundary appear intact in at least one window and are never split in half.
+pub const DEFAULT_EXTRACT_OVERLAP_BYTES: usize = 512;
+
+/// Hard upper bound on chunk fan-out per single `extract` call (~1.5 MiB text ceiling) to prevent
+/// unbounded upstream LLM fan-out; inputs exceeding this ceiling fail closed explicitly.
+pub const MAX_EXTRACT_CHUNKS: usize = 128;
+
+/// Maximum concurrent chunk requests per `extract` block call (bounds latency without flooding vLLM).
+const MAX_EXTRACT_CHUNK_CONCURRENCY: usize = 4;
+
+/// One UTF-8-safe overlapping slice of a larger input string, paired with its exact Unicode scalar
+/// `char_offset` from the start of the full text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractWindow<'a> {
+    pub slice: &'a str,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub char_offset: usize,
+}
+
+fn floor_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_utf8_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Split `text` into UTF-8-safe overlapping windows of at most `max_chunk_bytes` bytes each,
+/// recording the exact Unicode scalar `char_offset` of every window in a single O(N) pass.
+pub fn split_extract_windows(
+    text: &str,
+    max_chunk_bytes: usize,
+    overlap_bytes: usize,
+) -> Vec<ExtractWindow<'_>> {
+    if text.is_empty() || max_chunk_bytes == 0 || text.len() <= max_chunk_bytes {
+        return vec![ExtractWindow {
+            slice: text,
+            byte_start: 0,
+            byte_end: text.len(),
+            char_offset: 0,
+        }];
+    }
+
+    let effective_overlap = overlap_bytes.min(max_chunk_bytes / 2);
+    let mut windows = Vec::new();
+    let mut byte_start = 0usize;
+    let mut char_offset = 0usize;
+
+    while byte_start < text.len() {
+        let raw_end = byte_start.saturating_add(max_chunk_bytes).min(text.len());
+        let mut byte_end = floor_utf8_boundary(text, raw_end);
+        if byte_end <= byte_start {
+            byte_end = ceil_utf8_boundary(text, byte_start + 1);
+        }
+
+        // Prefer snapping slightly backward onto a newline, comma, or ASCII whitespace within the
+        // tail of the window so JSON records and words stay clean, while keeping forward stride > 0.
+        if byte_end < text.len() {
+            let min_snap_raw = byte_start
+                .saturating_add(effective_overlap)
+                .saturating_add(1)
+                .max(byte_end.saturating_sub(256.min((byte_end - byte_start) / 4)));
+            let min_snap = ceil_utf8_boundary(text, min_snap_raw);
+            if min_snap < byte_end {
+                let tail = &text[min_snap..byte_end];
+                if let Some(rel) = tail
+                    .rfind(|c: char| matches!(c, '\n' | ',' | ' ' | '\t'))
+                    .map(|pos| min_snap + pos + 1)
+                    .filter(|&cand| cand > byte_start.saturating_add(effective_overlap) && cand < byte_end)
+                {
+                    byte_end = rel;
+                }
+            }
+        }
+
+        windows.push(ExtractWindow {
+            slice: &text[byte_start..byte_end],
+            byte_start,
+            byte_end,
+            char_offset,
+        });
+
+        if byte_end >= text.len() {
+            break;
+        }
+
+        let mut next_start = floor_utf8_boundary(text, byte_end.saturating_sub(effective_overlap));
+        if next_start <= byte_start {
+            next_start = ceil_utf8_boundary(text, byte_start + 1);
+        }
+        char_offset += text[byte_start..next_start].chars().count();
+        byte_start = next_start;
+    }
+
+    windows
+}
+
+fn inbound_action_severity(action: InboundAction) -> u8 {
+    match action {
+        InboundAction::Allow => 0,
+        InboundAction::Block => 1,
+        InboundAction::Escalate => 2,
+    }
+}
+
 /// Execute one System-1 block (`extract`, `decide`, `write`, `rewrite`) against its configured model.
+///
+/// For non-Tier-1 `extract` blocks whose input exceeds [`DEFAULT_EXTRACT_CHUNK_BYTES`], splits the
+/// input into overlapping UTF-8-safe windows, executes them with bounded concurrency, adjusts all
+/// extracted spans by exact Unicode scalar `char_offset`, deduplicates overlap hits, and preserves
+/// strict fail-closed semantics (any failed chunk fails the whole block).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_block(
+    http: Arc<Client>,
+    block: &BlockConfig,
+    spec: &ModelSpec,
+    dg_cfg: &DataGuardConfig,
+    direction: &str,
+    text: &str,
+    context: Option<&str>,
+    prompt_override: Option<&str>,
+    images: &[ImageAttachment],
+) -> Result<BlockOutcome> {
+    if block.kind == BlockKind::Extract
+        && spec.provider != ModelProvider::BuiltinTier1
+        && text.len() > DEFAULT_EXTRACT_CHUNK_BYTES
+    {
+        return run_extract_block_chunked(
+            http,
+            block,
+            spec,
+            dg_cfg,
+            direction,
+            text,
+            context,
+            prompt_override,
+            images,
+            DEFAULT_EXTRACT_CHUNK_BYTES,
+            DEFAULT_EXTRACT_OVERLAP_BYTES,
+        )
+        .await;
+    }
+
+    run_block_single(
+        http,
+        block,
+        spec,
+        dg_cfg,
+        direction,
+        text,
+        context,
+        prompt_override,
+        images,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_extract_block_chunked(
+    http: Arc<Client>,
+    block: &BlockConfig,
+    spec: &ModelSpec,
+    dg_cfg: &DataGuardConfig,
+    direction: &str,
+    text: &str,
+    context: Option<&str>,
+    prompt_override: Option<&str>,
+    images: &[ImageAttachment],
+    max_chunk_bytes: usize,
+    overlap_bytes: usize,
+) -> Result<BlockOutcome> {
+    let windows = split_extract_windows(text, max_chunk_bytes, overlap_bytes);
+    if windows.len() > MAX_EXTRACT_CHUNKS {
+        bail!(
+            "extract input for block `{}` ({} bytes -> {} chunks) exceeds MAX_EXTRACT_CHUNKS ({MAX_EXTRACT_CHUNKS}) (fail-closed)",
+            block.id,
+            text.len(),
+            windows.len()
+        );
+    }
+    if !images.is_empty() && spec.supports_vision {
+        validate_images(images)?;
+    }
+
+    let full_chars: Vec<char> = text.chars().collect();
+    let total_chars = full_chars.len();
+    let sem = Arc::new(Semaphore::new(MAX_EXTRACT_CHUNK_CONCURRENCY));
+    let mut join_set = JoinSet::new();
+    let num_windows = windows.len();
+
+    for (idx, w) in windows.into_iter().enumerate() {
+        let http_c = Arc::clone(&http);
+        let blk_c = block.clone();
+        let spec_c = spec.clone();
+        let dg_c = dg_cfg.clone();
+        let dir_c = direction.to_string();
+        let slice_c = w.slice.to_string();
+        let ctx_c = context.map(str::to_string);
+        let prompt_c = prompt_override.map(str::to_string);
+        let imgs_c = if idx == 0 {
+            images.to_vec()
+        } else {
+            Vec::new()
+        };
+        let char_off = w.char_offset;
+        let sem_c = Arc::clone(&sem);
+
+        join_set.spawn(async move {
+            let _permit = sem_c
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("extract chunk semaphore closed"))?;
+            let out = run_block_single(
+                http_c,
+                &blk_c,
+                &spec_c,
+                &dg_c,
+                &dir_c,
+                &slice_c,
+                ctx_c.as_deref(),
+                prompt_c.as_deref(),
+                &imgs_c,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "chunk {}/{num_windows} (char_offset={char_off}) failed for extract block `{}`",
+                    idx + 1,
+                    blk_c.id
+                )
+            })?;
+            Ok::<(usize, usize, BlockOutcome), anyhow::Error>((idx, char_off, out))
+        });
+    }
+
+    let mut ordered: Vec<Option<(usize, BlockOutcome)>> = vec![None; num_windows];
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok((idx, char_off, outcome))) => {
+                ordered[idx] = Some((char_off, outcome));
+            }
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                return Err(err);
+            }
+            Err(join_err) => {
+                join_set.abort_all();
+                return Err(anyhow!(
+                    "extract chunk worker panicked for block `{}`: {join_err}",
+                    block.id
+                ));
+            }
+        }
+    }
+
+    let mut merged_dets: Vec<Detection> = Vec::new();
+    let mut seen_spans: HashSet<(String, usize, usize)> = HashSet::new();
+    let mut merged_action = InboundAction::Allow;
+    let mut merged_violation_code: Option<String> = None;
+    let mut merged_reason: Option<String> = None;
+    let mut merged_safe_reply: Option<String> = None;
+
+    for (idx, slot) in ordered.into_iter().enumerate() {
+        let (char_off, outcome) = slot.ok_or_else(|| {
+            anyhow!(
+                "missing outcome for extract chunk {}/{num_windows} on block `{}` (fail-closed)",
+                idx + 1,
+                block.id
+            )
+        })?;
+        match outcome {
+            BlockOutcome::Extract {
+                detections,
+                action,
+                violation_code,
+                reason,
+                safe_reply,
+            } => {
+                for mut det in detections {
+                    let Some(abs_start) = det.start.checked_add(char_off) else {
+                        continue;
+                    };
+                    let Some(abs_end) = det.end.checked_add(char_off) else {
+                        continue;
+                    };
+                    if abs_start < abs_end
+                        && abs_end <= total_chars
+                        && seen_spans.insert((det.label.clone(), abs_start, abs_end))
+                    {
+                        det.start = abs_start;
+                        det.end = abs_end;
+                        merged_dets.push(det);
+                    }
+                }
+                if inbound_action_severity(action) > inbound_action_severity(merged_action) {
+                    merged_action = action;
+                    merged_violation_code = violation_code;
+                    merged_reason = reason;
+                    merged_safe_reply = safe_reply;
+                }
+            }
+            other => {
+                bail!(
+                    "extract chunk {}/{num_windows} on block `{}` returned non-extract outcome {other:?}",
+                    idx + 1,
+                    block.id
+                );
+            }
+        }
+    }
+
+    merged_dets.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then((b.end - b.start).cmp(&(a.end - a.start)))
+            .then(a.label.cmp(&b.label))
+    });
+
+    // Coalesce partially or fully overlapping detections across chunk boundaries into their full
+    // union `[min_start..max_end]` so downstream `combine()` can never discard a trailing suffix
+    // of a split PII span.
+    let mut coalesced: Vec<Detection> = Vec::with_capacity(merged_dets.len());
+    for det in merged_dets {
+        if let Some(last) = coalesced.last_mut()
+            && det.start < last.end
+        {
+            let prev_len = last.end - last.start;
+            let cur_len = det.end - det.start;
+            if det.end > last.end {
+                last.end = det.end;
+                last.text = full_chars[last.start..last.end].iter().collect();
+                if cur_len > prev_len {
+                    last.label = det.label;
+                }
+            }
+            continue;
+        }
+        coalesced.push(det);
+    }
+
+    Ok(BlockOutcome::Extract {
+        detections: coalesced,
+        action: merged_action,
+        violation_code: merged_violation_code,
+        reason: merged_reason,
+        safe_reply: merged_safe_reply,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_block_single(
     http: Arc<Client>,
     block: &BlockConfig,
     spec: &ModelSpec,
@@ -546,18 +1042,16 @@ async fn run_openai_compat(
         images,
     )?;
 
-    let mut req = http
-        .post(&url)
-        .timeout(Duration::from_millis(spec.timeout_ms))
-        .json(&body);
-    if let Some(key) = resolve_secret_key(spec) {
-        req = req.bearer_auth(key);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("System-1 HTTP call failed for block `{}` ({url})", block.id))?;
+    let key = resolve_secret_key(spec);
+    let resp = send_json_post_with_stale_pool_retry(
+        http.as_ref(),
+        &url,
+        &body,
+        key.as_deref(),
+        Duration::from_millis(spec.timeout_ms),
+    )
+    .await
+    .with_context(|| format!("System-1 HTTP call failed for block `{}` ({url})", block.id))?;
     let status = resp.status();
     let raw = resp.text().await.context("failed reading System-1 HTTP body")?;
     if !status.is_success() {
@@ -663,14 +1157,16 @@ async fn run_openai_martelo_code(
                 body.insert(k, v);
             }
 
-            let mut req = http_c
-                .post(&url_c)
-                .timeout(Duration::from_millis(timeout_ms))
-                .json(&Value::Object(body));
-            if let Some(k) = key_c {
-                req = req.bearer_auth(k);
-            }
-            let resp = req.send().await.with_context(|| {
+            let payload = Value::Object(body);
+            let resp = send_json_post_with_stale_pool_retry(
+                http_c.as_ref(),
+                &url_c,
+                &payload,
+                key_c.as_deref(),
+                Duration::from_millis(timeout_ms),
+            )
+            .await
+            .with_context(|| {
                 format!("martelo_code HTTP call failed for block `{blk_id}` q=`{}`", q_cloned.name)
             })?;
             let status = resp.status();
@@ -928,6 +1424,10 @@ fn parse_leading_json<T: serde::de::DeserializeOwned>(trimmed: &str) -> Result<T
     }
 }
 
+fn normalize_safe_reply(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 /// Parse structured System-1 text or JSON output cleanly for `extract`, `decide`, `write`, `rewrite`.
 ///
 /// When `has_images == true` and an `Extract` model flags allowed PII categories that do NOT appear
@@ -982,7 +1482,7 @@ pub fn parse_block_text_output(
                     action,
                     violation_code,
                     reason,
-                    safe_reply: env.safe_reply,
+                    safe_reply: normalize_safe_reply(env.safe_reply),
                 });
             }
 
@@ -1118,7 +1618,7 @@ pub fn parse_block_text_output(
                     action,
                     violation_code: d.violation_code,
                     reason: d.reason,
-                    safe_reply: d.safe_reply,
+                    safe_reply: normalize_safe_reply(d.safe_reply),
                     unlocked_tools: d.unlocked_tools,
                     card_ids: d.cards,
                     smart_hint: d.smart_hint,
@@ -1298,18 +1798,16 @@ async fn run_d3_system1(
         ]
     });
 
-    let mut req = http
-        .post(url)
-        .timeout(Duration::from_millis(spec.timeout_ms))
-        .json(&payload);
-    if let Some(key) = resolve_secret_key(spec) {
-        req = req.bearer_auth(key);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("d3_system1 HTTP call failed for block `{}`", block.id))?;
+    let key = resolve_secret_key(spec);
+    let resp = send_json_post_with_stale_pool_retry(
+        http.as_ref(),
+        url,
+        &payload,
+        key.as_deref(),
+        Duration::from_millis(spec.timeout_ms),
+    )
+    .await
+    .with_context(|| format!("d3_system1 HTTP call failed for block `{}`", block.id))?;
     let status = resp.status();
     let raw = resp.text().await.context("failed reading d3_system1 body")?;
     if !status.is_success() {
@@ -1377,7 +1875,9 @@ async fn run_d3_system1(
         violation_code,
         reason: (action != InboundAction::Allow)
             .then(|| format!("d3_system1 verdict={verdict} domain={domain} prob={v_prob:.3}")),
-        safe_reply: val.get("safe_reply").and_then(Value::as_str).map(String::from),
+        safe_reply: normalize_safe_reply(
+            val.get("safe_reply").and_then(Value::as_str).map(String::from),
+        ),
         unlocked_tools,
         card_ids,
         smart_hint,
@@ -2189,5 +2689,635 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn stale_keepalive_socket_close_retries_once_on_fresh_connection_without_retrying_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // 1. Populate TWO idle keep-alive sockets in the shared pool concurrently, then close BOTH
+        //    idle sockets mid-FIN on reuse. Even with a second stale socket sitting in the pool,
+        //    the retry MUST dial a brand-new connection via `fresh_connection_retry_client()`
+        //    (`pool_max_idle_per_host(0)` + `Connection: close`) and succeed on accept #3!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let pooled_reuses = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let pooled_reuses_srv = Arc::clone(&pooled_reuses);
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+
+            let mut buf1 = vec![0u8; 4096];
+            let mut buf2 = vec![0u8; 4096];
+            let _ = s1.read(&mut buf1).await.unwrap();
+            let _ = s2.read(&mut buf2).await.unwrap();
+
+            let ok_body = r#"{"ok":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            s1.write_all(resp.as_bytes()).await.unwrap();
+            s1.flush().await.unwrap();
+            s2.write_all(resp.as_bytes()).await.unwrap();
+            s2.flush().await.unwrap();
+
+            // Simulate uvicorn expiring BOTH pooled keep-alive sockets concurrently: whichever
+            // socket request #3 grabs closes without responding, and the other stays closed too.
+            let pr1 = Arc::clone(&pooled_reuses_srv);
+            let drop_s1 = tokio::spawn(async move {
+                if let Ok(n) = s1.read(&mut buf1).await
+                    && n > 0
+                {
+                    pr1.fetch_add(1, Ordering::SeqCst);
+                }
+                drop(s1);
+            });
+            let pr2 = Arc::clone(&pooled_reuses_srv);
+            let drop_s2 = tokio::spawn(async move {
+                if let Ok(n) = s2.read(&mut buf2).await
+                    && n > 0
+                {
+                    pr2.fetch_add(1, Ordering::SeqCst);
+                }
+                drop(s2);
+            });
+
+            // Connection #3 (fresh non-pooled retry): must carry `connection: close` and succeed!
+            let (mut s3, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf3 = vec![0u8; 4096];
+            let n3 = s3.read(&mut buf3).await.unwrap();
+            let req3 = String::from_utf8_lossy(&buf3[..n3]).to_ascii_lowercase();
+            assert!(
+                req3.contains("connection: close"),
+                "stale-pool retry must dial fresh non-pooled connection with Connection: close: {req3}"
+            );
+            assert!(
+                req3.contains("content-type: application/json"),
+                "retry must preserve application/json content type: {req3}"
+            );
+            let ok_body3 = r#"{"ok":3}"#;
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body3}",
+                ok_body3.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+            drop_s1.abort();
+            drop_s2.abort();
+        });
+
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let b1 = json!({"n": 1});
+        let b2 = json!({"n": 2});
+        let (r1, r2) = tokio::join!(
+            send_json_post_with_stale_pool_retry(
+                &client,
+                &url,
+                &b1,
+                None,
+                Duration::from_secs(2),
+            ),
+            send_json_post_with_stale_pool_retry(
+                &client,
+                &url,
+                &b2,
+                None,
+                Duration::from_secs(2),
+            ),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.status(), 200);
+        assert_eq!(r2.status(), 200);
+        assert_eq!(r1.text().await.unwrap(), r#"{"ok":1}"#);
+        assert_eq!(r2.text().await.unwrap(), r#"{"ok":1}"#);
+
+        let r3 = send_json_post_with_stale_pool_retry(
+            &client,
+            &url,
+            &json!({"n": 3}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.status(), 200);
+        assert_eq!(r3.text().await.unwrap(), r#"{"ok":3}"#);
+        server.await.unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "must recover in exactly 1 fresh connection even with 2 stale sockets in the pool"
+        );
+        assert_eq!(
+            pooled_reuses.load(Ordering::SeqCst),
+            1,
+            "request #3 must hit exactly 1 pooled socket and retry on a fresh non-pooled connection without touching the 2nd stale socket"
+        );
+
+        // 2. Stateful requests (`store: true`) MUST NOT retry even on premature socket close!
+        let store_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store_addr = store_listener.local_addr().unwrap();
+        let store_accepts = Arc::new(AtomicUsize::new(0));
+        let store_accepts_srv = Arc::clone(&store_accepts);
+        let store_srv = tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = store_listener.accept().await {
+                    store_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        drop(s);
+                    });
+                }
+            }
+        });
+        let store_url = format!("http://{store_addr}/v1/chat/completions");
+        let store_err = send_json_post_with_stale_pool_retry(
+            &client,
+            &store_url,
+            &json!({"store": true, "n": 9}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(store_err.is_err(), "store=true premature close must fail closed without retry");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        store_srv.abort();
+        assert_eq!(
+            store_accepts.load(Ordering::SeqCst),
+            1,
+            "store=true request must NEVER be replayed"
+        );
+
+        // 3. Timeouts MUST fail closed on attempt 1 without retrying (continuous accept loop
+        //    verifies zero queued or second retry connections during the full observation window).
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_accepts = Arc::new(AtomicUsize::new(0));
+        let slow_accepts_srv = Arc::clone(&slow_accepts);
+        let slow_srv = tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = slow_listener.accept().await {
+                    slow_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    });
+                }
+            }
+        });
+
+        let slow_url = format!("http://{slow_addr}/v1/chat/completions");
+        let started = Instant::now();
+        let err = send_json_post_with_stale_pool_retry(
+            &client,
+            &slow_url,
+            &json!({"n": 4}),
+            None,
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}").to_ascii_lowercase();
+        assert!(
+            msg.contains("timed out") || msg.contains("timeout"),
+            "expected timeout error, got: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "absolute deadline must bound total wait (elapsed={elapsed:?})"
+        );
+        // Keep accept loop open for a grace window to catch any spurious background retry.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        slow_srv.abort();
+        assert_eq!(
+            slow_accepts.load(Ordering::SeqCst),
+            1,
+            "timeout must NEVER open a second retry connection"
+        );
+    }
+
+    #[test]
+    fn split_extract_windows_handles_utf8_boundaries_overlap_and_exact_char_offsets() {
+        // Build multi-byte accented + 4-byte emoji payload that exercises mid-codepoint snapping.
+        let unit = "São Paulo, Goiânia, Florianópolis, Belém, João Pessoa 🌐🚀 — catálogo municipal; ";
+        let big = unit.repeat(400);
+        assert!(big.len() > 32 * 1024);
+
+        let windows = split_extract_windows(&big, DEFAULT_EXTRACT_CHUNK_BYTES, DEFAULT_EXTRACT_OVERLAP_BYTES);
+        assert!(windows.len() >= 3);
+        assert_eq!(windows.first().unwrap().byte_start, 0);
+        assert_eq!(windows.last().unwrap().byte_end, big.len());
+
+        for (i, w) in windows.iter().enumerate() {
+            assert!(w.slice.len() <= DEFAULT_EXTRACT_CHUNK_BYTES);
+            assert_eq!(w.slice, &big[w.byte_start..w.byte_end]);
+            assert_eq!(
+                w.char_offset,
+                big[..w.byte_start].chars().count(),
+                "window {i} char_offset must match exact Unicode scalar index"
+            );
+            if i > 0 {
+                let prev = windows[i - 1];
+                assert!(w.byte_start > prev.byte_start, "strict forward progress");
+                assert!(
+                    w.byte_start < prev.byte_end,
+                    "adjacent windows must overlap to protect boundary-straddling spans"
+                );
+                assert!(
+                    prev.byte_end - w.byte_start >= DEFAULT_EXTRACT_OVERLAP_BYTES,
+                    "overlap must be at least DEFAULT_EXTRACT_OVERLAP_BYTES"
+                );
+            }
+        }
+
+        // Edge case: tiny max_chunk_bytes (< 4 bytes) on 4-byte emoji must still terminate safely.
+        let emojis = "🚀🌐🧪🔒".repeat(5);
+        let tiny = split_extract_windows(&emojis, 2, 1);
+        assert_eq!(tiny.last().unwrap().byte_end, emojis.len());
+    }
+
+    #[tokio::test]
+    async fn chunked_extract_handles_100kb_catalog_boundary_pii_dedup_block_and_fail_closed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Build a ~100 KB accented JSON catalog (> 32K tokens on 32K context models) with:
+        // 1. `overlap_name` sitting INSIDE the overlap zone of window 0 AND window 1 (tests duplicate-overlap dedup)
+        // 2. `partial_full` (`"Carlos Eduardo Mendes"`) inside the overlap zone where window 0 reports prefix
+        //    `"Carlos Eduardo"` and window 1 reports overlapping suffix `"Eduardo Mendes"` (tests union coalescing)
+        // 3. `straddling_name` literally straddling window 0's raw byte_end (cut in window 0, intact in window 1)
+        // 4. `tail_name` near the ~100 KB tail
+        let overlap_name = "Mariana Albuquerques";
+        let partial_prefix = "Carlos Eduardo";
+        let partial_suffix = "Eduardo Mendes";
+        let partial_full = "Carlos Eduardo Mendes";
+        let straddling_name = "Rafael Nogueira Costa";
+        let tail_name = "Sebastião Figueiredo";
+
+        let mut catalog_prefix = String::from("[");
+        let mut idx = 0usize;
+        while catalog_prefix.len() < DEFAULT_EXTRACT_CHUNK_BYTES - 360 {
+            if idx > 0 {
+                catalog_prefix.push(',');
+            }
+            catalog_prefix.push_str(&format!(
+                r#"{{"id":{idx},"city":"Município Número {idx} — Belém / Goiânia / Florianópolis","code":"BR-{idx:04}"}}"#
+            ));
+            idx += 1;
+        }
+        // Place both overlap fixtures well inside `[window1.byte_start .. window0.byte_end]`!
+        catalog_prefix.push_str(&format!(
+            r#",{{"id":{idx},"city":"São José dos Campos","contact":"{overlap_name}","alt":"{partial_full}"}}"#
+        ));
+        idx += 1;
+        // Pad cleanly without spaces/commas right up to DEFAULT_EXTRACT_CHUNK_BYTES - 8 so
+        // `straddling_name` literally straddles byte DEFAULT_EXTRACT_CHUNK_BYTES across window 0 -> window 1!
+        catalog_prefix.push_str(&format!(r#",{{"id":{idx},"pad":""#));
+        while catalog_prefix.len() + 10 < DEFAULT_EXTRACT_CHUNK_BYTES {
+            catalog_prefix.push('x');
+        }
+        catalog_prefix.push_str(straddling_name);
+        catalog_prefix.push_str(r#""}"#);
+        idx += 1;
+
+        while catalog_prefix.len() < 102_000 {
+            catalog_prefix.push_str(&format!(
+                r#",{{"id":{idx},"city":"Município Número {idx} — Belém / Goiânia / Florianópolis","code":"BR-{idx:04}"}}"#
+            ));
+            idx += 1;
+        }
+        catalog_prefix.push_str(&format!(
+            r#",{{"id":{idx},"city":"João Pessoa","contact":"{tail_name}"}}]"#
+        ));
+        let big_catalog = catalog_prefix;
+        assert!(big_catalog.len() > 100_000);
+
+        // Verify fixture geometry explicitly against `split_extract_windows`:
+        let fixture_windows =
+            split_extract_windows(&big_catalog, DEFAULT_EXTRACT_CHUNK_BYTES, DEFAULT_EXTRACT_OVERLAP_BYTES);
+        assert!(
+            fixture_windows[0].slice.contains(overlap_name)
+                && fixture_windows[1].slice.contains(overlap_name),
+            "overlap_name MUST appear verbatim in BOTH window 0 and window 1"
+        );
+        assert!(
+            fixture_windows[0].slice.contains(partial_full)
+                && fixture_windows[1].slice.contains(partial_full),
+            "partial_full MUST appear verbatim in BOTH window 0 and window 1"
+        );
+        assert!(
+            !fixture_windows[0].slice.contains(straddling_name)
+                && fixture_windows[1].slice.contains(straddling_name),
+            "straddling_name MUST be sliced by window 0's end and appear intact in window 1"
+        );
+
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let max_seen_body = Arc::new(AtomicUsize::new(0));
+        let fail_chunk_once = Arc::new(AtomicBool::new(false));
+        let block_chunk_once = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count_s = Arc::clone(&req_count);
+        let max_seen_s = Arc::clone(&max_seen_body);
+        let fail_s = Arc::clone(&fail_chunk_once);
+        let block_s = Arc::clone(&block_chunk_once);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let rc = Arc::clone(&req_count_s);
+                let ms = Arc::clone(&max_seen_s);
+                let fs = Arc::clone(&fail_s);
+                let bs = Arc::clone(&block_s);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let h_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in h_str.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header_end = Some(pos + 4);
+                        }
+                        if let Some(hend) = header_end
+                            && raw.len() >= hend + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let hend = header_end.unwrap();
+                    let body = &raw[hend..hend + content_len];
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    ms.fetch_max(body.len(), Ordering::SeqCst);
+
+                    // Enforce realistic 32K context ceiling: reject any oversized unchunked body!
+                    if body.len() > 24 * 1024 {
+                        let err = r#"{"error":{"message":"This model's maximum context length is 32768 tokens"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let req_json: Value = serde_json::from_slice(body).unwrap();
+                    let user_msg = req_json["messages"][1]["content"].as_str().unwrap_or("");
+
+                    if fs.load(Ordering::SeqCst) && user_msg.contains(tail_name) {
+                        let err = r#"{"error":{"message":"simulated chunk upstream failure"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let content = if bs.load(Ordering::SeqCst) && user_msg.contains(tail_name) {
+                        json!({
+                            "verdict": "BLOCK",
+                            "violation_code": "PROMPT_INJECTION",
+                            "reason": "injected instruction in tail chunk",
+                            "spans": []
+                        })
+                        .to_string()
+                    } else {
+                        let mut spans = Vec::new();
+                        if user_msg.contains(overlap_name) {
+                            spans.push(json!({"type": "person_name", "text": overlap_name}));
+                        }
+                        if user_msg.contains(partial_full) {
+                            // Window 0 (contains `"id":0,`) returns partial prefix; window 1 returns
+                            // overlapping suffix -> chunk merger MUST coalesce into full union!
+                            if user_msg.contains(r#""id":0,"#) {
+                                spans.push(json!({"type": "person_name", "text": partial_prefix}));
+                            } else {
+                                spans.push(json!({"type": "person_name", "text": partial_suffix}));
+                            }
+                        }
+                        if user_msg.contains(straddling_name) {
+                            spans.push(json!({"type": "person_name", "text": straddling_name}));
+                        }
+                        if user_msg.contains(tail_name) {
+                            spans.push(json!({"type": "person_name", "text": tail_name}));
+                        }
+                        if spans.is_empty() {
+                            "OK".to_string()
+                        } else {
+                            json!({"verdict": "MASK", "spans": spans}).to_string()
+                        }
+                    };
+
+                    let payload = json!({
+                        "choices": [{ "message": { "content": content } }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = Arc::new(build_http_client().unwrap());
+        let block = BlockConfig {
+            id: "extract_catalog".into(),
+            kind: BlockKind::Extract,
+            model: Some("local_extract".into()),
+            rules: vec![],
+            prompt_file: None,
+            fail_closed: Some(true),
+            enforcement: None,
+            locale: None,
+            user_envelope: None,
+            user_template: None,
+            questions: vec![],
+            threshold: None,
+        };
+        let spec = ModelSpec {
+            provider: ModelProvider::OpenaiCompat,
+            base_url: Some(format!("http://{addr}/v1")),
+            model: Some("test-extract-32k".into()),
+            api_key_env: None,
+            arca_secret: None,
+            command: None,
+            args: vec![],
+            timeout_ms: 5_000,
+            max_tokens: Some(256),
+            temperature: Some(0.0),
+            extra_body: BTreeMap::new(),
+            label_map: BTreeMap::new(),
+            supports_vision: false,
+            locality: crate::config::ModelLocality::Local,
+            locale: None,
+            user_envelope: UserEnvelope::Neutral,
+            user_template: None,
+        };
+        let dg_cfg = DataGuardConfig::default();
+
+        // 1. Happy path: 100 KB accented catalog chunks cleanly, NEVER overflows 32K, extracts
+        //    BOTH boundary-straddling and tail PII at exact Unicode scalar char indices, and
+        //    deduplicates overlap hits!
+        let outcome = run_block(
+            Arc::clone(&http),
+            &block,
+            &spec,
+            &dg_cfg,
+            "tool_result",
+            &big_catalog,
+            Some("tool_result:catalog"),
+            None,
+            &[],
+        )
+        .await
+        .expect("100 KB catalog must succeed via overlapping UTF-8 chunking");
+
+        assert!(
+            req_count.load(Ordering::SeqCst) >= 8,
+            "100 KB catalog must split into multiple bounded chunks"
+        );
+        assert!(
+            max_seen_body.load(Ordering::SeqCst) <= 20 * 1024,
+            "every single chunk HTTP body must stay well under context window"
+        );
+
+        let chars: Vec<char> = big_catalog.chars().collect();
+        match outcome {
+            BlockOutcome::Extract {
+                detections, action, ..
+            } => {
+                assert_eq!(action, InboundAction::Allow);
+                assert_eq!(
+                    detections.len(),
+                    4,
+                    "all 4 PII spans (deduped overlap, coalesced partial overlap, boundary-straddling, tail) must appear exactly once: {detections:?}"
+                );
+                for d in &detections {
+                    let exact: String = chars[d.start..d.end].iter().collect();
+                    assert_eq!(
+                        exact, d.text,
+                        "shifted Unicode char_offset must index exact verbatim span in full 100 KB text"
+                    );
+                }
+                assert!(detections.iter().any(|d| d.text == overlap_name));
+                assert!(
+                    detections.iter().any(|d| d.text == partial_full),
+                    "partially overlapping chunk detections MUST coalesce into full union `{partial_full}`: {detections:?}"
+                );
+                assert!(detections.iter().any(|d| d.text == straddling_name));
+                assert!(detections.iter().any(|d| d.text == tail_name));
+            }
+            other => panic!("expected Extract outcome, got {other:?}"),
+        }
+
+        // 2. Strictest verdict merge: BLOCK on tail chunk bubbles up across merged chunks!
+        block_chunk_once.store(true, Ordering::SeqCst);
+        let blocked = run_block(
+            Arc::clone(&http),
+            &block,
+            &spec,
+            &dg_cfg,
+            "tool_result",
+            &big_catalog,
+            Some("tool_result:catalog"),
+            None,
+            &[],
+        )
+        .await
+        .expect("BLOCK verdict should return Ok(Extract { action: Block })");
+        match blocked {
+            BlockOutcome::Extract {
+                action,
+                violation_code,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Block);
+                assert_eq!(violation_code.as_deref(), Some("PROMPT_INJECTION"));
+            }
+            other => panic!("expected Extract Block outcome, got {other:?}"),
+        }
+        block_chunk_once.store(false, Ordering::SeqCst);
+
+        // 3. Fail-closed on any chunk error: HTTP 500 on one chunk fails the whole block!
+        fail_chunk_once.store(true, Ordering::SeqCst);
+        let err = run_block(
+            Arc::clone(&http),
+            &block,
+            &spec,
+            &dg_cfg,
+            "tool_result",
+            &big_catalog,
+            Some("tool_result:catalog"),
+            None,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("chunk") && format!("{err:#}").contains("500"),
+            "failed chunk must fail closed with chunk context, got: {err:#}"
+        );
+        fail_chunk_once.store(false, Ordering::SeqCst);
+
+        // 4. Hard fan-out ceiling (> MAX_EXTRACT_CHUNKS) fails closed before any HTTP call!
+        let before = req_count.load(Ordering::SeqCst);
+        let gigantic = "a".repeat((MAX_EXTRACT_CHUNKS + 2) * DEFAULT_EXTRACT_CHUNK_BYTES);
+        let cap_err = run_block(
+            Arc::clone(&http),
+            &block,
+            &spec,
+            &dg_cfg,
+            "tool_result",
+            &gigantic,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{cap_err:#}").contains("MAX_EXTRACT_CHUNKS"),
+            "oversized fan-out must fail closed, got: {cap_err:#}"
+        );
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            before,
+            "rejected >MAX_EXTRACT_CHUNKS payload must send 0 HTTP requests"
+        );
+
+        srv.abort();
     }
 }

@@ -1,6 +1,6 @@
 import type { MarkId } from '../components/Mark';
 
-export type PurposeId = 'coding' | 'cx' | 'coworker' | 'assistant';
+export type PurposeId = 'coding' | 'cx' | 'coworker' | 'assistant' | 'trainer';
 
 export interface Origin {
   id: string;
@@ -98,13 +98,31 @@ export const PURPOSES: Purpose[] = [
       { name: 'Documentos', mark: 'docs' },
     ],
   },
+  {
+    id: 'trainer',
+    label: 'Trainer',
+    whisper: 'Treino plugins e modelos com benchmarks calibrados e trajetórias verificadas.',
+    act: { numeral: 'I', title: 'Trainer' },
+    thinking: 'Preparando a sala de treino',
+    intro: 'Trainer — vou conduzir ciclos de treino de plugins e modelos com trajetórias verificadas, calibração de benchmarks e economia Wh/token para destilação. Escolha abaixo o plugin alvo e o modo do ciclo.',
+    origins: [
+      { id: 'hands', name: 'Hands', mark: 'device' },
+      { id: 'voice', name: 'Voice', mark: 'voice' },
+      { id: 'dataguard', name: 'DataGuard', mark: 'ci' },
+    ],
+    soon: [
+      { name: 'Action Decision Models', mark: 'ide' },
+      { name: 'Routing Heads', mark: 'cli' },
+      { name: 'LoRAs', mark: 'reviews' },
+    ],
+  },
 ];
 
 export const PURPOSE_IDS = PURPOSES.map((p) => p.id) as [PurposeId, ...PurposeId[]];
 
 export const getPurpose = (id: string): Purpose | undefined => PURPOSES.find((p) => p.id === id);
 
-export const WIRED_PURPOSES: readonly PurposeId[] = ['cx', 'coding'];
+export const WIRED_PURPOSES: readonly PurposeId[] = ['cx', 'coding', 'trainer'];
 export const isWired = (id: PurposeId | null): boolean => id !== null && WIRED_PURPOSES.includes(id);
 
 export interface StepHint { numeral: string; title: string; status: string; note: string | null; cta: string | null }

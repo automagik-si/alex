@@ -176,6 +176,8 @@ pub struct CodexRpcServer {
     seq: AtomicU64,
     media: Option<Arc<MediaStore>>,
     file_index: WorkspaceFileIndex,
+    #[cfg(feature = "mounts")]
+    mount_dispatcher: Option<crate::mount::DualToolDispatcher>,
 }
 
 impl CodexRpcServer {
@@ -191,7 +193,66 @@ impl CodexRpcServer {
             seq: AtomicU64::new(1),
             media,
             file_index,
+            #[cfg(feature = "mounts")]
+            mount_dispatcher: None,
         })
+    }
+
+    #[cfg(feature = "mounts")]
+    pub fn new_with_mounts(
+        cfg: CodexRpcConfig,
+        mount_dispatcher: Option<crate::mount::DualToolDispatcher>,
+    ) -> Arc<Self> {
+        let _ = std::fs::create_dir_all(&cfg.data_dir);
+        let media = MediaStore::open(&cfg.data_dir.join("media")).ok().map(Arc::new);
+        let file_index = WorkspaceFileIndex::spawn(cfg.cwd.clone());
+        let (notify_tx, _) = broadcast::channel(2048);
+        Arc::new(Self {
+            cfg: Mutex::new(cfg),
+            threads: Mutex::new(HashMap::new()),
+            notify_tx,
+            seq: AtomicU64::new(1),
+            media,
+            file_index,
+            mount_dispatcher,
+        })
+    }
+
+    /// Resolve tool definitions preserving `tool_definitions(false)` prefix parity while
+    /// appending mounted native/JS tools only when active under `--features mounts`.
+    pub fn resolved_tool_definitions(&self, enable_tools: bool) -> Vec<alex_agentd::alex_llm::ToolDef> {
+        if !enable_tools {
+            return vec![];
+        }
+        #[cfg(feature = "mounts")]
+        if let Some(disp) = &self.mount_dispatcher {
+            return disp.tool_definitions(false);
+        }
+        tool_definitions(false)
+    }
+
+    /// Execute one tool call via the shared Dual JS/Native dispatcher when `mounts` is active,
+    /// preserving all builtin/MCP tools and never auto-falling back across providers.
+    pub async fn execute_tool_call(
+        &self,
+        tool_ctx: &ToolContext,
+        tool_name: &str,
+        args_json: &str,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> ToolOutcome {
+        #[cfg(feature = "mounts")]
+        if let Some(disp) = &self.mount_dispatcher {
+            let identity = alex_mount_abi::HostIdentity {
+                session_id: Some(thread_id.to_string()),
+                ..Default::default()
+            };
+            return disp
+                .execute(tool_ctx, tool_name, args_json, &identity, Some(turn_id))
+                .await;
+        }
+        let _ = (thread_id, turn_id);
+        tool_ctx.execute(tool_name, args_json).await
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -1119,14 +1180,21 @@ impl CodexRpcServer {
                                     }
                                 }
                                 if let Some(summary) = completed_summary {
-                                    for piece in chunk_utf8_max_bytes(&summary, 480) {
-                                        let _ = tx_del.send(json!({
-                                            "type": "delegation.context.append",
-                                            "delegation_item_id": del_id_c,
-                                            "channel": "speakable",
-                                            "content": [{ "type": "input_text", "text": piece }],
-                                        }));
-                                    }
+                                    // Send ONE assembled speakable summary with a stable completion_id
+                                    // for host-side dedup (never multiple 480B self-cancelling chunks!).
+                                    let bounded = truncate_utf8_bytes(&summary, 4096);
+                                    let completion_id = if turn_id.is_empty() {
+                                        del_id_c.clone()
+                                    } else {
+                                        format!("{del_id_c}:{turn_id}")
+                                    };
+                                    let _ = tx_del.send(json!({
+                                        "type": "delegation.context.append",
+                                        "delegation_item_id": del_id_c,
+                                        "completion_id": completion_id,
+                                        "channel": "speakable",
+                                        "content": [{ "type": "input_text", "text": bounded }],
+                                    }));
                                 }
                             }
                         }
@@ -1376,14 +1444,25 @@ impl CodexRpcServer {
             .realtime
             .as_ref()
             .ok_or_else(|| (-32009, "no active realtime voice session on thread".into()))?;
-        // FramelessBidi chunks context appends cleanly (<= 480 bytes per frame)
-        // strictly on UTF-8 char boundaries so accented scripts (PT-BR/ES) never split mid-scalar!
-        for piece in chunk_utf8_max_bytes(text, 480) {
+        if channel == "speakable" {
+            // Speakable replies must arrive as a single assembled turn; splitting into
+            // 480-byte frames would cause each chunk to cancel the previous Mouth turn.
+            let bounded = truncate_utf8_bytes(text, 4096);
             let _ = rt.outbound_tx.send(json!({
                 "type": "session.context.append",
                 "channel": channel,
-                "content": [{ "type": "input_text", "text": piece }],
+                "content": [{ "type": "input_text", "text": bounded }],
             }));
+        } else {
+            // Commentary chunks update silent awareness cleanly (<= 480 bytes per frame)
+            // strictly on UTF-8 char boundaries so accented scripts never split mid-scalar.
+            for piece in chunk_utf8_max_bytes(text, 480) {
+                let _ = rt.outbound_tx.send(json!({
+                    "type": "session.context.append",
+                    "channel": channel,
+                    "content": [{ "type": "input_text", "text": piece }],
+                }));
+            }
         }
         Ok(json!({}))
     }
@@ -1423,7 +1502,7 @@ impl CodexRpcServer {
         let client = self
             .build_client(&cfg, &model, thinking, ctx_window)
             .map_err(|e| (-32000, format!("{e}")))?;
-        let tools = if cfg.enable_tools { tool_definitions(false) } else { vec![] };
+        let tools = self.resolved_tool_definitions(cfg.enable_tools);
         let turn_id = self.new_uuid();
         let item_id = self.next_item_id();
         let started_ms = utc_ms() as i64;
@@ -1649,7 +1728,7 @@ impl CodexRpcServer {
             }
         };
 
-        let tools = if cfg.enable_tools { tool_definitions(false) } else { vec![] };
+        let tools = self.resolved_tool_definitions(cfg.enable_tools);
         let mut turn_items: Vec<Value> = Vec::new();
         let mut turn_usage = TokenUsage::default();
         let mut known_input_tokens = estimate_messages_tokens(&messages, &tools);
@@ -2101,7 +2180,7 @@ impl CodexRpcServer {
                     refused
                 } else {
                     let exec = tokio::select! {
-                        out = tool_ctx.execute(&tc.name, &tc.arguments) => Some(out),
+                        out = self.execute_tool_call(&tool_ctx, &tc.name, &tc.arguments, &tid, &turn_id) => Some(out),
                         _ = wait_cancelled(&mut cancel_rx) => None,
                     };
                     let Some(outcome) = exec else {
@@ -2327,11 +2406,7 @@ impl CodexRpcServer {
                         else {
                             return;
                         };
-                        let tools = if cfg.enable_tools {
-                            tool_definitions(false)
-                        } else {
-                            vec![]
-                        };
+                        let tools = srv.resolved_tool_definitions(cfg.enable_tools);
                         let decision = classify_reply_expression_radix_fork(
                             &client,
                             &live_messages,
@@ -2879,6 +2954,18 @@ pub async fn serve_stdio(rpc: Arc<CodexRpcServer>) -> Result<()> {
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
     Ok(())
+}
+
+/// Truncate a UTF-8 string cleanly on a scalar boundary to at most `max_bytes`.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Split a UTF-8 string into contiguous slices of at most `max_bytes` each without ever

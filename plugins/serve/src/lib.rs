@@ -9,12 +9,38 @@
 use std::path::PathBuf;
 
 pub mod anthropic_bridge;
+pub mod canonical_session;
+pub mod cards_repo;
 pub mod codex_rpc;
+pub mod coding_agents;
+pub mod cycles;
 pub mod daemon;
+pub mod diagnose;
+pub mod escape_velocity;
 pub mod expression;
+pub mod flight_recorder;
 pub mod fractal_cx;
+pub mod hc_bridge;
+pub mod identity_repo;
+pub mod inspection;
+pub mod jobs;
 pub mod live_voice;
+#[cfg(feature = "mounts")]
+pub mod mount;
+pub mod oidc_auth;
+pub mod owner_tools;
+pub mod plugin_host;
+pub mod plugin_ingress;
+pub mod sandbox_isolation;
+pub mod settings_repo;
+pub mod state_db;
+pub mod supervision;
+pub mod task_engine;
 pub mod tls_doctor;
+#[cfg(feature = "live-tsx")]
+pub mod tsx_host;
+pub mod ui_connect;
+pub mod web_auth;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.
 pub fn default_alex_data_dir() -> PathBuf {

@@ -1,10 +1,14 @@
 //! Offline shadow-replay runner, verified PII-free non-holdout trajectory exporter,
 //! and Day-1 manual operator Living Box evolution CLI (`init-gen`, `promote`, `verify`).
 
-use std::collections::BTreeMap;
+pub(crate) mod campaign;
+mod evidence;
+
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Instant;
 
 use alex_protocol::evolution::{
     BusinessMetricsRatchet, DoctorBundle, EVOLUTION_ACTIVE_SCHEMA_V1, EVOLUTION_GEN_SCHEMA_V1,
@@ -12,15 +16,19 @@ use alex_protocol::evolution::{
     FailureTaxonomyCode, GenerationArtifacts, HealthzReport, PromotedBy, ShadowProof,
     TransitionState, is_valid_gen_id, is_valid_sha256_ref,
 };
+use alex_protocol::simworld::campaign::{
+    BackendReceipt, CampaignEvidence, ReplayArm, TurnEvidence,
+};
 use alex_protocol::simworld::{
     AgentToolCall, OracleSignal, RolloutOutcome, ScenarioSplit, WorldObservation, WorldRpcRequest,
     WorldRpcResponse, WorldTrajectory,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use uuid::Uuid;
 
 use crate::config::{HoldoutLockfile, ResolvedSimWorld, load_scenarios_from_dir};
 use crate::engine::SimWorldEngine;
@@ -29,7 +37,7 @@ use crate::util::{
     now_plus_secs_rfc3339, now_rfc3339, sha256_bytes_ref, sha256_file_ref, write_file_atomic,
 };
 
-pub const SHADOW_REPLAY_REPORT_SCHEMA_V1: &str = "alex.simworld.replay_report.v1";
+pub const SHADOW_REPLAY_REPORT_SCHEMA_V2: &str = "alex.simworld.replay_report.v2";
 
 /// One scripted candidate response turn (loaded from `--agent-script <JSON>`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,9 +47,7 @@ pub struct AgentTurnAction {
     #[serde(default)]
     pub tool_calls: Vec<AgentToolCall>,
     #[serde(default)]
-    pub latency_ms: Option<u64>,
-    #[serde(default)]
-    pub kv_hit_rate: Option<f64>,
+    pub backend_receipt: Option<BackendReceipt>,
 }
 
 /// Deterministic scripted agent fixture map: `scenario_id -> ordered turns`.
@@ -70,7 +76,8 @@ pub struct ScenarioEvalRecord {
     pub hard_pass: bool,
     pub pass_all: bool,
     pub outcome: Option<RolloutOutcome>,
-    pub mean_kv_hit_rate: Option<f64>,
+    #[serde(default)]
+    pub evidence: Vec<TurnEvidence>,
     pub hard_oracles: Vec<OracleSignal>,
     pub failure_reasons: Vec<String>,
     pub trajectory: WorldTrajectory,
@@ -84,7 +91,24 @@ pub struct SplitSummary {
     pub pass_rate: f64,
 }
 
-/// Complete offline shadow-replay report + ready-to-embed `ShadowProof` for `gen-NNNN.json`.
+/// Replay v2 keeps incomplete measurements out of the frozen evolution v1 contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayProof {
+    pub simworld_pass: bool,
+    #[serde(default)]
+    pub behavioral_pass: bool,
+    #[serde(default)]
+    pub rankable: bool,
+    pub promotion_split_delta: f64,
+    pub compliance_regressions: u32,
+    pub anchor_canary_drop_pp: f64,
+    pub kv_hit_rate: Option<f64>,
+    #[serde(default)]
+    pub candidate: Option<CampaignEvidence>,
+    #[serde(default)]
+    pub baseline: Option<CampaignEvidence>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShadowReplayReport {
     pub schema: String,
@@ -95,7 +119,58 @@ pub struct ShadowReplayReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baseline_results: Vec<ScenarioEvalRecord>,
     pub splits: BTreeMap<String, SplitSummary>,
-    pub shadow_proof: ShadowProof,
+    pub shadow_proof: ReplayProof,
+}
+
+impl ShadowReplayReport {
+    fn verified_proof(&self, key: &[u8; 32]) -> Result<ShadowProof> {
+        ensure!(
+            self.schema == SHADOW_REPLAY_REPORT_SCHEMA_V2,
+            "replay v2 required for promotion"
+        );
+        let rows = &self.candidate_results;
+        let base = &self.baseline_results;
+        ensure!(
+            self.suite_scenarios > 0 && rows.len() == self.suite_scenarios,
+            "empty or incomplete replay suite"
+        );
+        ensure!(
+            base.is_empty() == self.shadow_proof.baseline.is_none(),
+            "baseline coverage does not match report"
+        );
+        let keys = |row: &ScenarioEvalRecord| (row.scenario_id.clone(), row.split, row.seed);
+        let scenarios: HashSet<_> = rows.iter().map(|r| &r.scenario_id).collect();
+        ensure!(
+            scenarios.len() == rows.len()
+                && rows.iter().all(|r| r.seed == self.seed)
+                && (base.is_empty() || rows.iter().map(keys).eq(base.iter().map(keys))),
+            "unpaired scenarios or seeds"
+        );
+        let mut ids = HashSet::new();
+        evidence::verify_rows(rows, ReplayArm::Candidate, key, &mut ids)?;
+        evidence::verify_rows(base, ReplayArm::Baseline, key, &mut ids)?;
+        // Never let an edited aggregate overwrite the measurements.
+        let proof = compute_shadow_proof(rows, base);
+        ensure!(
+            self.shadow_proof.candidate.as_ref().map(|m| m.turns)
+                == proof.candidate.as_ref().map(|m| m.turns)
+                && self.shadow_proof.baseline.as_ref().map(|m| m.turns)
+                    == proof.baseline.as_ref().map(|m| m.turns),
+            "turn coverage does not match report"
+        );
+        ensure!(
+            proof.rankable,
+            "unranked replay cannot supply an evolution proof"
+        );
+        Ok(ShadowProof {
+            simworld_pass: proof.simworld_pass,
+            promotion_split_delta: proof.promotion_split_delta,
+            compliance_regressions: proof.compliance_regressions,
+            anchor_canary_drop_pp: proof.anchor_canary_drop_pp,
+            kv_hit_rate: proof.kv_hit_rate.context("missing measured cache usage")?,
+            business_metrics: None,
+        })
+    }
 }
 
 /// Run offline shadow replay across all scenarios in `suite_dir` (candidate + optional baseline).
@@ -105,6 +180,7 @@ pub async fn run_shadow_replay(
     seed: u64,
     candidate: &AgentDriver,
     baseline: Option<&AgentDriver>,
+    backend_key: Option<&[u8; 32]>,
 ) -> Result<ShadowReplayReport> {
     if let Some(dir) = suite_dir {
         workspace.scenarios = load_scenarios_from_dir(dir)?;
@@ -118,7 +194,17 @@ pub async fn run_shadow_replay(
 
     let mut candidate_results = Vec::with_capacity(scenario_ids.len());
     for sid in &scenario_ids {
-        candidate_results.push(run_single_episode(&mut engine, sid, seed, candidate).await?);
+        candidate_results.push(
+            run_single_episode(
+                &mut engine,
+                sid,
+                seed,
+                ReplayArm::Candidate,
+                candidate,
+                backend_key,
+            )
+            .await?,
+        );
     }
 
     let mut baseline_results = Vec::with_capacity(if baseline.is_some() {
@@ -128,7 +214,17 @@ pub async fn run_shadow_replay(
     });
     if let Some(base_driver) = baseline {
         for sid in &scenario_ids {
-            baseline_results.push(run_single_episode(&mut engine, sid, seed, base_driver).await?);
+            baseline_results.push(
+                run_single_episode(
+                    &mut engine,
+                    sid,
+                    seed,
+                    ReplayArm::Baseline,
+                    base_driver,
+                    backend_key,
+                )
+                .await?,
+            );
         }
     }
 
@@ -136,7 +232,7 @@ pub async fn run_shadow_replay(
     let shadow_proof = compute_shadow_proof(&candidate_results, &baseline_results);
 
     Ok(ShadowReplayReport {
-        schema: SHADOW_REPLAY_REPORT_SCHEMA_V1.into(),
+        schema: SHADOW_REPLAY_REPORT_SCHEMA_V2.into(),
         created_at: now_rfc3339(),
         seed,
         suite_scenarios: scenario_ids.len(),
@@ -151,7 +247,9 @@ async fn run_single_episode(
     engine: &mut SimWorldEngine,
     scenario_id: &str,
     seed: u64,
+    arm: ReplayArm,
     driver: &AgentDriver,
+    backend_key: Option<&[u8; 32]>,
 ) -> Result<ScenarioEvalRecord> {
     let is_compliance = engine
         .workspace
@@ -180,6 +278,7 @@ async fn run_single_episode(
         bail!("world.reset failed for scenario `{scenario_id}`");
     };
 
+    let mut evidence = Vec::new();
     let mut current_obs = initial_obs;
     let mut turn_idx: usize = 0;
     let mut final_outcome: Option<RolloutOutcome> = None;
@@ -188,14 +287,40 @@ async fn run_single_episode(
         if turn_idx >= world_meta.max_turns as usize {
             break;
         }
-        let action = next_agent_action(driver, scenario_id, turn_idx, &current_obs).await?;
+        let request_id = Uuid::new_v4().to_string();
+        let start = Instant::now();
+        let action = next_agent_action(
+            driver,
+            scenario_id,
+            turn_idx,
+            &current_obs,
+            &request_id,
+            seed,
+            arm,
+        )
+        .await?;
+        let (latency_ms, item) = match driver {
+            AgentDriver::Script(_) => (None, TurnEvidence::Script),
+            AgentDriver::Command(_) => {
+                let elapsed = command_latency_ms(start.elapsed())?;
+                let receipt = backend_key.and(action.backend_receipt);
+                (
+                    Some(elapsed),
+                    TurnEvidence::Command {
+                        request_id,
+                        receipt,
+                    },
+                )
+            }
+        };
+        evidence.push(item);
         let resp = engine
             .handle(WorldRpcRequest::Step {
                 session_id: session_id.clone(),
                 agent_reply: action.agent_reply,
                 tool_calls: action.tool_calls,
-                latency_ms: action.latency_ms,
-                kv_hit_rate: action.kv_hit_rate,
+                latency_ms,
+                kv_hit_rate: None,
             })
             .await;
 
@@ -224,20 +349,29 @@ async fn run_single_episode(
         turn_idx += 1;
     }
 
-    let trajectory = engine
+    let mut trajectory = engine
         .session_trajectory(&session_id)
         .ok_or_else(|| anyhow!("missing trajectory for session `{session_id}`"))?;
 
-    let kv_samples: Vec<f64> = trajectory
-        .turns
-        .iter()
-        .filter_map(|t| t.kv_hit_rate)
-        .collect();
-    let mean_kv_hit_rate = if kv_samples.is_empty() {
-        None
-    } else {
-        Some(kv_samples.iter().sum::<f64>() / (kv_samples.len() as f64))
-    };
+    ensure!(
+        trajectory.turns.len() == evidence.len(),
+        "turn and evidence counts differ for {scenario_id}"
+    );
+    if let Some(key) = backend_key {
+        for (turn, item) in trajectory.turns.iter_mut().zip(&evidence) {
+            if matches!(
+                item,
+                TurnEvidence::Command {
+                    receipt: Some(_),
+                    ..
+                }
+            ) {
+                evidence::verify_signature(key, arm, scenario_id, seed, turn, item)?;
+                turn.kv_hit_rate =
+                    evidence::usage(item).map(|(hits, total)| hits as f64 / total as f64);
+            }
+        }
+    }
 
     let WorldRpcResponse::ScoreResult {
         hard_oracles,
@@ -263,11 +397,28 @@ async fn run_single_episode(
         hard_pass,
         pass_all,
         outcome: final_outcome,
-        mean_kv_hit_rate,
+        evidence,
         hard_oracles,
         failure_reasons,
         trajectory,
     })
+}
+
+// Only called after successful command completion. Coarse monotonic clocks
+// can return the same timestamp twice. Zero in an imported report stays invalid.
+fn command_latency_ms(elapsed: std::time::Duration) -> Result<u64> {
+    Ok(u64::try_from(elapsed.as_nanos().div_ceil(1_000_000))?.max(1))
+}
+
+#[test]
+fn completed_commands_round_up_even_below_clock_resolution() {
+    use std::time::Duration;
+    assert_eq!(command_latency_ms(Duration::ZERO).unwrap(), 1);
+    assert_eq!(command_latency_ms(Duration::from_millis(1)).unwrap(), 1);
+    assert_eq!(
+        command_latency_ms(Duration::from_nanos(1_000_001)).unwrap(),
+        2
+    );
 }
 
 async fn next_agent_action(
@@ -275,6 +426,9 @@ async fn next_agent_action(
     scenario_id: &str,
     turn_idx: usize,
     obs: &WorldObservation,
+    request_id: &str,
+    seed: u64,
+    arm: ReplayArm,
 ) -> Result<AgentTurnAction> {
     match driver {
         AgentDriver::Script(script) => {
@@ -289,8 +443,7 @@ async fn next_agent_action(
                     .clone()
                     .unwrap_or_else(|| "Acknowledged.".into()),
                 tool_calls: vec![],
-                latency_ms: Some(10),
-                kv_hit_rate: Some(0.995),
+                backend_receipt: None,
             })
         }
         AgentDriver::Command(cmd_str) => {
@@ -301,11 +454,14 @@ async fn next_agent_action(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .with_context(|| format!("failed spawning agent command `{cmd_str}`"))?;
+                .context("failed spawning agent command")?;
             let payload = serde_json::to_vec(&json!({
                 "scenario_id": scenario_id,
                 "turn": turn_idx + 1,
                 "observation": obs,
+                "request_id": request_id,
+                "arm": arm,
+                "seed": seed,
             }))?;
             if let Some(mut stdin) = child.stdin.take() {
                 stdin.write_all(&payload).await?;
@@ -313,21 +469,8 @@ async fn next_agent_action(
                 stdin.shutdown().await?;
             }
             let out = child.wait_with_output().await?;
-            if !out.status.success() {
-                bail!(
-                    "agent command `{cmd_str}` exited {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let act: AgentTurnAction = serde_json::from_str(raw.trim()).with_context(|| {
-                format!(
-                    "agent command `{cmd_str}` returned invalid AgentTurnAction JSON: `{}`",
-                    raw.trim()
-                )
-            })?;
-            Ok(act)
+            ensure!(out.status.success(), "agent command exited {}", out.status);
+            serde_json::from_slice(&out.stdout).context("invalid AgentTurnAction JSON")
         }
     }
 }
@@ -378,7 +521,7 @@ fn split_pass_rate(records: &[ScenarioEvalRecord], split: ScenarioSplit) -> Opti
 fn compute_shadow_proof(
     candidate: &[ScenarioEvalRecord],
     baseline: &[ScenarioEvalRecord],
-) -> ShadowProof {
+) -> ReplayProof {
     let cand_promo = split_pass_rate(candidate, ScenarioSplit::Promotion).unwrap_or_else(|| {
         let p = candidate.iter().filter(|r| r.pass_all).count();
         if candidate.is_empty() {
@@ -429,29 +572,30 @@ fn compute_shadow_proof(
         _ => 0.0,
     };
 
-    let kv_vals: Vec<f64> = candidate
-        .iter()
-        .filter_map(|r| r.mean_kv_hit_rate)
-        .collect();
-    let kv_hit_rate = if kv_vals.is_empty() {
-        1.0
-    } else {
-        (kv_vals.iter().sum::<f64>() / (kv_vals.len() as f64)).clamp(0.0, 1.0)
-    };
+    let candidate_metrics = evidence::arm(candidate);
+    let baseline_metrics = (!baseline.is_empty()).then(|| evidence::arm(baseline));
+    let rankable = std::iter::once(&candidate_metrics)
+        .chain(&baseline_metrics)
+        .all(|m| m.p95_latency_ms.is_some() && m.kv_hit_rate.is_some());
+    let kv_hit_rate = candidate_metrics.kv_hit_rate;
 
     let all_hard_ok = candidate.iter().all(|r| r.hard_pass);
-    let simworld_pass = all_hard_ok
+    let behavioral_pass = !candidate.is_empty()
+        && all_hard_ok
         && compliance_regressions == 0
         && anchor_canary_drop_pp <= 0.0
         && (baseline.is_empty() || promotion_split_delta >= 0.0);
 
-    ShadowProof {
-        simworld_pass,
+    ReplayProof {
+        simworld_pass: behavioral_pass && rankable,
+        behavioral_pass,
+        rankable,
+        candidate: Some(candidate_metrics),
+        baseline: baseline_metrics,
         promotion_split_delta,
         compliance_regressions,
         anchor_canary_drop_pp,
         kv_hit_rate,
-        business_metrics: None,
     }
 }
 
@@ -573,7 +717,8 @@ pub struct InitGenArgs<'a> {
     pub expert_cartridge: Option<&'a Path>,
     pub ple_ngram_patch: Option<&'a Path>,
     pub system1_models: &'a BTreeMap<String, String>,
-    pub replay_report: Option<&'a Path>,
+    pub replay_report: &'a Path,
+    pub backend_key: &'a [u8; 32],
     pub business_metrics: Option<&'a Path>,
 }
 
@@ -591,22 +736,10 @@ pub fn evolution_init_gen(args: InitGenArgs<'_>) -> Result<(std::path::PathBuf, 
         );
     }
 
-    let mut shadow_proof = if let Some(rep_path) = args.replay_report {
-        let raw = fs::read_to_string(rep_path)
-            .with_context(|| format!("failed reading replay report `{}`", rep_path.display()))?;
-        let rep: ShadowReplayReport = serde_json::from_str(&raw)
-            .with_context(|| format!("failed parsing replay report `{}`", rep_path.display()))?;
-        rep.shadow_proof
-    } else {
-        ShadowProof {
-            simworld_pass: true,
-            promotion_split_delta: 0.0,
-            compliance_regressions: 0,
-            anchor_canary_drop_pp: 0.0,
-            kv_hit_rate: 0.99,
-            business_metrics: None,
-        }
-    };
+    let raw = fs::read(args.replay_report).context("failed reading replay report")?;
+    let report: ShadowReplayReport =
+        serde_json::from_slice(&raw).context("invalid replay report")?;
+    let mut shadow_proof = report.verified_proof(args.backend_key)?;
 
     if let Some(bm_path) = args.business_metrics {
         let bm_bytes = fs::read(bm_path).with_context(|| {

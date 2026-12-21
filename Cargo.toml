@@ -9,6 +9,8 @@ members = [
     "plugins/sandbox",
     "plugins/serve",
     "plugins/router",
+    "plugins/organ",
+    "plugins/mount-abi",
     "plugins/bridges",
     "plugins/voice",
     "plugins/bench",
@@ -22,6 +24,7 @@ members = [
     "plugins/rth-sim",
     "plugins/memory",
     "plugins/ontology",
+    "plugins/hands",
     "plugins/memory/vendor/brain-chunking",
     "plugins/memory/vendor/brain-docid",
     "plugins/memory/vendor/brain-ranking",
@@ -35,7 +38,6 @@ version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/automagik-si/alex"
-homepage = "https://github.com/automagik-si/alex"
 description = "Automagik-native Rust coding, multimodal, and benchmark agent runtime"
 
 [workspace.dependencies]

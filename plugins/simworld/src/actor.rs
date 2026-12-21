@@ -193,7 +193,7 @@ pub async fn step_openai_compat_persona(
     actor: &ActorConfig,
     persona: &PersonaSpec,
     history: &[TrajectoryTurn],
-    latest_agent_reply: &str,
+    seed: u64,
 ) -> Result<ActorTurnOutput> {
     let base_url = actor
         .base_url
@@ -221,9 +221,6 @@ pub async fn step_openai_compat_persona(
             messages.push(json!({"role": "user", "content": t.agent_reply}));
         }
     }
-    if !latest_agent_reply.is_empty() {
-        messages.push(json!({"role": "user", "content": latest_agent_reply}));
-    }
 
     let endpoint = if base_url.ends_with("/v1") {
         format!("{base_url}/chat/completions")
@@ -233,6 +230,7 @@ pub async fn step_openai_compat_persona(
 
     let mut req = client.post(&endpoint).json(&json!({
         "model": model,
+        "seed": seed,
         "temperature": actor.temperature.unwrap_or(0.2),
         "max_tokens": 256,
         "messages": messages,

@@ -9,6 +9,7 @@
 //   GET  /v1/answer-with                          -> 200 { rev, chosen, answering, why, effort, options }
 //   POST /v1/answer-with { choice?, effort?, ack? } -> 200 { rev, after_reply }
 //   GET  /v1/status                               -> 200 { ok, agent, telemetry, host }
+//   GET  /v1/mounts/status                        -> 200 { schema, active_generation, shadow_mode, mount_count, egress_guard_active, mounts } (read-only redacted)
 //   GET  /health                                  -> 200 { ok, runtime_mode, sandbox, boot_id, session_id, observer_addr }
 import http from 'node:http'
 import { readChannel } from './runtime.js'
@@ -87,6 +88,14 @@ export class HostClient {
 
   status() {
     return this.#call('GET', '/v1/status')
+  }
+
+  /**
+   * Read-only redacted status of hot-mounted Rust plugins (`alex.mount.v1`).
+   * Intentionally exposes NO mount/reload/unmount mutation verbs to DSH UI.
+   */
+  mountsStatus() {
+    return this.#call('GET', '/v1/mounts/status')
   }
 
   health() {

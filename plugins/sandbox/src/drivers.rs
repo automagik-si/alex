@@ -8,8 +8,8 @@ use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::json;
 
+use alex_sandbox::os_guard::{GuardConfig, Tier1Backend, probe_linux_landlock_lsm, run_tier1};
 use crate::living_box::{BoxMeta, arca_env_for_meta, export_box, load_box_meta};
-use crate::os_guard::{GuardConfig, Tier1Backend, probe_linux_landlock_lsm, run_tier1};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -222,6 +222,7 @@ pub fn build_macos_vm_plan(
 
 /// Execute a command inside a local Living Box (`tier1` local OS isolation rooted at `/data`,
 /// or emit/dispatch `arca` / `vfkit` / `krunkit` Tier 2 runtime plans).
+#[allow(clippy::too_many_arguments)]
 pub fn run_box(
     boxes_root: &Path,
     name: &str,
@@ -280,6 +281,7 @@ pub fn run_box(
                 env_overrides,
                 clean_env: false,
                 home_dir: std::env::var_os("HOME").map(PathBuf::from),
+                alex_runtime_isolation: None,
                 command: cmd,
             };
             run_tier1(&cfg, Tier1Backend::Auto, dry_run, as_json)

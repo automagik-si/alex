@@ -226,6 +226,22 @@ pub enum TuiEvent {
     RunError(String),
     SystemNotice(String),
     FastModeSync(bool),
+    /// User message originating from another connected surface (Web UI, API, another TUI) or replayed from snapshot.
+    RemoteUserMessage {
+        source: Option<String>,
+        text: String,
+    },
+    /// Completed assistant message replayed from a canonical session snapshot on connect.
+    HistoryAssistant {
+        text: String,
+        status: Option<String>,
+    },
+    /// Canonical session reset (`/new`) broadcast from this or another surface.
+    SessionReset {
+        notice: Option<String>,
+    },
+    /// Attached canonical session was revoked (`401` / `session.revoked`); print notice and exit cleanly.
+    SessionRevoked(String),
 }
 
 #[derive(Debug, Clone)]
@@ -1372,6 +1388,7 @@ impl TuiApp {
         match ev {
             TuiEvent::TurnStart { agent, turn } => {
                 if agent == "orchestrator" {
+                    self.busy = true;
                     self.active_turn = turn;
                     self.active_phase = "Thinking".into();
                     self.turn_started_at = Some(Instant::now());
@@ -2019,6 +2036,94 @@ impl TuiApp {
             }
             TuiEvent::FastModeSync(fast) => {
                 self.config.fast = fast;
+            }
+            TuiEvent::RemoteUserMessage { source, text } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let bg = surface_bg();
+                    let row_style = Style::default().bg(bg);
+                    let src_badge = source
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "tui")
+                        .map(|s| format!("[{s}] "));
+                    for (idx, line) in trimmed.lines().enumerate() {
+                        let prefix = if idx == 0 { "› " } else { "  " };
+                        let mut spans = vec![Span::styled(
+                            prefix,
+                            Style::default().fg(accent_cyan()).bg(bg).add_modifier(Modifier::BOLD),
+                        )];
+                        if idx == 0
+                            && let Some(ref badge) = src_badge
+                        {
+                            spans.push(Span::styled(badge.clone(), Style::default().fg(muted_gray()).bg(bg)));
+                        }
+                        spans.push(Span::styled(
+                            line.to_string(),
+                            Style::default().bg(bg).add_modifier(Modifier::BOLD),
+                        ));
+                        self.pending_scrollback.push(Line::from(spans).style(row_style));
+                    }
+                    self.pending_scrollback.push(Line::default());
+                }
+            }
+            TuiEvent::HistoryAssistant { text, status } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    for line in render_markdown(trimmed, width.saturating_sub(2)) {
+                        self.pending_scrollback.push(line);
+                    }
+                }
+                if let Some(st) = status.as_deref().filter(|s| !s.is_empty() && *s != "done") {
+                    self.pending_scrollback.push(Line::from(Span::styled(
+                        format!("  [{st}]"),
+                        Style::default().fg(muted_gray()),
+                    )));
+                }
+                self.pending_scrollback.push(Line::default());
+            }
+            TuiEvent::SessionReset { notice } => {
+                self.busy = false;
+                self.status_flash = None;
+                self.active_phase = "Idle".into();
+                self.active_reasoning.clear();
+                self.stream.clear();
+                self.active_tools.clear();
+                self.active_subagents.clear();
+                // A canonical `/new` is the same reset as a local `/clear`: drop run-scoped
+                // compaction, steering, worker-lane, router, and verifier state too.
+                self.compacting = false;
+                self.compaction_seq = self.compaction_seq.saturating_add(1);
+                self.active_compaction_id = None;
+                self.queued_steering.clear();
+                self.active_run_id = None;
+                self.worker_lanes.clear();
+                self.focused_lane = None;
+                self.telemetry.last_prompt_tokens = 0;
+                self.telemetry.last_cached_tokens = 0;
+                self.telemetry.last_cached_tokens_reported = false;
+                self.telemetry.turns = 0;
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
+                self.telemetry.workers_completed = 0;
+                self.telemetry.verifier_approves = 0;
+                self.telemetry.verifier_rejects = 0;
+                if let Some(msg) = notice {
+                    self.push_notice(msg);
+                }
+            }
+            TuiEvent::SessionRevoked(msg) => {
+                self.busy = false;
+                self.status_flash = None;
+                self.active_phase = "Idle".into();
+                self.active_reasoning.clear();
+                self.stream.clear();
+                self.active_tools.clear();
+                self.active_subagents.clear();
+                self.push_notice(msg);
+                self.quit = true;
             }
         }
     }
