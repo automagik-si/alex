@@ -35,6 +35,10 @@ pub struct WorkspaceFileIndex {
 const MAX_INDEXED_FILES: usize = 50_000;
 
 impl WorkspaceFileIndex {
+    pub fn disabled() -> Self {
+        Self { root: PathBuf::new(), entries: Default::default(), walk_complete: Arc::new(AtomicBool::new(true)) }
+    }
+
     /// Spawn a lightweight background walker over `root` honoring `.gitignore`.
     pub fn spawn(root: PathBuf) -> Self {
         let entries = Arc::new(RwLock::new(Vec::new()));

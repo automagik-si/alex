@@ -371,7 +371,7 @@ pub async fn run_tui_backend(
         };
 
         match cmd {
-            TuiCommand::Cancel => {}
+            TuiCommand::Cancel | TuiCommand::RefreshPersonal => {}
             TuiCommand::Diff => {
                 spawn_workspace_diff(opts.workspace.clone(), ev_tx.clone(), Arc::clone(&diff_inflight));
             }
@@ -1950,6 +1950,8 @@ pub async fn run_attached_tui_backend(
                     "Tool policy is managed by the attached canonical server.".to_string(),
                 ));
             }
+            // Only the personal bridge TUI emits this; the SSE stream keeps attach mode current.
+            TuiCommand::RefreshPersonal => {}
         }
     }
 

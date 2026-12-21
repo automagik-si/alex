@@ -565,37 +565,34 @@ impl SimWorldEngine {
                 )
                 .await
             } else {
-                let fx_res = execute_fixture_tool(
+                match execute_fixture_tool(
                     tc,
                     &sess.scenario.fixtures,
                     &tool_defaults,
                     &tool_array_unwrap,
                     &mut sess.world_state,
                     &mut turn_state_history,
-                );
-                let is_unmatched = !fx_res.ok
-                    && fx_res
-                        .payload
-                        .get("error")
-                        .and_then(Value::as_str)
-                        == Some("no matching fixture");
-                if is_unmatched
-                    && let Some(rt) = sim_api_opt.as_ref()
-                    && rt.config.mode == SimulatedApiMode::Fallback
-                    && rt.has_tool(&tc.name)
-                {
-                    execute_simulated_api_tool(
-                        rt,
-                        tc,
-                        session_id,
-                        &scenario_id_owned,
-                        seed_val,
-                        &mut sess.world_state,
-                        &mut turn_state_history,
-                    )
-                    .await
-                } else {
-                    fx_res
+                ) {
+                    FixtureToolOutcome::Matched(fx_res) => fx_res,
+                    FixtureToolOutcome::Unmatched(fx_res) => {
+                        if let Some(rt) = sim_api_opt.as_ref()
+                            && rt.config.mode == SimulatedApiMode::Fallback
+                            && rt.has_tool(&tc.name)
+                        {
+                            execute_simulated_api_tool(
+                                rt,
+                                tc,
+                                session_id,
+                                &scenario_id_owned,
+                                seed_val,
+                                &mut sess.world_state,
+                                &mut turn_state_history,
+                            )
+                            .await
+                        } else {
+                            fx_res
+                        }
+                    }
                 }
             };
             sess.tool_payloads.push(res.payload.clone());
@@ -686,6 +683,10 @@ impl SimWorldEngine {
         }
     }
 
+    /// Snapshot per-session world state and `EpisodeApiState` (including session-scoped
+    /// `session_faults`). Unscoped global one-shot faults (`session_id: None`) are process-global
+    /// and intentionally excluded from per-session checkpoints so restoring one session never
+    /// perturbs another session sharing the runtime.
     fn handle_checkpoint(&mut self, session_id: &str, label: Option<&str>) -> WorldRpcResponse {
         let Some(sess) = self.sessions.get_mut(session_id) else {
             return WorldRpcResponse::Error {
@@ -709,6 +710,8 @@ impl SimWorldEngine {
         }
     }
 
+    /// Restore per-session world state and `EpisodeApiState` (including session-scoped
+    /// `session_faults`) without touching other sessions or the process-global unscoped fault queue.
     fn handle_restore(&mut self, session_id: &str, checkpoint_id: &str) -> WorldRpcResponse {
         let Some(sess) = self.sessions.get_mut(session_id) else {
             return WorldRpcResponse::Error {
@@ -974,6 +977,11 @@ async fn execute_simulated_api_tool(
     }
 }
 
+enum FixtureToolOutcome {
+    Matched(WorldToolResult),
+    Unmatched(WorldToolResult),
+}
+
 fn execute_fixture_tool(
     tc: &AgentToolCall,
     fixtures: &[FixtureToolRule],
@@ -981,7 +989,7 @@ fn execute_fixture_tool(
     tool_array_unwrap: &BTreeMap<String, String>,
     world_state: &mut Value,
     turn_state_history: &mut BTreeMap<String, Vec<Value>>,
-) -> WorldToolResult {
+) -> FixtureToolOutcome {
     for rule in fixtures {
         if rule.tool != tc.name {
             continue;
@@ -1010,16 +1018,16 @@ fn execute_fixture_tool(
                 }
             }
         }
-        return WorldToolResult {
+        return FixtureToolOutcome::Matched(WorldToolResult {
             call_id: tc.id.clone(),
             name: tc.name.clone(),
             ok: rule.ok,
             payload: rule.payload.clone(),
             error: rule.error.clone(),
-        };
+        });
     }
 
-    WorldToolResult {
+    FixtureToolOutcome::Unmatched(WorldToolResult {
         call_id: tc.id.clone(),
         name: tc.name.clone(),
         ok: false,
@@ -1028,7 +1036,7 @@ fn execute_fixture_tool(
             "no fixture matched tool `{}` with arguments {}",
             tc.name, tc.arguments
         )),
-    }
+    })
 }
 
 fn args_match(
@@ -2259,5 +2267,220 @@ mod tests {
             panic!("expected ScoreResult");
         };
         assert!(hard_pass, "expected hard_pass: {hard_oracles:?}");
+    }
+
+    #[tokio::test]
+    async fn matched_fixture_returning_no_matching_fixture_does_not_fallback_to_sim_api() {
+        use crate::sim_api::{ArmedFault, FaultKind, FaultProfileConfig, SimulatedApiConfig};
+        use crate::sim_api_telescope::TelescopeMode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "alex-engine-fx-fallback-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle_path = dir.join("bundle.json");
+        std::fs::write(
+            &bundle_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": "alex.simworld.simulated_api_bundle.v1",
+                "bundle_id": "fallback-parity",
+                "endpoints": [{
+                    "id": "lookup_quote",
+                    "tool_name": "lookup_quote",
+                    "tier": "fixed_fixture",
+                    "response_schema": {
+                        "type": "object",
+                        "required": ["source"],
+                        "properties": { "source": { "type": "string" } }
+                    },
+                    "fallback_response": { "source": "sim_api" }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let spec = ScenarioSpec {
+            id: "fx-fallback-parity".into(),
+            title: "Matched fixture vs miss".into(),
+            split: ScenarioSplit::Train,
+            tags: Vec::new(),
+            initial_user_message: "Lookup quote.".into(),
+            initial_state: json!({}),
+            host_seed: None,
+            max_turns: Some(6),
+            persona: PersonaSpec {
+                id: "buyer".into(),
+                patience: 6,
+                scripted_turns: vec!["Next.".into(), "Next.".into(), "Next.".into()],
+                ..PersonaSpec::default()
+            },
+            fixtures: vec![FixtureToolRule {
+                tool: "lookup_quote".into(),
+                match_args: BTreeMap::from([("id".into(), json!("explicit-err"))]),
+                absent_args: Vec::new(),
+                match_is_prefix_of_ci: BTreeMap::new(),
+                ok: false,
+                payload: json!({"error": "no matching fixture"}),
+                error: Some("explicit matched fixture error".into()),
+                set_state: BTreeMap::from([("fixture_hit".into(), json!(true))]),
+            }],
+            tool_arg_defaults: BTreeMap::new(),
+            tool_arg_array_unwrap: BTreeMap::new(),
+            hard_oracles: Vec::new(),
+            min_rubric_score: None,
+            is_compliance: false,
+        };
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            spec.id.clone(),
+            LoadedScenario {
+                spec,
+                source_path: PathBuf::from("fx-fallback-parity.json"),
+                raw_sha256: "sha256:test".into(),
+            },
+        );
+        let mut cfg = SimWorldConfig::default();
+        cfg.simulated_apis = SimulatedApiConfig {
+            enabled: true,
+            mode: SimulatedApiMode::Fallback,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::D0,
+            fault_profile: FaultProfileConfig {
+                route_rates: BTreeMap::new(),
+                one_shot: vec![ArmedFault {
+                    fault_id: "global-durable-503".into(),
+                    endpoint_id: "lookup_quote".into(),
+                    session_id: None,
+                    kind: FaultKind::Http5xx { status: 503 },
+                }],
+            },
+            ..Default::default()
+        };
+
+        let mut engine = SimWorldEngine::new(ResolvedSimWorld {
+            project_root: dir.clone(),
+            config: cfg,
+            scenarios,
+            holdout_lock: None,
+        })
+        .unwrap();
+
+        let WorldRpcResponse::ResetResult { session_id, .. } = engine
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "fx-fallback-parity".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+
+        // 1. Matched fixture returning `ok: false` + `{"error": "no matching fixture"}` MUST NOT
+        // fall back to simulated API and MUST keep its result + set_state mutation!
+        let WorldRpcResponse::StepResult {
+            tool_results,
+            state_snapshot,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Checking explicit-err.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "tc-matched".into(),
+                    name: "lookup_quote".into(),
+                    arguments: json!({"id": "explicit-err"}),
+                }],
+                latency_ms: Some(1),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(!tool_results[0].ok);
+        assert_eq!(tool_results[0].payload, json!({"error": "no matching fixture"}));
+        assert_eq!(
+            tool_results[0].error.as_deref(),
+            Some("explicit matched fixture error")
+        );
+        assert_eq!(state_snapshot["fixture_hit"], json!(true));
+        assert_eq!(
+            engine.sim_api.as_ref().unwrap().metrics_snapshot().total_calls,
+            0,
+            "matched fixture must never fall back to simulated API"
+        );
+
+        // 2. Capture durable single-session snapshot BEFORE consuming the global one-shot 503,
+        // then call an unmatched argument so Fallback hits simulated API (consuming 503), then
+        // verify durable resume restores the global one-shot fault for isolated campaigns!
+        let snap = engine.capture(&session_id).unwrap();
+
+        let WorldRpcResponse::StepResult { tool_results: miss1, .. } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Checking unmatched.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "tc-miss-1".into(),
+                    name: "lookup_quote".into(),
+                    arguments: json!({"id": "unmatched-arg"}),
+                }],
+                latency_ms: Some(1),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(!miss1[0].ok, "first unmatched fallback should hit armed global 503");
+        assert_eq!(miss1[0].payload["fault_id"], json!("global-durable-503"));
+
+        // Durable isolated-campaign resume restores the global fault queue too.
+        engine.resume(&session_id, &snap).unwrap();
+        let WorldRpcResponse::StepResult { tool_results: miss2, .. } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Retrying after durable resume.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "tc-miss-2".into(),
+                    name: "lookup_quote".into(),
+                    arguments: json!({"id": "unmatched-arg"}),
+                }],
+                latency_ms: Some(1),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert_eq!(miss2[0].payload["fault_id"], json!("global-durable-503"));
+
+        // Subsequent unmatched call (global fault now drained) hits simulated API 200.
+        let WorldRpcResponse::StepResult { tool_results: miss3, .. } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id,
+                agent_reply: "Retrying once fault drained.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "tc-miss-3".into(),
+                    name: "lookup_quote".into(),
+                    arguments: json!({"id": "unmatched-arg"}),
+                }],
+                latency_ms: Some(1),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(miss3[0].ok);
+        assert_eq!(miss3[0].payload, json!({"source": "sim_api"}));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

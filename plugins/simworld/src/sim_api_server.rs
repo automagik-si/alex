@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use aws_lc_rs::constant_time;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,30 +21,138 @@ pub const MAX_CONCURRENT_SIM_API_CONNS: usize = 128;
 pub const SIM_API_READ_TIMEOUT_SECS: u64 = 30;
 pub const SIM_API_WRITE_TIMEOUT_SECS: u64 = 15;
 
+/// Listener & operator control-plane separation options for `SimApiHttpServer`.
+#[derive(Debug, Clone, Default)]
+pub struct SimApiServerOptions {
+    pub allow_non_loopback: bool,
+    /// Optional operator bearer token required on `/__sim/reset`, `/__sim/faults`, and
+    /// `/__sim/state/*` (`Authorization: Bearer <token>`).
+    pub operator_token: Option<String>,
+    /// Optional loopback-only operator control-plane bind address (e.g. `127.0.0.1:8096`).
+    /// When serving a non-loopback data-plane listener without `operator_token`, operator routes
+    /// are disabled (403) on the data-plane listener and served exclusively on this loopback port.
+    pub control_bind_addr: Option<String>,
+}
+
+#[derive(Clone)]
+enum OperatorRoutesMode {
+    AllowOpen,
+    RequireBearer(Arc<str>),
+    DisabledOnDataPlane,
+}
+
+#[derive(Clone)]
+struct ListenerPolicy {
+    operator_routes: OperatorRoutesMode,
+    allow_data_plane: bool,
+}
+
 pub struct SimApiHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    main_policy: ListenerPolicy,
+    control_listener: Option<(TcpListener, SocketAddr, ListenerPolicy)>,
     runtime: Arc<SimulatedApiRuntime>,
 }
 
 impl SimApiHttpServer {
+    #[allow(dead_code)]
     pub async fn bind(
         bind_addr: &str,
         allow_non_loopback: bool,
         runtime: Arc<SimulatedApiRuntime>,
     ) -> Result<Self> {
+        Self::bind_with_options(
+            bind_addr,
+            SimApiServerOptions {
+                allow_non_loopback,
+                ..Default::default()
+            },
+            runtime,
+        )
+        .await
+    }
+
+    pub async fn bind_with_options(
+        bind_addr: &str,
+        opts: SimApiServerOptions,
+        runtime: Arc<SimulatedApiRuntime>,
+    ) -> Result<Self> {
+        let operator_token = match opts.operator_token {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    bail!("operator_token cannot be blank (fail-closed)");
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let control_bind_addr = opts
+            .control_bind_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let listener = TcpListener::bind(bind_addr)
             .await
             .with_context(|| format!("binding alex-simworld serve-api on {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
-        if !allow_non_loopback && !local_addr.ip().is_loopback() {
-            bail!(
-                "refusing non-loopback bind address {local_addr} for serve-api without --allow-non-loopback (fail-closed)"
-            );
+        if !local_addr.ip().is_loopback() {
+            if !opts.allow_non_loopback {
+                bail!(
+                    "refusing non-loopback bind address {local_addr} for serve-api without --allow-non-loopback (fail-closed)"
+                );
+            }
+            if operator_token.is_none() && control_bind_addr.is_none() {
+                bail!(
+                    "refusing non-loopback bind address {local_addr} for serve-api without operator separation: supply --operator-token-env / --operator-token-file or --control-bind 127.0.0.1:<port> (fail-closed)"
+                );
+            }
         }
+
+        let control_listener = if let Some(ctrl_addr) = control_bind_addr {
+            let ctrl = TcpListener::bind(&ctrl_addr)
+                .await
+                .with_context(|| format!("binding serve-api operator control listener on {ctrl_addr}"))?;
+            let ctrl_local = ctrl.local_addr()?;
+            if !ctrl_local.ip().is_loopback() {
+                bail!(
+                    "refusing non-loopback --control-bind address {ctrl_local}: operator control listener must be loopback-only (fail-closed)"
+                );
+            }
+            let ctrl_op_mode = match &operator_token {
+                Some(tok) => OperatorRoutesMode::RequireBearer(Arc::from(tok.as_str())),
+                None => OperatorRoutesMode::AllowOpen,
+            };
+            Some((
+                ctrl,
+                ctrl_local,
+                ListenerPolicy {
+                    operator_routes: ctrl_op_mode,
+                    allow_data_plane: false,
+                },
+            ))
+        } else {
+            None
+        };
+
+        let main_op_mode = match &operator_token {
+            Some(tok) => OperatorRoutesMode::RequireBearer(Arc::from(tok.as_str())),
+            None if !local_addr.ip().is_loopback() => OperatorRoutesMode::DisabledOnDataPlane,
+            None => OperatorRoutesMode::AllowOpen,
+        };
+        let main_policy = ListenerPolicy {
+            operator_routes: main_op_mode,
+            allow_data_plane: true,
+        };
+
         Ok(Self {
             listener,
             local_addr,
+            main_policy,
+            control_listener,
             runtime,
         })
     }
@@ -52,32 +161,56 @@ impl SimApiHttpServer {
         self.local_addr
     }
 
+    pub fn control_local_addr(&self) -> Option<SocketAddr> {
+        self.control_listener.as_ref().map(|(_, addr, _)| *addr)
+    }
+
     pub async fn serve(self) -> Result<()> {
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SIM_API_CONNS));
-        loop {
-            let (stream, _) = self.listener.accept().await?;
-            let permit = match Arc::clone(&sem).try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    tokio::spawn(async move {
-                        let mut s = stream;
-                        let _ = write_json_response(
-                            &mut s,
-                            503,
-                            &[],
-                            &json!({"error": "sim_api server busy"}),
-                        )
-                        .await;
-                    });
-                    continue;
-                }
-            };
-            let rt = Arc::clone(&self.runtime);
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = handle_connection(stream, rt).await;
-            });
+        if let Some((ctrl_listener, _, ctrl_policy)) = self.control_listener {
+            let main_fut = serve_listener(
+                self.listener,
+                Arc::clone(&self.runtime),
+                self.main_policy,
+            );
+            let ctrl_fut = serve_listener(ctrl_listener, self.runtime, ctrl_policy);
+            tokio::try_join!(main_fut, ctrl_fut)?;
+            Ok(())
+        } else {
+            serve_listener(self.listener, self.runtime, self.main_policy).await
         }
+    }
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    runtime: Arc<SimulatedApiRuntime>,
+    policy: ListenerPolicy,
+) -> Result<()> {
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_SIM_API_CONNS));
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let permit = match Arc::clone(&sem).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                tokio::spawn(async move {
+                    let mut s = stream;
+                    let _ = write_json_response(
+                        &mut s,
+                        503,
+                        &[],
+                        &json!({"error": "sim_api server busy"}),
+                    )
+                    .await;
+                });
+                continue;
+            }
+        };
+        let rt = Arc::clone(&runtime);
+        let pol = policy.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle_connection(stream, rt, pol).await;
+        });
     }
 }
 
@@ -96,6 +229,7 @@ enum HttpReadError {
 async fn handle_connection(
     mut stream: TcpStream,
     runtime: Arc<SimulatedApiRuntime>,
+    policy: ListenerPolicy,
 ) -> Result<()> {
     let read_res = tokio::time::timeout(
         Duration::from_secs(SIM_API_READ_TIMEOUT_SECS),
@@ -167,6 +301,9 @@ async fn handle_connection(
             return Ok(());
         }
         ("POST", "/__sim/reset") => {
+            if !enforce_operator_access(&mut stream, &req.headers, &policy.operator_routes).await? {
+                return Ok(());
+            }
             let payload: Value = if req.body.is_empty() {
                 json!({})
             } else {
@@ -214,6 +351,9 @@ async fn handle_connection(
             return Ok(());
         }
         ("POST", "/__sim/faults") => {
+            if !enforce_operator_access(&mut stream, &req.headers, &policy.operator_routes).await? {
+                return Ok(());
+            }
             let fault: ArmedFault = match serde_json::from_slice(&req.body) {
                 Ok(f) => f,
                 Err(e) => {
@@ -248,6 +388,9 @@ async fn handle_connection(
     if req.method == "GET"
         && let Some(sid) = path_only.strip_prefix("/__sim/state/")
     {
+        if !enforce_operator_access(&mut stream, &req.headers, &policy.operator_routes).await? {
+            return Ok(());
+        }
         match runtime.session_state_snapshot(sid) {
             Some(snap) => {
                 write_json_response(&mut stream, 200, &[], &snap).await?;
@@ -262,6 +405,17 @@ async fn handle_connection(
                 .await?;
             }
         }
+        return Ok(());
+    }
+
+    if !policy.allow_data_plane {
+        write_json_response(
+            &mut stream,
+            404,
+            &[("X-Sim-Bundle-Sha256", runtime.bundle_sha256.as_str())],
+            &json!({"error": "data-plane routes are not exposed on operator control listener"}),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -426,6 +580,61 @@ async fn handle_connection(
     Ok(())
 }
 
+async fn enforce_operator_access(
+    stream: &mut TcpStream,
+    headers: &HashMap<String, String>,
+    mode: &OperatorRoutesMode,
+) -> Result<bool> {
+    match mode {
+        OperatorRoutesMode::AllowOpen => Ok(true),
+        OperatorRoutesMode::DisabledOnDataPlane => {
+            write_json_response(
+                stream,
+                403,
+                &[],
+                &json!({
+                    "error": "operator control routes are disabled on non-loopback data-plane listener; use loopback --control-bind"
+                }),
+            )
+            .await?;
+            Ok(false)
+        }
+        OperatorRoutesMode::RequireBearer(expected) => {
+            let authorized = headers
+                .get("authorization")
+                .and_then(|val| {
+                    let (scheme, rest) = val.split_once(' ')?;
+                    if !scheme.eq_ignore_ascii_case("bearer") {
+                        return None;
+                    }
+                    let supplied = rest.trim();
+                    if supplied.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        constant_time::verify_slices_are_equal(
+                            supplied.as_bytes(),
+                            expected.as_bytes(),
+                        )
+                        .is_ok(),
+                    )
+                })
+                .unwrap_or(false);
+            if !authorized {
+                write_json_response(
+                    stream,
+                    401,
+                    &[("WWW-Authenticate", "Bearer realm=\"simworld-operator\"")],
+                    &json!({"error": "operator authorization required"}),
+                )
+                .await?;
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+}
+
 async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<ParsedHttpRequest, HttpReadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -578,6 +787,8 @@ async fn write_raw_response(
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
         409 => "Conflict",

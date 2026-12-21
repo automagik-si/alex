@@ -69,7 +69,11 @@ pub async fn run_tui(
     cmd_tx: mpsc::UnboundedSender<TuiCommand>,
     mut ev_rx: mpsc::UnboundedReceiver<TuiEvent>,
 ) -> Result<()> {
-    let file_index = WorkspaceFileIndex::spawn(config.workspace.clone());
+    let file_index = if config.personal {
+        WorkspaceFileIndex::disabled()
+    } else {
+        WorkspaceFileIndex::spawn(config.workspace.clone())
+    };
     let mut app = TuiApp::new(config, file_index);
 
     let _guard = TerminalGuard::enter()?;
@@ -249,6 +253,26 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn personal_chat_never_attaches_files_or_enables_tools() {
+        let mut config = TuiConfig::with_defaults(Default::default(), "Alex".into(), ThinkingLevel::Off, String::new());
+        config.personal = true;
+        config.tools_enabled = false;
+        let mut app = TuiApp::new(config, WorkspaceFileIndex::disabled());
+        let narrow = render_to_string(&app, 18, 6);
+        assert!(narrow.contains("Arca · Personal"));
+        for line in ["/tools on", "@notes.txt"] {
+            for c in line.chars() {
+                app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert!(!app.config.tools_enabled);
+        assert_eq!(app.outgoing_commands, vec![TuiCommand::Submit {
+            text: "@notes.txt".into(), file_mentions: vec![],
+        }]);
     }
 
     #[test]
@@ -596,7 +620,13 @@ mod tests {
             assert!(footer.contains("workers 5"), "worker count missing in footer at width={width}: {footer}");
             assert!(!footer.contains("thoug "), "mid-word clipping in footer at width={width}: {footer}");
             if width >= 120 {
-                assert!(footer.contains("kv 97%"), "real KV % missing on wide footer at width={width}: {footer}");
+                // Decode/cache stats only show while the reasoning drawer is open.
+                assert!(!footer.contains("kv 97%"), "KV % must stay behind the reasoning drawer at width={width}: {footer}");
+                app.reasoning_expanded = true;
+                let drawer_frame = render_to_string(&app, width, render::desired_viewport_height(&app, 30));
+                let drawer_footer = drawer_frame.lines().last().unwrap_or("");
+                assert!(drawer_footer.contains("kv 97%"), "real KV % missing on wide footer at width={width}: {drawer_footer}");
+                app.reasoning_expanded = false;
                 assert!(frame.contains("qwen4-swift@high"), "model@effort missing on wide lane at width={width}:\n{frame}");
             }
         }

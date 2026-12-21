@@ -640,7 +640,7 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 } else if app.busy {
                     "Streaming… (Esc / Ctrl+C to interrupt · Ctrl+] focus lane)"
                 } else {
-                    "Ask Alex anything… (@file, /model, /diff, /lanes, /status)"
+                    "Ask Alex anything…"
                 },
                 Style::default().fg(muted_gray()).bg(bg),
             ),
@@ -702,104 +702,110 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     // Build priority-ordered Organ-4 Router / MoM telemetry segments that cleanly drop trailing
     // segments right-to-left if narrow so the footer NEVER clips mid-word!
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
-    let display_model = app
-        .telemetry
-        .active_router_model
-        .as_deref()
-        .unwrap_or(&app.config.model);
-    let display_effort = app
-        .telemetry
-        .active_router_effort
-        .as_deref()
-        .unwrap_or_else(|| app.config.thinking.as_str());
-    let mut model_seg = vec![Span::styled(
-        format!(" {display_model}"),
-        Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
-    )];
-    if app.config.fast {
-        model_seg.push(Span::styled(" ⚡fast", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
-    }
-    model_seg.push(Span::styled(" · ", muted));
-    model_seg.push(Span::styled(display_effort.to_string(), Style::default().fg(accent_cyan())));
-    segments.push(model_seg);
+    if app.config.personal {
+        segments.push(vec![Span::styled(" Arca", Style::default().fg(accent_cyan()))]);
+        segments.push(vec![Span::styled(" · Personal", Style::default().fg(accent_violet()))]);
+        segments.push(vec![Span::styled(" · No host tools", muted)]);
+        segments.push(vec![Span::styled(if app.busy { " · Esc stop" } else { " · Ctrl+R refresh · / shortcuts" }, muted)]);
+    } else {
+        let display_model = app
+            .telemetry
+            .active_router_model
+            .as_deref()
+            .unwrap_or(&app.config.model);
+        let display_effort = app
+            .telemetry
+            .active_router_effort
+            .as_deref()
+            .unwrap_or_else(|| app.config.thinking.as_str());
+        let mut model_seg = vec![Span::styled(
+            format!(" {display_model}"),
+            Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+        )];
+        if app.config.fast {
+            model_seg.push(Span::styled(" ⚡fast", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+        }
+        model_seg.push(Span::styled(" · ", muted));
+        model_seg.push(Span::styled(display_effort.to_string(), Style::default().fg(accent_cyan())));
+        segments.push(model_seg);
 
-    if app.telemetry.router_escalated || app.telemetry.router_spin_cut {
-        let mut flags = Vec::new();
-        if app.telemetry.router_spin_cut {
-            flags.push("spin-cut");
+        if app.telemetry.router_escalated || app.telemetry.router_spin_cut {
+            let mut flags = Vec::new();
+            if app.telemetry.router_spin_cut {
+                flags.push("spin-cut");
+            }
+            if app.telemetry.router_escalated {
+                flags.push("escalated");
+            }
+            segments.push(vec![
+                Span::styled(" · ", muted),
+                Span::styled(
+                    format!("[{}]", flags.join("/")),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+            ]);
         }
-        if app.telemetry.router_escalated {
-            flags.push("escalated");
+        if let Some(lane) = app.focused_worker_lane() {
+            segments.push(vec![
+                Span::styled(" · ", muted),
+                Span::styled(
+                    format!("[focus:{}]", truncate_display_width(&lane.id, 16)),
+                    Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
+                ),
+            ]);
         }
-        segments.push(vec![
-            Span::styled(" · ", muted),
-            Span::styled(
-                format!("[{}]", flags.join("/")),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
-        ]);
+        if app.compacting || !app.queued_steering.is_empty() {
+            let label = if !app.queued_steering.is_empty() {
+                format!("[queued:{}]", app.queued_steering.len())
+            } else {
+                "[compacting]".into()
+            };
+            segments.push(vec![
+                Span::styled(" · ", muted),
+                Span::styled(label, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            ]);
+        }
+        if !app.active_subagents.is_empty() {
+            segments.push(vec![
+                Span::styled(" · ", muted),
+                Span::styled(
+                    format!("workers {}", app.active_subagents.len()),
+                    Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+        }
+        // Decode/cache stats stay behind the reasoning drawer (Ctrl+T); context fill is always shown.
+        if app.reasoning_expanded {
+            if let Some(ttft) = app.telemetry.last_ttft_ms {
+                segments.push(vec![Span::styled(format!(" · ttft {ttft}ms"), muted)]);
+            }
+            if app.telemetry.last_decode_tok_s > 0.0 {
+                segments.push(vec![Span::styled(format!(" · {:.1} t/s", app.telemetry.last_decode_tok_s), muted)]);
+            }
+            if let Some(kv) = app.telemetry.kv_cache_pct() {
+                let kv_color = if kv >= 70.0 { Color::Green } else { Color::Yellow };
+                segments.push(vec![
+                    Span::styled(" · kv ", muted),
+                    Span::styled(format!("{kv:.0}%"), Style::default().fg(kv_color)),
+                ]);
+            }
+        }
+        if app.telemetry.last_prompt_tokens > 0 {
+            let pct = app.telemetry.context_pct();
+            let ctx_color = if pct >= 85.0 {
+                Color::Red
+            } else if pct >= 75.0 {
+                Color::Yellow
+            } else {
+                muted_gray()
+            };
+            segments.push(vec![Span::styled(
+                format!(" · ctx {pct:.0}%"),
+                Style::default().fg(ctx_color),
+            )]);
+        }
+        segments.push(vec![Span::styled(" · / shortcuts · @ files", muted)]);
     }
-    if let Some(lane) = app.focused_worker_lane() {
-        segments.push(vec![
-            Span::styled(" · ", muted),
-            Span::styled(
-                format!("[focus:{}]", truncate_display_width(&lane.id, 16)),
-                Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-    }
-    if app.compacting || !app.queued_steering.is_empty() {
-        let label = if !app.queued_steering.is_empty() {
-            format!("[queued:{}]", app.queued_steering.len())
-        } else {
-            "[compacting]".into()
-        };
-        segments.push(vec![
-            Span::styled(" · ", muted),
-            Span::styled(label, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        ]);
-    }
-    if !app.active_subagents.is_empty() {
-        segments.push(vec![
-            Span::styled(" · ", muted),
-            Span::styled(
-                format!("workers {}", app.active_subagents.len()),
-                Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-    }
-    if let Some(ttft) = app.telemetry.last_ttft_ms {
-        segments.push(vec![Span::styled(format!(" · ttft {ttft}ms"), muted)]);
-    }
-    if app.telemetry.last_decode_tok_s > 0.0 {
-        segments.push(vec![Span::styled(format!(" · {:.1} t/s", app.telemetry.last_decode_tok_s), muted)]);
-    }
-    if let Some(kv) = app.telemetry.kv_cache_pct() {
-        let kv_color = if kv >= 70.0 { Color::Green } else { Color::Yellow };
-        segments.push(vec![
-            Span::styled(" · kv ", muted),
-            Span::styled(format!("{kv:.0}%"), Style::default().fg(kv_color)),
-        ]);
-    }
-    if app.telemetry.last_prompt_tokens > 0 {
-        let pct = app.telemetry.context_pct();
-        let ctx_color = if pct >= 85.0 {
-            Color::Red
-        } else if pct >= 75.0 {
-            Color::Yellow
-        } else {
-            muted_gray()
-        };
-        segments.push(vec![Span::styled(
-            format!(" · ctx {pct:.0}%"),
-            Style::default().fg(ctx_color),
-        )]);
-    }
-    segments.push(vec![Span::styled(
-        format!(" · Ctrl+T thought:{}", if app.reasoning_expanded { "on" } else { "off" }),
-        muted,
-    )]);
-    segments.push(vec![Span::styled(" · /model · @file", muted)]);
 
     let mut final_spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;

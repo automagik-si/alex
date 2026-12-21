@@ -1,3 +1,4 @@
+import { modelNotice } from '../lib/modelAccess';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { JsonPatch, Spec } from '@json-render/core';
 import type { WizardOutcome } from '../components/ConnectWizard';
@@ -149,6 +150,8 @@ export interface AlexTurn {
   /** Shimmering line shown until Alex has something to say. */
   wait: string | null;
   prose: string;
+  /** The daemon is up but has no model credentials; render a status notice, not prose. */
+  modelAccessMissing?: boolean;
   /** Only complete spoken sentences are safe as context after a voice interruption. */
   spokenPrefix?: string;
   typing: boolean;
@@ -491,9 +494,9 @@ function spottedNote(found: SshFound | null, connected: SourceId[]): string {
 
 function guidance(err: unknown, purpose: PurposeId | null, originChosen: boolean, stepTwo: StepTwo): string {
   const kind = err instanceof RuntimeError ? err.kind : 'unreachable';
+  if (kind === 'refused') return 'O servidor recusou a mensagem. Confira a conexão com o Alex antes de tentar novamente.';
   const why =
     kind === 'unreachable' ? 'Não estou conseguindo alcançar meu motor daqui agora, então estou respondendo da memória local.'
-    : kind === 'refused' ? 'Meu motor está no ar, mas ainda não há um modelo configurado para pensar, então estou respondendo da memória local.'
     : 'Meu motor respondeu vazio, então estou respondendo da memória local.';
   const next =
     stepTwo === 'done' ? 'A Etapa II já foi concluída; Observação e Guardião é o próximo passo quando você quiser.'
@@ -1227,10 +1230,13 @@ export function useAlex(
       const snap = buildSnapshot();
       writeCachedSession(snap);
       if (live.current.identityBridge?.authReady === false) return;
+      // A reply that lands after Start over belongs to the discarded session.
+      const reset = counters.current.reset;
       void saveServerSession(snap, {
         keepalive,
         csrfToken: live.current.identityBridge?.csrfToken,
       }).then((res) => {
+        if (reset !== counters.current.reset) return;
         if (res.ok && res.session) {
           sessionMeta.current.sessionId = res.session.sessionId;
           sessionMeta.current.rev = Math.max(sessionMeta.current.rev, res.session.rev);
@@ -1360,7 +1366,7 @@ export function useAlex(
     reply: string,
     messages: ChatMessage[],
     fallbackText?: string,
-  ): Promise<{ hasSpec: boolean }> => {
+  ): Promise<{ hasSpec: boolean; modelAccessMissing?: boolean }> => {
     let streaming = false;
     let consumed = 0;
     let specChannel: SpecChannel | null = null;
@@ -1480,6 +1486,10 @@ export function useAlex(
     } catch (err) {
       pacer.cancel();
       if (err === CANCELLED || !run.alive()) throw CANCELLED;
+      if (err instanceof RuntimeError && err.kind === 'modelAccess') {
+        patch(reply, { wait: null, prose: '', typing: false, drawing: false, modelAccessMissing: true, meta: [] });
+        return { hasSpec: false, modelAccessMissing: true };
+      }
       patch(reply, { prose: '', typing: false, drawing: false });
       const { purpose: p, originChosen, stepTwo } = live.current;
       await say(run, reply, fallbackText ?? guidance(err, p, originChosen, stepTwo));
@@ -1493,6 +1503,7 @@ export function useAlex(
 
   const history = (): ChatMessage[] =>
     live.current.turns
+      .filter(t => t.role === 'user' || !modelNotice(t))
       .map((t): ChatMessage => (t.role === 'user' ? { role: 'user', content: t.text } : { role: 'assistant', content: t.spokenPrefix ?? t.prose }))
       .filter((m) => m.content)
       .slice(-HISTORY_LIMIT);
@@ -1815,11 +1826,12 @@ export function useAlex(
         return;
       }
       const reply = alexTurn(chosen.thinking);
-      await answer(run, reply, [
+      const answered = await answer(run, reply, [
         { role: 'system', content: `${live.current.identitySoul || SYSTEM_NOTE} ${purposeNote(chosen.label)}` },
         ...past,
         { role: 'user', content: `Quero que você atue como ${chosen.label.toLowerCase()}.` },
       ]);
+      if (answered.modelAccessMissing) return;
       await draw(run, reply, explorePathsPatches());
     });
   };
@@ -2979,6 +2991,7 @@ export function useAlex(
           ? stepPromptText(live.current.onboarding.activeStep, live.current.onboarding.draft.name)
           : undefined,
       );
+      if (answerResult.modelAccessMissing) return;
       const alreadyOfferedPurpose =
         live.current.purposeOffered ||
         past.length > 0 ||
@@ -3343,7 +3356,7 @@ export function useAlex(
     const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const t of live.current.turns.slice(-HISTORY_LIMIT)) {
       if (t.role === 'user' && t.text.trim()) out.push({ role: 'user', content: t.text.trim() });
-      else if (t.role === 'alex' && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
+      else if (t.role === 'alex' && !modelNotice(t) && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
     }
     return out;
   }, []);

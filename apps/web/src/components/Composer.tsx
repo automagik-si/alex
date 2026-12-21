@@ -59,6 +59,7 @@ interface MenuItem { id: string; label: string; hint?: string; tone?: 'danger'; 
 interface ComposerProps {
   started: boolean;
   streaming: boolean;
+  usage?: { input: number; output: number; replies: number };
   generation: string | null;
   model?: string;
   onModel?: (id: string) => void;
@@ -72,7 +73,7 @@ interface ComposerProps {
   onReset: () => void;
 }
 
-export function Composer({ started, streaming, generation, onSend, onStop, onVoice, onDictating, onStartCx, onOpenConnect, onReset }: ComposerProps) {
+export function Composer({ started, streaming, generation, usage, onSend, onStop, onVoice, onDictating, onStartCx, onOpenConnect, onReset }: ComposerProps) {
   const [text, setText] = useState('');
   const [inputHeight, setInputHeight] = useState(0);
   const [menu, setMenu] = useState<true | null>(null);
@@ -235,6 +236,18 @@ export function Composer({ started, streaming, generation, onSend, onStop, onVoi
 
       <div className="composer-foot">
         <span className="composer-model"><span className="wide">No seu ritmo · </span>peça qualquer ajuste</span>
+        {usage && <>
+          <button type="button" className="usage-toggle" popoverTarget="alex-usage">Uso</button>
+          <section id="alex-usage" popover="auto" aria-label="Uso da conversa">
+            <b>Uso nesta conversa</b>
+            {usage.replies ? <>
+              <p>Entrada <strong>{usage.input.toLocaleString('pt-BR')} tokens</strong></p>
+              <p>Saída <strong>{usage.output.toLocaleString('pt-BR')} tokens</strong></p>
+              <small>Somente respostas com contagem informada no histórico atual.</small>
+            </> : <p>Sem respostas com uso medido.</p>}
+            <p>Cota da conta <strong>Indisponível</strong></p>
+          </section>
+        </>}
         <span><span className="wide">Motor permanente · </span>{generation ?? 'motor desconectado'}</span>
       </div>
     </form>
