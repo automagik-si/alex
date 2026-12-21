@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "alex-agentd"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "alex-voice",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "alex-bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-protocol",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "alex-bridges"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-serve",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "alex-dataguard"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "alex-vault",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "alex-expert"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-vault",
  "anyhow",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "alex-hands"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-mount-abi",
  "alex-organ",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "alex-harness"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-protocol",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "alex-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "anyhow",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "alex-memory"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "brain-chunking",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "alex-mount-abi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "anyhow",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "alex-ontology"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "anyhow",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "alex-organ"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "alex-plugin-creator"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-mount-abi",
  "alex-organ",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "alex-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "alex-router"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "alex-rth-sim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libc",
  "loom",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "alex-sandbox"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "alex-serve"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-harness",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "alex-simworld"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "anyhow",
@@ -386,7 +386,7 @@ dependencies = [
 
 [[package]]
 name = "alex-tools-js"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "anyhow",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "alex-tui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-protocol",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "alex-vault"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm-siv",
  "anyhow",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "alex-voice"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-protocol",
  "base64 0.22.1",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "alex-voice-plugin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-harness",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "alex-workflow"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "alex-agentd",
  "alex-harness",
