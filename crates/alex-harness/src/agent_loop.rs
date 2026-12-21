@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use alex_agentd::alex_llm::{
     estimate_messages_tokens, resolve_worker_model, stub_images_in_messages,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
+use alex_protocol::event_sink::{EventPayload, EventProvenance, EventRecord, EventSink};
 use alex_protocol::utc_ms;
 use alex_protocol::workflow::{CoreToPlugin, PluginToCore};
 use anyhow::Result;
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 
 use crate::compaction::{
     PrewarmedCompaction, RadixCompactOpts, RadixCompactionInput, apply_prewarmed_compaction,
@@ -67,6 +68,7 @@ pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
 const MAX_WORKER_SUMMARY_CHARS: usize = 8_000;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
+pub const MAX_XML_TOOL_CALL_RECOVERIES_PER_SESSION: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -853,6 +855,823 @@ pub(crate) struct LoopOpts {
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
 }
 
+/// Streaming lifecycle events emitted by Core `run_existing_messages_loop` so frontends
+/// (CLI/TUI, `alex-serve`, MCP, workflows) share ONE execution loop without duplicating it.
+#[derive(Debug, Clone)]
+pub enum LoopStreamEvent {
+    ReasoningDelta {
+        turn: u64,
+        delta: String,
+    },
+    ContentDelta {
+        turn: u64,
+        delta: String,
+    },
+    RetryIncident {
+        turn: u64,
+        exhausted: bool,
+        delay_ms: u64,
+        status: Option<u16>,
+    },
+    Compaction {
+        turn: u64,
+        zone: String,
+        stage: String,
+        before_tokens: u64,
+        after_tokens: u64,
+        wall_ms: u64,
+    },
+    TurnCompleted {
+        turn: u64,
+        wall_ms: u64,
+        ttft_ms: Option<u64>,
+        decode_tok_s: f64,
+        usage: TokenUsage,
+        kv_hit_pct: Option<f64>,
+        content: String,
+        reasoning: Option<String>,
+        tool_call_count: usize,
+        finish_reason: Option<String>,
+        http_status: Option<u16>,
+    },
+    ToolStarted {
+        turn: u64,
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    ToolFinished {
+        turn: u64,
+        call_id: String,
+        name: String,
+        arguments: String,
+        ok: bool,
+        duration_ms: u64,
+        output: String,
+        error_class: Option<String>,
+    },
+    ChildEvent {
+        turn: u64,
+        child_id: String,
+        label: String,
+        kind: String,
+        status: String,
+        detail: Option<Value>,
+    },
+    LlmError {
+        turn: u64,
+        status: String,
+        error: String,
+        http_status: Option<u16>,
+    },
+}
+
+/// Optional host-supplied tool execution interceptor (e.g., `self_diagnose` or mounted plugins
+/// in `alex-serve`). Return `Some(outcome)` to handle the call, or `None` to fall back to
+/// Core's built-in `ToolContext` / `task` subagent execution.
+pub type ToolExecutorHook = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Option<ToolOutcome>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Configuration for `run_existing_messages_loop` — drives Core's append-only agent loop
+/// directly on an existing `messages` vector (Eternal Session, TUI, `alex-serve`, plugins).
+pub struct ExistingLoopOpts {
+    pub workspace: PathBuf,
+    pub run_id: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub enable_tools: bool,
+    pub allow_subagents: bool,
+    pub include_capabilities: bool,
+    pub max_turns: u64,
+    pub max_parallel: usize,
+    pub fast: bool,
+    pub verify_after_edit: bool,
+    /// Optional explicit tool-set override for scope gating (e.g., EndUser vs Owner in `alex-serve`).
+    pub tools_override: Option<Vec<ToolDef>>,
+    /// Optional host tool interceptor (returns `Some(outcome)` if handled, `None` for Core default).
+    pub tool_executor: Option<ToolExecutorHook>,
+    /// Optional cooperative cancellation signal (`true` = cancel in-flight LLM stream & tool calls).
+    pub cancel_rx: Option<watch::Receiver<bool>>,
+    /// Optional live streaming callback for deltas, tools, compactions, and turn metrics.
+    pub on_event: Option<Arc<dyn Fn(LoopStreamEvent) + Send + Sync>>,
+    /// Optional structured `EventSink` (`alex.event.v1`) for durable JSONL / SQLite capture.
+    pub event_sink: Option<Arc<dyn EventSink>>,
+    /// Enable automatic MCP multimodal vision pass-through (`image` / `image_url` / `audio` blocks
+    /// returned in tool JSON outputs are extracted to inline `ContentPart` attachments).
+    pub mcp_vision_passthrough: bool,
+    /// Optional explicit session log; if `None`, runs without creating session JSONL files on disk.
+    pub session_log: Option<SessionLog>,
+    /// Optional logical path string passed to compaction summaries when `session_log` is `None`.
+    pub ephemeral_log_path: Option<PathBuf>,
+    /// Optional pre-discovered registries; if `None`, Core discovers them from `workspace`.
+    pub task_types: Option<Arc<TaskTypeRegistry>>,
+    pub workflows: Option<Arc<WorkflowRegistry>>,
+}
+
+/// Public summary returned by `run_existing_messages_loop`.
+#[derive(Debug, Clone)]
+pub struct ExistingLoopOutcome {
+    pub status: String,
+    pub turns: u64,
+    pub final_answer: String,
+    pub final_reasoning: Option<String>,
+    pub usage: TokenUsage,
+    pub effective_context_window: u32,
+    pub last_ttft_ms: Option<u64>,
+    pub last_decode_tok_s: f64,
+    pub observed_http_status: Option<u16>,
+    pub observed_retries: u32,
+    pub error_detail: Option<String>,
+    pub cancelled: bool,
+}
+
+const MAX_MCP_VISION_ATTACHMENTS_PER_CALL: usize = 8;
+const MAX_MCP_VISION_B64_CHARS: usize = 16 * 1024 * 1024;
+
+/// Pitstop #6 helper: extract inline multimodal attachments (`image`, `image_url`, `audio`)
+/// from MCP JSON tool outputs (`content: [...]` or `result.content: [...]`) into native
+/// `ContentPart` values, replacing raw base64 blobs in the returned text with compact
+/// placeholders so the VLM sees the image natively without bloating text context.
+pub fn extract_mcp_vision_attachments(
+    tool_name: &str,
+    raw_output: &str,
+) -> (String, Vec<(String, ContentPart)>) {
+    let trimmed = raw_output.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return (raw_output.to_string(), Vec::new());
+    }
+    let Ok(mut root) = serde_json::from_str::<Value>(trimmed) else {
+        return (raw_output.to_string(), Vec::new());
+    };
+
+    let mut extracted: Vec<(String, ContentPart)> = Vec::new();
+    let content_arr = if let Some(arr) = root.get_mut("content").and_then(Value::as_array_mut) {
+        Some(arr)
+    } else {
+        root.get_mut("result")
+            .and_then(|r| r.get_mut("content"))
+            .and_then(Value::as_array_mut)
+    };
+
+    if let Some(items) = content_arr {
+        for item in items.iter_mut() {
+            if extracted.len() >= MAX_MCP_VISION_ATTACHMENTS_PER_CALL {
+                break;
+            }
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let kind = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "image" => {
+                    let mime = obj
+                        .get("mimeType")
+                        .or_else(|| obj.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png")
+                        .trim()
+                        .to_string();
+                    let data = obj
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if mime.starts_with("image/")
+                        && !data.is_empty()
+                        && !data.starts_with('<')
+                        && !data.starts_with('[')
+                        && data.len() <= MAX_MCP_VISION_B64_CHARS
+                    {
+                        let idx = extracted.len() + 1;
+                        let data_url = if data.starts_with("data:") {
+                            data.to_string()
+                        } else {
+                            format!("data:{mime};base64,{data}")
+                        };
+                        let label = format!("mcp:{tool_name}#image-{idx}");
+                        extracted.push((
+                            label,
+                            ContentPart::ImageUrl {
+                                url: data_url,
+                                detail: None,
+                            },
+                        ));
+                        obj.insert(
+                            "data".to_string(),
+                            Value::String(format!(
+                                "[attached inline as multimodal image #{idx} ({mime}, {} b64 chars)]",
+                                data.len()
+                            )),
+                        );
+                    }
+                }
+                "image_url" => {
+                    let url_opt = obj
+                        .get("image_url")
+                        .and_then(|u| u.get("url"))
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("url").and_then(Value::as_str))
+                        .map(str::trim)
+                        .map(str::to_string);
+                    let detail = obj
+                        .get("image_url")
+                        .and_then(|u| u.get("detail"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(url) = url_opt
+                        && url.starts_with("data:image/")
+                        && url.len() <= MAX_MCP_VISION_B64_CHARS
+                    {
+                        let idx = extracted.len() + 1;
+                        let label = format!("mcp:{tool_name}#image-{idx}");
+                        extracted.push((label, ContentPart::ImageUrl { url: url.clone(), detail }));
+                        let note = format!(
+                            "[attached inline as multimodal image #{idx} ({} chars)]",
+                            url.len()
+                        );
+                        if let Some(iu) = obj.get_mut("image_url").and_then(Value::as_object_mut) {
+                            iu.insert("url".to_string(), Value::String(note));
+                        } else {
+                            obj.insert("url".to_string(), Value::String(note));
+                        }
+                    }
+                }
+                "audio" => {
+                    let mime = obj
+                        .get("mimeType")
+                        .or_else(|| obj.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("audio/wav")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let data = obj
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let format = if mime.contains("wav") {
+                        Some("wav")
+                    } else if mime.contains("mp3") || mime.contains("mpeg") {
+                        Some("mp3")
+                    } else {
+                        None
+                    };
+                    if let Some(fmt) = format
+                        && !data.is_empty()
+                        && data.len() <= MAX_MCP_VISION_B64_CHARS
+                    {
+                        let idx = extracted.len() + 1;
+                        let label = format!("mcp:{tool_name}#audio-{idx}");
+                        extracted.push((
+                            label,
+                            ContentPart::InputAudio {
+                                format: fmt.to_string(),
+                                data_base64: data.to_string(),
+                            },
+                        ));
+                        obj.insert(
+                            "data".to_string(),
+                            Value::String(format!(
+                                "[attached inline as multimodal audio #{idx} ({mime}, {} b64 chars)]",
+                                data.len()
+                            )),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        (raw_output.to_string(), Vec::new())
+    } else {
+        let compacted = serde_json::to_string(&root).unwrap_or_else(|_| raw_output.to_string());
+        (compacted, extracted)
+    }
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn is_valid_xml_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+}
+
+fn is_valid_xml_param_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.bytes().any(|b| b.is_ascii_whitespace() || b == b'<' || b == b'>')
+}
+
+fn coerce_xml_param_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Value::String(String::new());
+    }
+    let candidate_typed = matches!(trimmed, "true" | "false" | "null")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'-');
+    if candidate_typed
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && matches!(
+            parsed,
+            Value::Object(_) | Value::Array(_) | Value::Bool(_) | Value::Number(_) | Value::Null
+        )
+    {
+        return parsed;
+    }
+    Value::String(trimmed.to_string())
+}
+
+/// Pure-Rust, fail-closed parser that recovers Qwen XML `<tool_call>` blocks leaked into plain
+/// assistant text (e.g. immediately after `tool_search` returns paired MCP schemas).
+///
+/// - If `NAME` directly matches an active tool in `active_tools`, emits a direct `ToolCall`.
+/// - If `NAME` is NOT directly in `active_tools` and `"tool_call"` IS in `active_tools`, wraps
+///   into `tool_call` with `{"name": NAME, "arguments": {...}}`.
+/// - Fails closed on malformed/unclosed XML or when neither `NAME` nor `"tool_call"` is active.
+pub fn recover_leaked_xml_tool_calls(content: &str, active_tools: &[ToolDef]) -> Vec<ToolCall> {
+    if active_tools.is_empty() || !content.contains("<tool_call>") {
+        return Vec::new();
+    }
+    let has_tool_call_proxy = active_tools.iter().any(|t| t.name == "tool_call");
+    let mut recovered = Vec::new();
+    let mut rest = content;
+
+    while let Some(open_idx) = rest.find("<tool_call>") {
+        let after_open = &rest[open_idx + "<tool_call>".len()..];
+        let Some(close_idx) = after_open.find("</tool_call>") else {
+            break;
+        };
+        let block = &after_open[..close_idx];
+        rest = &after_open[close_idx + "</tool_call>".len()..];
+
+        let Some(fn_open_idx) = block.find("<function=") else {
+            continue;
+        };
+        let after_fn_eq = &block[fn_open_idx + "<function=".len()..];
+        let Some(fn_gt_idx) = after_fn_eq.find('>') else {
+            continue;
+        };
+        let normalized_name = strip_matching_quotes(after_fn_eq[..fn_gt_idx].trim());
+        if !is_valid_xml_tool_name(normalized_name) {
+            continue;
+        }
+        let after_fn_header = &after_fn_eq[fn_gt_idx + 1..];
+        let Some(fn_close_idx) = after_fn_header.find("</function>") else {
+            continue;
+        };
+        let mut fn_body = &after_fn_header[..fn_close_idx];
+
+        let mut args_map = serde_json::Map::new();
+        let mut params_valid = true;
+        while let Some(p_open_idx) = fn_body.find("<parameter=") {
+            let after_p_eq = &fn_body[p_open_idx + "<parameter=".len()..];
+            let Some(p_gt_idx) = after_p_eq.find('>') else {
+                params_valid = false;
+                break;
+            };
+            let key = strip_matching_quotes(after_p_eq[..p_gt_idx].trim());
+            if !is_valid_xml_param_key(key) {
+                params_valid = false;
+                break;
+            }
+            let after_p_header = &after_p_eq[p_gt_idx + 1..];
+            let Some(p_close_idx) = after_p_header.find("</parameter>") else {
+                params_valid = false;
+                break;
+            };
+            let raw_val = &after_p_header[..p_close_idx];
+            args_map.insert(key.to_string(), coerce_xml_param_value(raw_val));
+            fn_body = &after_p_header[p_close_idx + "</parameter>".len()..];
+        }
+        if !params_valid {
+            continue;
+        }
+
+        let json_args = Value::Object(args_map);
+        let idx = recovered.len();
+        if active_tools.iter().any(|t| t.name == normalized_name) {
+            recovered.push(ToolCall {
+                id: format!("xml_rec_{idx}"),
+                name: normalized_name.to_string(),
+                arguments: json_args.to_string(),
+            });
+        } else if has_tool_call_proxy {
+            recovered.push(ToolCall {
+                id: format!("xml_rec_{idx}"),
+                name: "tool_call".to_string(),
+                arguments: json!({
+                    "name": normalized_name,
+                    "arguments": json_args,
+                })
+                .to_string(),
+            });
+        }
+    }
+
+    recovered
+}
+
+/// Remove well-formed `<tool_call>...</tool_call>` blocks from assistant text after XML recovery
+/// so the persisted `ChatMessage::Assistant` carries clean prose paired with structured `ToolCall`s.
+pub fn strip_leaked_xml_tool_calls(content: &str) -> String {
+    if !content.contains("<tool_call>") {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(open_idx) = rest.find("<tool_call>") {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + "<tool_call>".len()..];
+        let Some(close_idx) = after_open.find("</tool_call>") else {
+            out.push_str(&rest[open_idx..]);
+            return out.trim().to_string();
+        };
+        rest = &after_open[close_idx + "</tool_call>".len()..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Discover Core skills, task types, workflows, and paired capability indices for a workspace
+/// so `alex-serve` Owner turns share exact parity with `alex run` / TUI.
+pub fn discover_owner_capabilities_index(
+    workspace: &Path,
+    enable_tools: bool,
+    enable_subagents: bool,
+) -> (Arc<TaskTypeRegistry>, Arc<WorkflowRegistry>, Option<String>, bool) {
+    let task_types = Arc::new(TaskTypeRegistry::discover(workspace));
+    let workflows = Arc::new(WorkflowRegistry::discover(workspace));
+    let skills = SkillRegistry::discover(workspace);
+    let mut extra_indices = Vec::new();
+    if enable_tools
+        && let Some(skills_idx) = skills.format_available_index()
+    {
+        extra_indices.push(skills_idx);
+    }
+    if enable_tools && enable_subagents {
+        if let Some(idx) = task_types.format_available_index() {
+            extra_indices.push(idx);
+        }
+        if let Some(wf_idx) = workflows.format_available_index() {
+            extra_indices.push(wf_idx);
+        }
+    }
+    let cache_path = mcp_catalog_cache_path();
+    let servers_path = mcp_servers_file_path();
+    let plugins_locked = alex_agentd::auth::is_plugins_locked();
+    let include_capabilities = enable_tools
+        && (has_paired_mcp_servers(&cache_path, &servers_path)
+            || (!plugins_locked
+                && (resolve_plugin_binary("mcp").is_some()
+                    || std::env::var("ALEX_ENABLE_PLUGINS")
+                        .ok()
+                        .is_some_and(|v| {
+                            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                        }))));
+    if include_capabilities
+        && let Some(cap_idx) = format_available_capabilities_index_with_servers(
+            &plugins_dir(),
+            &cache_path,
+            Some(&servers_path),
+            plugins_locked,
+        )
+    {
+        extra_indices.push(cap_idx);
+    }
+    let combined = if extra_indices.is_empty() {
+        None
+    } else {
+        Some(extra_indices.join("\n\n"))
+    };
+    (task_types, workflows, combined, include_capabilities)
+}
+
+/// Run Core's append-only agent loop directly against an existing `messages` vector.
+///
+/// Used by `alex-serve` (and any future frontend/plugin) so every surface runs the exact
+/// same Core engine with Radix KV compaction, cancellation, streaming callbacks, `EventSink`,
+/// scope-gated tool overrides, and MCP multimodal vision pass-through.
+pub async fn run_existing_messages_loop(
+    client: &AlexLlmClient,
+    tool_ctx: Arc<ToolContext>,
+    opts: ExistingLoopOpts,
+    messages: &mut Vec<ChatMessage>,
+    known_input_tokens: &mut u64,
+) -> Result<ExistingLoopOutcome> {
+    let task_types = opts
+        .task_types
+        .unwrap_or_else(|| Arc::new(TaskTypeRegistry::discover(&opts.workspace)));
+    let workflows = opts
+        .workflows
+        .unwrap_or_else(|| Arc::new(WorkflowRegistry::discover(&opts.workspace)));
+    let max_parallel = clamp_parallel_for_model(&client.config.model, opts.max_parallel.max(1));
+    let sem = Arc::new(Semaphore::new(max_parallel));
+    let loop_log = match opts.session_log {
+        Some(sl) => LoopLog::File(sl),
+        None => LoopLog::Ephemeral(
+            opts.ephemeral_log_path
+                .unwrap_or_else(|| opts.workspace.join(".alex-ephemeral.jsonl")),
+        ),
+    };
+    let loop_opts = LoopOpts {
+        system_prompt: String::new(),
+        user_prompt: String::new(),
+        raw_task_prompt: String::new(),
+        enable_tools: opts.enable_tools,
+        allow_subagents: opts.enable_tools && opts.allow_subagents,
+        shared_tool_schema: opts.enable_tools && opts.allow_subagents,
+        include_capabilities: opts.include_capabilities,
+        verify_after_edit: opts.verify_after_edit,
+        gate: GateConfig::for_run(false, false, None, false),
+        verifier: VerifierConfig::for_visual_qc(false, true),
+        max_turns: opts.max_turns.max(1),
+        flexible_turns: false,
+        max_parallel,
+        fast: opts.fast,
+        alex_role: "orchestrator",
+        parent_session_id: None,
+        single_window_budget: None,
+        task_types,
+        workflows,
+        agent_label: "orchestrator".to_string(),
+        view: LiveView::new(ViewMode::Quiet),
+        sem,
+        run_id: opts.run_id,
+        session_id: opts.session_id,
+        workspace: opts.workspace,
+        turn_progress: None,
+    };
+    let hooks = LoopHooks {
+        turn_id: opts.turn_id,
+        tools_override: opts.tools_override,
+        tool_executor: opts.tool_executor,
+        cancel_rx: opts.cancel_rx,
+        on_event: opts.on_event,
+        event_sink: opts.event_sink,
+        mcp_vision_passthrough: opts.mcp_vision_passthrough,
+    };
+    let out = run_loop_on_messages_inner(
+        client,
+        tool_ctx,
+        loop_log,
+        loop_opts,
+        hooks,
+        messages,
+        known_input_tokens,
+    )
+    .await?;
+    Ok(ExistingLoopOutcome {
+        status: out.status,
+        turns: out.turns,
+        final_answer: out.final_answer,
+        final_reasoning: out.final_reasoning,
+        usage: out.usage,
+        effective_context_window: out.effective_context_window,
+        last_ttft_ms: out.last_ttft_ms,
+        last_decode_tok_s: out.last_decode_tok_s,
+        observed_http_status: out.observed_http_status,
+        observed_retries: out.observed_retries,
+        error_detail: out.error_detail,
+        cancelled: out.cancelled,
+    })
+}
+
+#[derive(Clone)]
+enum LoopLog {
+    File(SessionLog),
+    Ephemeral(PathBuf),
+}
+
+impl LoopLog {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(sl) => sl.path(),
+            Self::Ephemeral(p) => p.as_path(),
+        }
+    }
+
+    fn write_record(&self, val: &Value) {
+        if let Self::File(sl) = self {
+            sl.write_record(val);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_compaction(
+        &self,
+        turn: u64,
+        zone: &str,
+        stage: &str,
+        before_tokens: u64,
+        after_tokens: u64,
+        before_msgs: usize,
+        after_msgs: usize,
+        wall_ms: u64,
+    ) {
+        if let Self::File(sl) = self {
+            sl.record_compaction(
+                turn,
+                zone,
+                stage,
+                before_tokens,
+                after_tokens,
+                before_msgs,
+                after_msgs,
+                wall_ms,
+            );
+        }
+    }
+
+    fn record_retry_incident(
+        &self,
+        run_id: &str,
+        turn: u64,
+        inc: &alex_agentd::alex_llm::RetryIncident,
+    ) {
+        if let Self::File(sl) = self {
+            sl.record_retry_incident(run_id, turn, inc);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_assistant_turn(
+        &self,
+        turn: u64,
+        content: &str,
+        reasoning_content: Option<&str>,
+        tool_calls: &[ToolCall],
+        usage: &TokenUsage,
+        timing: &alex_agentd::alex_llm::TurnTiming,
+        kv: &TurnKvMetrics,
+        finish_reason: Option<&str>,
+    ) {
+        if let Self::File(sl) = self {
+            sl.record_assistant_turn(
+                turn,
+                content,
+                reasoning_content,
+                tool_calls,
+                usage,
+                timing,
+                kv,
+                finish_reason,
+            );
+        }
+    }
+
+    fn record_visual_qc(
+        &self,
+        turn: u64,
+        passed: bool,
+        detail: &str,
+        gate_checked: bool,
+        pngs_inspected: u64,
+    ) {
+        if let Self::File(sl) = self {
+            sl.record_visual_qc(turn, passed, detail, gate_checked, pngs_inspected);
+        }
+    }
+
+    fn record_task_bench(&self, turn: u64, rec: &TaskBenchRecord) {
+        if let Self::File(sl) = self {
+            sl.record_task_bench(turn, rec);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_tool_result(
+        &self,
+        turn: u64,
+        call_id: &str,
+        name: &str,
+        ok: bool,
+        output_bytes: usize,
+        wall_ms: u64,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        png_sha: Option<&str>,
+        match_kind: Option<&str>,
+        error_class: Option<&str>,
+        preview: Option<&str>,
+    ) {
+        if let Self::File(sl) = self {
+            sl.record_tool_result(
+                turn,
+                call_id,
+                name,
+                ok,
+                output_bytes,
+                wall_ms,
+                exit_code,
+                timed_out,
+                png_sha,
+                match_kind,
+                error_class,
+                preview,
+            );
+        }
+    }
+
+    fn as_session_log_or_temp(&self, workspace: &Path, run_id: &str) -> Result<SessionLog> {
+        match self {
+            Self::File(sl) => Ok(sl.clone()),
+            Self::Ephemeral(_) => {
+                let tmp_root = std::env::temp_dir().join("alex-ephemeral-subagents");
+                SessionLog::open_parent(&tmp_root, workspace, run_id)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LoopHooks {
+    turn_id: Option<String>,
+    tools_override: Option<Vec<ToolDef>>,
+    tool_executor: Option<ToolExecutorHook>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    on_event: Option<Arc<dyn Fn(LoopStreamEvent) + Send + Sync>>,
+    event_sink: Option<Arc<dyn EventSink>>,
+    mcp_vision_passthrough: bool,
+}
+
+impl LoopHooks {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    fn emit_stream(&self, ev: LoopStreamEvent) {
+        if let Some(cb) = &self.on_event {
+            cb(ev);
+        }
+    }
+
+    fn emit_sink(&self, session_id: &str, payload: EventPayload) {
+        if let Some(sink) = &self.event_sink {
+            let mut rec = EventRecord::new(session_id, payload)
+                .with_provenance(EventProvenance::User);
+            if let Some(tid) = &self.turn_id {
+                rec = rec.with_turn_id(tid.clone());
+            }
+            let _ = sink.emit(&rec);
+        }
+    }
+}
+
+async fn wait_optional_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            // Sender dropped without sending true: stay pending so normal completion continues.
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn http_status_from_llm_error(err: &anyhow::Error) -> Option<u16> {
+    match err.downcast_ref::<LlmError>() {
+        Some(LlmError::MediaBadRequest { status, .. }) => Some(*status),
+        Some(LlmError::Transient { status, .. }) => *status,
+        Some(LlmError::Fatal { status, .. }) => *status,
+        Some(LlmError::ContextOverflow(_)) => Some(400),
+        Some(LlmError::StreamIncomplete { .. }) | None => None,
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) struct LoopOutcome {
     pub status: String,
@@ -882,6 +1701,13 @@ pub(crate) struct LoopOutcome {
     pub verifier_prefill_tokens: u64,
     pub pngs_inspected: u64,
     pub turn_latencies: Vec<TurnLatency>,
+    pub effective_context_window: u32,
+    pub last_ttft_ms: Option<u64>,
+    pub last_decode_tok_s: f64,
+    pub observed_http_status: Option<u16>,
+    pub observed_retries: u32,
+    pub error_detail: Option<String>,
+    pub cancelled: bool,
 }
 
 fn run_loop<'a>(
@@ -910,8 +1736,33 @@ pub(crate) fn run_loop_on_messages<'a>(
     messages: &'a mut Vec<ChatMessage>,
     known_input_tokens: &'a mut u64,
 ) -> Pin<Box<dyn Future<Output = Result<LoopOutcome>> + Send + 'a>> {
+    run_loop_on_messages_inner(
+        client,
+        tool_ctx,
+        LoopLog::File(log),
+        opts,
+        LoopHooks {
+            mcp_vision_passthrough: true,
+            ..LoopHooks::default()
+        },
+        messages,
+        known_input_tokens,
+    )
+}
+
+fn run_loop_on_messages_inner<'a>(
+    client: &'a AlexLlmClient,
+    tool_ctx: Arc<ToolContext>,
+    log: LoopLog,
+    opts: LoopOpts,
+    mut hooks: LoopHooks,
+    messages: &'a mut Vec<ChatMessage>,
+    known_input_tokens: &'a mut u64,
+) -> Pin<Box<dyn Future<Output = Result<LoopOutcome>> + Send + 'a>> {
     Box::pin(async move {
-    let tools = if opts.enable_tools {
+    let tools = if let Some(override_tools) = hooks.tools_override.take() {
+        override_tools
+    } else if opts.enable_tools {
         tool_definitions_with_capabilities(
             opts.allow_subagents || opts.shared_tool_schema,
             opts.include_capabilities,
@@ -1038,6 +1889,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 verifier_prefill_tokens: 0,
                                 pngs_inspected: 0,
                                 turn_latencies: Vec::new(),
+                                effective_context_window: client.config.context_window,
+                                last_ttft_ms: None,
+                                last_decode_tok_s: 0.0,
+                                observed_http_status: None,
+                                observed_retries: 0,
+                                error_detail: None,
+                                cancelled: false,
                             });
                         }
                         let mut final_user_text = scrubbed_text;
@@ -1071,18 +1929,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                             ));
                         }
                     }
-                    Err(err) => {
-                        if dg.fail_closed {
-                            dg.close_session(&dg_session_id).await;
-                            return Err(err.context("DataGuard inbound failed (fail_closed=true)"));
-                        }
+                    Err(err) if dg.fail_closed => {
+                        dg.close_session(&dg_session_id).await;
+                        return Err(err.context("DataGuard inbound failed (fail_closed=true)"));
                     }
+                    Err(_) => {}
                     _ => {}
                 }
             }
         }
     }
     let mut last_seen_digest = gate.initial_digest.digest.clone();
+    let mut last_clean_len = messages.len();
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
     let mut status = "completed".to_string();
@@ -1093,6 +1951,12 @@ pub(crate) fn run_loop_on_messages<'a>(
         .map(|(_, hard)| hard)
         .unwrap_or(client.config.context_window);
     let mut transport_retries: u64 = 0;
+    let mut observed_http_status: Option<u16> = None;
+    let mut observed_retries: u32 = 0;
+    let mut error_detail: Option<String> = None;
+    let mut cancelled = false;
+    let mut last_ttft_ms: Option<u64> = None;
+    let mut last_decode_tok_s: f64 = 0.0;
     let mut media_degraded = false;
     // P1-5 non-blocking verification, stuck-failure, and turn-budget trackers (append-only, never hard-stop).
     let mut unverified_edit_epoch: u64 = 0;
@@ -1103,13 +1967,27 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut consecutive_fail_streak: u32 = 0;
     let mut budget_notice_sent = false;
     let mut worker_soft_notice_sent = false;
+    let mut xml_recovered_turns: u32 = 0;
     // Radix-Native Compaction state: live KV hit/pressure telemetry + background zero-stall pre-warm.
     let mut last_kv_hit_pct: Option<f64> = None;
     let mut last_kv_pressure: Option<f64> = None;
     let mut pending_prewarm: Option<tokio::task::JoinHandle<Option<PrewarmedCompaction>>> = None;
 
-    for turn in 1..=opts.max_turns {
+    'turns: for turn in 1..=opts.max_turns {
+        if hooks.is_cancelled() {
+            status = "cancelled".to_string();
+            cancelled = true;
+            break 'turns;
+        }
         turns = turn;
+        hooks.emit_sink(
+            &opts.session_id,
+            EventPayload::TurnStarted {
+                model: client.config.model.clone(),
+                thinking: Some(client.config.thinking.as_str().to_string()),
+                step: turn,
+            },
+        );
         let mut compacted_before_turn = false;
         let mut turn_compaction: Option<(u64, String)> = None;
         let mut should_prewarm_this_turn = false;
@@ -1226,6 +2104,26 @@ pub(crate) fn run_loop_on_messages<'a>(
                         messages.len(),
                         comp_wall_ms,
                     );
+                    hooks.emit_stream(LoopStreamEvent::Compaction {
+                        turn,
+                        zone: decision.zone.as_str().to_string(),
+                        stage: stage.to_string(),
+                        before_tokens: est_before,
+                        after_tokens: est_after,
+                        wall_ms: comp_wall_ms,
+                    });
+                    hooks.emit_sink(
+                        &opts.session_id,
+                        EventPayload::Compaction {
+                            step: turn,
+                            zone: decision.zone.as_str().to_string(),
+                            stage: stage.to_string(),
+                            before_tokens: est_before,
+                            after_tokens: est_after,
+                            wall_ms: comp_wall_ms,
+                        },
+                    );
+                    last_clean_len = messages.len();
                     TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                 }
             }
@@ -1241,6 +2139,11 @@ pub(crate) fn run_loop_on_messages<'a>(
         let mut tried_media_degrade = false;
         let mut cur_prefix_fp: Option<PrefixFingerprint>;
         let turn_result = loop {
+            if hooks.is_cancelled() {
+                status = "cancelled".to_string();
+                cancelled = true;
+                break 'turns;
+            }
             TurnProgress::clear_partial_content(&opts.turn_progress);
             let mut reasoning_chars = 0usize;
             let mut saw_reasoning = false;
@@ -1248,6 +2151,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             let agent_label = opts.agent_label.as_str();
             let view = &opts.view;
             let turn_progress = &opts.turn_progress;
+            let on_event_ref = hooks.on_event.as_ref();
             let cur_known = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
             let configured_mt = max_tokens_override.unwrap_or(client.config.max_tokens);
             let effective_mt = clamp_max_tokens(configured_mt, effective_ctx_window, cur_known);
@@ -1283,33 +2187,67 @@ pub(crate) fn run_loop_on_messages<'a>(
                 ..StreamTurnOpts::default()
             };
             let run_id_ref = opts.run_id.as_str();
-            match client
-                .stream_turn_with_opts(messages, &tools, stream_opts, |ev| match ev {
-                    StreamEvent::ReasoningDelta(chunk) => {
-                        let first = !saw_reasoning;
-                        saw_reasoning = true;
-                        reasoning_chars += chunk.chars().count();
-                        view.on_reasoning_delta(agent_label, turn, chunk, reasoning_chars, turn_started.elapsed(), &mut last_tick, first);
+            let stream_fut = client.stream_turn_with_opts(messages, &tools, stream_opts, |ev| match ev {
+                StreamEvent::ReasoningDelta(chunk) => {
+                    let first = !saw_reasoning;
+                    saw_reasoning = true;
+                    reasoning_chars += chunk.chars().count();
+                    view.on_reasoning_delta(agent_label, turn, chunk, reasoning_chars, turn_started.elapsed(), &mut last_tick, first);
+                    if let Some(cb) = on_event_ref
+                        && !chunk.is_empty()
+                    {
+                        cb(LoopStreamEvent::ReasoningDelta {
+                            turn,
+                            delta: chunk.to_string(),
+                        });
                     }
-                    StreamEvent::ContentDelta(chunk) => {
-                        // Record partial content BEFORE notifying the TUI so any immediate Cancel
-                        // triggered by the delta observes the exact streamed text.
-                        TurnProgress::push_partial_content(turn_progress, chunk);
-                        view.on_content_delta(agent_label, turn, chunk);
+                }
+                StreamEvent::ContentDelta(chunk) => {
+                    // Record partial content BEFORE notifying the TUI so any immediate Cancel
+                    // triggered by the delta observes the exact streamed text.
+                    TurnProgress::push_partial_content(turn_progress, chunk);
+                    view.on_content_delta(agent_label, turn, chunk);
+                    if let Some(cb) = on_event_ref
+                        && !chunk.is_empty()
+                    {
+                        cb(LoopStreamEvent::ContentDelta {
+                            turn,
+                            delta: chunk.to_string(),
+                        });
                     }
-                    StreamEvent::RetryIncident(inc) => {
-                        log.record_retry_incident(run_id_ref, turn, inc);
-                        incident_stats.record(inc);
-                        if !inc.exhausted {
-                            TurnProgress::clear_partial_content(turn_progress);
-                            outage_budget_remaining =
-                                outage_budget_remaining.saturating_sub(Duration::from_millis(inc.delay_ms));
-                        }
+                }
+                StreamEvent::RetryIncident(inc) => {
+                    log.record_retry_incident(run_id_ref, turn, inc);
+                    incident_stats.record(inc);
+                    if !inc.exhausted {
+                        observed_retries = observed_retries.saturating_add(1);
+                        TurnProgress::clear_partial_content(turn_progress);
+                        outage_budget_remaining =
+                            outage_budget_remaining.saturating_sub(Duration::from_millis(inc.delay_ms));
                     }
-                })
-                .await
-            {
-                Ok(r) => break Ok(r),
+                    if let Some(cb) = on_event_ref {
+                        cb(LoopStreamEvent::RetryIncident {
+                            turn,
+                            exhausted: inc.exhausted,
+                            delay_ms: inc.delay_ms,
+                            status: inc.http_status,
+                        });
+                    }
+                }
+            });
+            let stream_res = tokio::select! {
+                r = stream_fut => r,
+                _ = wait_optional_cancel(&mut hooks.cancel_rx) => {
+                    status = "cancelled".to_string();
+                    cancelled = true;
+                    break 'turns;
+                }
+            };
+            match stream_res {
+                Ok(r) => {
+                    observed_http_status = Some(200);
+                    break Ok(r);
+                }
                 Err(err) => {
                     if let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
                         && opts.single_window_budget.is_none()
@@ -1357,6 +2295,26 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "HTTP 400 context-overflow recovery",
                         );
                         log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len(), comp_wall_ms);
+                        hooks.emit_stream(LoopStreamEvent::Compaction {
+                            turn,
+                            zone: "http_400_overflow".to_string(),
+                            stage: stage.to_string(),
+                            before_tokens,
+                            after_tokens,
+                            wall_ms: comp_wall_ms,
+                        });
+                        hooks.emit_sink(
+                            &opts.session_id,
+                            EventPayload::Compaction {
+                                step: turn,
+                                zone: "http_400_overflow".to_string(),
+                                stage: stage.to_string(),
+                                before_tokens,
+                                after_tokens,
+                                wall_ms: comp_wall_ms,
+                            },
+                        );
+                        last_clean_len = messages.len();
                         TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                         continue;
                     }
@@ -1386,25 +2344,34 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         };
 
-        let result = match turn_result {
+        let mut result = match turn_result {
             Ok(r) => r,
             Err(err) => {
+                observed_http_status = http_status_from_llm_error(&err);
+                let err_str = format!("{err:#}");
+                error_detail = Some(err_str.clone());
                 if opts.single_window_budget.is_some()
                     && matches!(err.downcast_ref::<LlmError>(), Some(LlmError::ContextOverflow(_)))
                 {
                     status = "worker_window_exhausted".to_string();
-                    final_answer = format!("Disposable task exceeded single-window context limit on turn {turn}: {err:#}");
+                    final_answer = format!("Disposable task exceeded single-window context limit on turn {turn}: {err_str}");
                 } else {
                     status = "llm_error".to_string();
-                    final_answer = format!("LLM error on turn {turn}: {err:#}");
+                    final_answer = format!("LLM error on turn {turn}: {err_str}");
                 }
                 log.write_record(&json!({
                     "type": "llm_error",
                     "ts_utc_ms": utc_ms(),
                     "turn": turn,
                     "status": status,
-                    "error": format!("{err:#}"),
+                    "error": err_str,
                 }));
+                hooks.emit_stream(LoopStreamEvent::LlmError {
+                    turn,
+                    status: status.clone(),
+                    error: err_str,
+                    http_status: observed_http_status,
+                });
                 break;
             }
         };
@@ -1489,6 +2456,31 @@ pub(crate) fn run_loop_on_messages<'a>(
             prev_prefix_tokens = Some(next_prefix);
         }
 
+        if result.tool_calls.is_empty()
+            && !result.content.is_empty()
+            && xml_recovered_turns < MAX_XML_TOOL_CALL_RECOVERIES_PER_SESSION
+        {
+            let mut recovered = recover_leaked_xml_tool_calls(&result.content, &tools);
+            if !recovered.is_empty() {
+                xml_recovered_turns += 1;
+                for (idx, tc) in recovered.iter_mut().enumerate() {
+                    tc.id = format!("xml_rec_t{turn}_{idx}");
+                }
+                let recovered_names: Vec<String> =
+                    recovered.iter().map(|tc| tc.name.clone()).collect();
+                log.write_record(&json!({
+                    "type": "xml_tool_call_recovered",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "count": recovered.len(),
+                    "recovered_turns": xml_recovered_turns,
+                    "tools": recovered_names,
+                }));
+                result.content = strip_leaked_xml_tool_calls(&result.content);
+                result.tool_calls = recovered;
+            }
+        }
+
         opts.view.on_turn_end(
             &opts.agent_label,
             turn,
@@ -1519,6 +2511,12 @@ pub(crate) fn run_loop_on_messages<'a>(
         });
 
         total_usage.add(&result.usage);
+        if result.timing.ttft_ms.is_some() {
+            last_ttft_ms = result.timing.ttft_ms;
+        }
+        if result.timing.decode_tok_s > 0.0 {
+            last_decode_tok_s = result.timing.decode_tok_s;
+        }
         log.record_assistant_turn(
             turn,
             &result.content,
@@ -1528,6 +2526,38 @@ pub(crate) fn run_loop_on_messages<'a>(
             &result.timing,
             &kv_metrics,
             result.finish_reason.as_deref(),
+        );
+        hooks.emit_stream(LoopStreamEvent::TurnCompleted {
+            turn,
+            wall_ms: result.timing.wall_ms,
+            ttft_ms: result.timing.ttft_ms,
+            decode_tok_s: result.timing.decode_tok_s,
+            usage: result.usage.clone(),
+            kv_hit_pct: kv_metrics.kv_hit_pct,
+            content: result.content.clone(),
+            reasoning: result.reasoning_content.clone(),
+            tool_call_count: result.tool_calls.len(),
+            finish_reason: result.finish_reason.clone(),
+            http_status: observed_http_status,
+        });
+        hooks.emit_sink(
+            &opts.session_id,
+            EventPayload::TurnCompleted {
+                step: turn,
+                status: if result.tool_calls.is_empty() {
+                    "completed".to_string()
+                } else {
+                    "tool_calls".to_string()
+                },
+                prompt_tokens: result.usage.prompt_tokens,
+                cached_tokens: result.usage.cached_tokens,
+                completion_tokens: result.usage.completion_tokens,
+                reasoning_tokens: result.usage.reasoning_tokens,
+                wall_ms: result.timing.wall_ms,
+                finish_reason: result.finish_reason.clone(),
+                content: (!result.content.is_empty()).then(|| result.content.clone()),
+                reasoning: result.reasoning_content.clone(),
+            },
         );
 
         let verdict = classify_turn(&result);
@@ -1852,7 +2882,12 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         let record_live_tools = dataguard.is_none();
-        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
+        let mut cancelled_mid_tools = false;
+        let use_parallel_tools = all_parallel_safe
+            && tool_calls.len() > 1
+            && hooks.cancel_rx.is_none()
+            && hooks.tool_executor.is_none();
+        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if use_parallel_tools {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 let ctx = tool_ctx.clone();
@@ -1868,33 +2903,69 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let workflows_c = opts.workflows.clone();
                 let include_caps_c = opts.include_capabilities;
                 let run_id = opts.run_id.clone();
+                let session_id_c = opts.session_id.clone();
+                let turn_id_c = hooks.turn_id.clone();
+                let on_event_c = hooks.on_event.clone();
+                let event_sink_c = hooks.event_sink.clone();
                 let ws = opts.workspace.clone();
                 handles.push(tokio::spawn(async move {
                     view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
+                    if let Some(cb) = &on_event_c {
+                        cb(LoopStreamEvent::ToolStarted {
+                            turn,
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: tc.arguments.clone(),
+                        });
+                    }
+                    if let Some(sink) = &event_sink_c {
+                        let mut rec = EventRecord::new(
+                            &session_id_c,
+                            EventPayload::ToolStarted {
+                                step: turn,
+                                call_id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                args: tc.arguments.clone(),
+                            },
+                        );
+                        if let Some(tid) = &turn_id_c {
+                            rec = rec.with_turn_id(tid.clone());
+                        }
+                        let _ = sink.emit(&rec);
+                    }
                     let t0 = Instant::now();
                     let (out, bench_rows) = if let Some(msg) = denied_msg {
                         (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
                     } else if is_task_tool(&tc.name) && allow_sub {
-                        execute_task_tool_with_caps(
-                            &client_c,
-                            ctx,
-                            log_c,
-                            sem_c,
-                            effective_batch_parallel,
-                            fast_c,
-                            include_caps_c,
-                            task_types_c,
-                            workflows_c,
-                            view_c.clone(),
-                            &run_id,
-                            &ws,
-                            &tc.arguments,
-                        )
-                        .await
+                        match log_c.as_session_log_or_temp(&ws, &run_id) {
+                            Ok(sub_log) => {
+                                execute_task_tool_with_caps(
+                                    &client_c,
+                                    ctx,
+                                    sub_log,
+                                    sem_c,
+                                    effective_batch_parallel,
+                                    fast_c,
+                                    include_caps_c,
+                                    task_types_c,
+                                    workflows_c,
+                                    view_c.clone(),
+                                    &run_id,
+                                    &ws,
+                                    &tc.arguments,
+                                )
+                                .await
+                            }
+                            Err(err) => (
+                                ToolOutcome::err(format!("opening subagent log failed: {err:#}")),
+                                Vec::new(),
+                            ),
+                        }
                     } else {
                         (ctx.execute(&tc.name, &tc.arguments).await, Vec::new())
                     };
                     let elapsed = t0.elapsed();
+                    let dur_ms = elapsed.as_millis() as u64;
                     if record_live_tools {
                         TurnProgress::record_pending_tool_result(
                             &progress_c,
@@ -1908,7 +2979,44 @@ pub(crate) fn run_loop_on_messages<'a>(
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
                     view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
-                    (tc, out, elapsed.as_millis() as u64, bench_rows)
+                    if let Some(cb) = &on_event_c {
+                        cb(LoopStreamEvent::ToolFinished {
+                            turn,
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: tc.arguments.clone(),
+                            ok: out.ok,
+                            duration_ms: dur_ms,
+                            output: out.output.clone(),
+                            error_class: out.error_class.map(str::to_string),
+                        });
+                    }
+                    if let Some(sink) = &event_sink_c {
+                        let media_shas = out
+                            .attached_png
+                            .as_ref()
+                            .map(|(_, p)| vec![p.sha256.clone()])
+                            .unwrap_or_default();
+                        let mut rec = EventRecord::new(
+                            &session_id_c,
+                            EventPayload::ToolFinished {
+                                step: turn,
+                                call_id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                ok: out.ok,
+                                wall_ms: dur_ms,
+                                output_bytes: out.output.len(),
+                                output: Some(out.output.clone()),
+                                error_class: out.error_class.map(str::to_string),
+                                media_sha256: media_shas,
+                            },
+                        );
+                        if let Some(tid) = &turn_id_c {
+                            rec = rec.with_turn_id(tid.clone());
+                        }
+                        let _ = sink.emit(&rec);
+                    }
+                    (tc, out, dur_ms, bench_rows)
                 }));
             }
             let mut results = Vec::with_capacity(handles.len());
@@ -1921,46 +3029,90 @@ pub(crate) fn run_loop_on_messages<'a>(
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
             let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
+                if hooks.is_cancelled() {
+                    cancelled_mid_tools = true;
+                    break;
+                }
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
+                hooks.emit_stream(LoopStreamEvent::ToolStarted {
+                    turn,
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                });
+                hooks.emit_sink(
+                    &opts.session_id,
+                    EventPayload::ToolStarted {
+                        step: turn,
+                        call_id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        args: tc.arguments.clone(),
+                    },
+                );
                 let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
                     snapshot_file_for_diff(&opts.workspace, &tc.arguments)
                 } else {
                     None
                 };
                 let t0 = Instant::now();
-                let (out, bench_rows) = if let Some(msg) = denied_msg {
-                    (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
-                } else if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
-                    turn_guard.stats.truncated_mutating_refusals += 1;
-                    (
-                        ToolOutcome::err_with_class(
-                            format!(
-                                "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
-                                tc.name
+                let exec_fut = async {
+                    if let Some(msg) = denied_msg {
+                        return (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new());
+                    }
+                    if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
+                        turn_guard.stats.truncated_mutating_refusals += 1;
+                        return (
+                            ToolOutcome::err_with_class(
+                                format!(
+                                    "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
+                                    tc.name
+                                ),
+                                "truncated_turn",
                             ),
-                            "truncated_turn",
-                        ),
-                        Vec::new(),
-                    )
-                } else if is_task_tool(&tc.name) && opts.allow_subagents {
-                    execute_task_tool_with_caps(
-                        client,
-                        tool_ctx.clone(),
-                        log.clone(),
-                        opts.sem.clone(),
-                        effective_batch_parallel,
-                        opts.fast,
-                        opts.include_capabilities,
-                        opts.task_types.clone(),
-                        opts.workflows.clone(),
-                        opts.view.clone(),
-                        &opts.run_id,
-                        &opts.workspace,
-                        &tc.arguments,
-                    )
-                    .await
-                } else {
-                    (tool_ctx.execute(&tc.name, &tc.arguments).await, Vec::new())
+                            Vec::new(),
+                        );
+                    }
+                    if let Some(hook) = &hooks.tool_executor
+                        && let Some(handled) = hook(tc.name.clone(), tc.arguments.clone()).await
+                    {
+                        return (handled, Vec::new());
+                    }
+                    if is_task_tool(&tc.name) && opts.allow_subagents {
+                        match log.as_session_log_or_temp(&opts.workspace, &opts.run_id) {
+                            Ok(sub_log) => {
+                                execute_task_tool_with_caps(
+                                    client,
+                                    tool_ctx.clone(),
+                                    sub_log,
+                                    opts.sem.clone(),
+                                    effective_batch_parallel,
+                                    opts.fast,
+                                    opts.include_capabilities,
+                                    opts.task_types.clone(),
+                                    opts.workflows.clone(),
+                                    opts.view.clone(),
+                                    &opts.run_id,
+                                    &opts.workspace,
+                                    &tc.arguments,
+                                )
+                                .await
+                            }
+                            Err(err) => (
+                                ToolOutcome::err(format!("opening subagent log failed: {err:#}")),
+                                Vec::new(),
+                            ),
+                        }
+                    } else {
+                        (tool_ctx.execute(&tc.name, &tc.arguments).await, Vec::new())
+                    }
+                };
+                let exec_res = tokio::select! {
+                    r = exec_fut => Some(r),
+                    _ = wait_optional_cancel(&mut hooks.cancel_rx) => None,
+                };
+                let Some((out, bench_rows)) = exec_res else {
+                    cancelled_mid_tools = true;
+                    break;
                 };
                 let diff_text = if out.ok {
                     diff_before.and_then(|(rel, path, before)| {
@@ -1975,6 +3127,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     None
                 };
                 let elapsed = t0.elapsed();
+                let dur_ms = elapsed.as_millis() as u64;
                 if record_live_tools {
                     TurnProgress::record_pending_tool_result(
                         &opts.turn_progress,
@@ -1998,10 +3151,46 @@ pub(crate) fn run_loop_on_messages<'a>(
                     err_line.as_deref(),
                     diff_text,
                 );
-                ordered_out.push((tc, out, elapsed.as_millis() as u64, bench_rows));
+                hooks.emit_stream(LoopStreamEvent::ToolFinished {
+                    turn,
+                    call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                    ok: out.ok,
+                    duration_ms: dur_ms,
+                    output: out.output.clone(),
+                    error_class: out.error_class.map(str::to_string),
+                });
+                let media_shas = out
+                    .attached_png
+                    .as_ref()
+                    .map(|(_, p)| vec![p.sha256.clone()])
+                    .unwrap_or_default();
+                hooks.emit_sink(
+                    &opts.session_id,
+                    EventPayload::ToolFinished {
+                        step: turn,
+                        call_id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        ok: out.ok,
+                        wall_ms: dur_ms,
+                        output_bytes: out.output.len(),
+                        output: Some(out.output.clone()),
+                        error_class: out.error_class.map(str::to_string),
+                        media_sha256: media_shas,
+                    },
+                );
+                ordered_out.push((tc, out, dur_ms, bench_rows));
             }
             ordered_out
         };
+
+        if cancelled_mid_tools {
+            messages.truncate(last_clean_len);
+            status = "cancelled".to_string();
+            cancelled = true;
+            break 'turns;
+        }
 
         // Detect whether workspace source digest changed during this tool batch (invalidates stale verifier PNGs).
         if gate.config.enabled || verifier.config.enabled {
@@ -2014,6 +3203,24 @@ pub(crate) fn run_loop_on_messages<'a>(
 
         for (tc, out, tool_wall_ms, bench_rows) in outcomes {
             for rec in bench_rows {
+                hooks.emit_stream(LoopStreamEvent::ChildEvent {
+                    turn,
+                    child_id: rec.task_id.clone(),
+                    label: rec.task_type.clone(),
+                    kind: "task".to_string(),
+                    status: rec.exit_reason.clone(),
+                    detail: serde_json::to_value(&rec).ok(),
+                });
+                hooks.emit_sink(
+                    &opts.session_id,
+                    EventPayload::ChildEvent {
+                        child_id: rec.task_id.clone(),
+                        label: rec.task_type.clone(),
+                        child_kind: "task".to_string(),
+                        status: rec.exit_reason.clone(),
+                        detail: serde_json::to_value(&rec).ok(),
+                    },
+                );
                 log.record_task_bench(turn, &rec);
                 task_bench.push(rec);
             }
@@ -2072,6 +3279,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                 pending_media.extend(out.attached_media);
             }
             let mut tool_content = out.output;
+            if hooks.mcp_vision_passthrough && out.ok {
+                let (compacted, mcp_media) = extract_mcp_vision_attachments(&tc.name, &tool_content);
+                if !mcp_media.is_empty() {
+                    tool_content = compacted;
+                    pending_media.extend(mcp_media);
+                }
+            }
             if let Some(dg) = dataguard.as_mut()
                 && out.error_class != Some("dataguard_denied")
             {
@@ -2125,7 +3339,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     consecutive_fail_streak = 1;
                 }
                 // P1-5: Remind with fresh factual context on 3x repeated identical failure — NEVER hard-stop!
-                if consecutive_fail_streak >= 3 && consecutive_fail_streak % 3 == 0 {
+                if consecutive_fail_streak >= 3 && consecutive_fail_streak.is_multiple_of(3) {
                     recovery_stats.stuck_hints += 1;
                     log.write_record(&json!({
                         "type": "stuck_hint",
@@ -2179,7 +3393,8 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(png_msg);
         }
         if !pending_media.is_empty() {
-            let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_media.len() * 2);
+            let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_media.len() * 2 + 1);
+            parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
             for (label, part) in pending_media {
                 parts.push(ContentPart::Text(format!("Inline multimodal attachment `{label}`:")));
                 parts.push(part);
@@ -2230,6 +3445,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(notice);
         }
 
+        last_clean_len = messages.len();
         TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
 
         // Under `--max-turns 0` (flexible mode), guard only against a pure infinite identical-failure loop.
@@ -2322,12 +3538,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                         ));
                     }
                 }
-                Err(err) => {
-                    if dg.fail_closed {
-                        dg.close_session(&dg_session_id).await;
-                        return Err(err.context("DataGuard outbound failed (fail_closed=true)"));
-                    }
+                Err(err) if dg.fail_closed => {
+                    dg.close_session(&dg_session_id).await;
+                    return Err(err.context("DataGuard outbound failed (fail_closed=true)"));
                 }
+                Err(_) => {}
                 _ => {}
             }
         }
@@ -2369,6 +3584,13 @@ pub(crate) fn run_loop_on_messages<'a>(
         verifier_prefill_tokens: verifier.prefill_tokens,
         pngs_inspected: gate.pngs_inspected,
         turn_latencies,
+        effective_context_window: effective_ctx_window,
+        last_ttft_ms,
+        last_decode_tok_s,
+        observed_http_status,
+        observed_retries,
+        error_detail,
+        cancelled,
     })
     })
 }
@@ -3496,3 +4718,469 @@ async fn execute_task_tool_with_caps(
 #[cfg(test)]
 #[path = "agent_loop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod existing_loop_tests {
+    use super::*;
+    use alex_protocol::event_sink::MemoryEventSink;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn extract_mcp_vision_attachments_compacts_image_and_audio_blocks() {
+        let raw = serde_json::json!({
+            "content": [
+                { "type": "text", "text": "screenshot captured" },
+                { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
+                { "type": "audio", "mimeType": "audio/wav", "data": "UklGRg==" }
+            ]
+        })
+        .to_string();
+
+        let (compacted, parts) = extract_mcp_vision_attachments("tool_call", &raw);
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(
+            &parts[0],
+            (label, ContentPart::ImageUrl { url, .. })
+                if label == "mcp:tool_call#image-1" && url == "data:image/png;base64,iVBORw0KGgo="
+        ));
+        assert!(matches!(
+            &parts[1],
+            (label, ContentPart::InputAudio { format, data_base64 })
+                if label == "mcp:tool_call#audio-2" && format == "wav" && data_base64 == "UklGRg=="
+        ));
+        assert!(!compacted.contains("iVBORw0KGgo="));
+        assert!(compacted.contains("attached inline as multimodal image #1"));
+        assert!(compacted.contains("screenshot captured"));
+
+        // Non-JSON text passes through untouched.
+        let (plain, empty) = extract_mcp_vision_attachments("read", "hello world");
+        assert_eq!(plain, "hello world");
+        assert!(empty.is_empty());
+    }
+
+    async fn spawn_mock_sse_server(responses: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock llm");
+        let addr = listener.local_addr().unwrap();
+        let queue = Arc::new(AsyncMutex::new(std::collections::VecDeque::from(responses)));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let q = Arc::clone(&queue);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    let body = q.lock().await.pop_front().unwrap_or_default();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn run_existing_messages_loop_streams_events_sink_tool_hook_and_mcp_vision() {
+        let step1 = concat!(
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_mcp_1\",\"type\":\"function\",\"function\":{\"name\":\"custom_snap\",\"arguments\":\"{\\\"slot\\\":1}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let step2 = concat!(
+            "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"I see the screen.\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":160,\"completion_tokens\":10}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let base_url = spawn_mock_sse_server(vec![step1, step2]).await;
+
+        let dir = std::env::temp_dir().join(format!("alex-existing-loop-{}", utc_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = AlexLlmClient::new(AlexLlmConfig::new(&base_url, "alex-pro", ThinkingLevel::Off)).unwrap();
+        let tool_ctx = Arc::new(ToolContext::new(dir.clone(), dir.join("spill"), None).unwrap());
+
+        let sink = Arc::new(MemoryEventSink::new());
+        let seen_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen_events);
+
+        let tool_hook: ToolExecutorHook = Arc::new(|name, _args| {
+            Box::pin(async move {
+                if name == "custom_snap" {
+                    Some(ToolOutcome::ok(
+                        serde_json::json!({
+                            "content": [
+                                { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                } else {
+                    None
+                }
+            })
+        });
+
+        let mut messages = vec![
+            ChatMessage::System("You are Alex.".into()),
+            ChatMessage::user_text("Take a snapshot."),
+        ];
+        let mut known_tokens = 0u64;
+        let outcome = run_existing_messages_loop(
+            &client,
+            tool_ctx,
+            ExistingLoopOpts {
+                workspace: dir.clone(),
+                run_id: "run-ev-1".into(),
+                session_id: "sess-ev-1".into(),
+                turn_id: Some("turn-ev-1".into()),
+                enable_tools: true,
+                allow_subagents: false,
+                include_capabilities: false,
+                max_turns: 4,
+                max_parallel: 1,
+                fast: false,
+                verify_after_edit: false,
+                tools_override: Some(vec![ToolDef {
+                    name: "custom_snap".into(),
+                    description: "Take a custom snapshot".into(),
+                    parameters: json!({"type": "object", "properties": {}}),
+                }]),
+                tool_executor: Some(tool_hook),
+                cancel_rx: None,
+                on_event: Some(Arc::new(move |ev| {
+                    let tag = match ev {
+                        LoopStreamEvent::ContentDelta { delta, .. } => format!("delta:{delta}"),
+                        LoopStreamEvent::ToolStarted { name, .. } => format!("tool_start:{name}"),
+                        LoopStreamEvent::ToolFinished { name, ok, .. } => format!("tool_done:{name}:{ok}"),
+                        LoopStreamEvent::TurnCompleted { turn, .. } => format!("turn_done:{turn}"),
+                        _ => "other".to_string(),
+                    };
+                    seen_c.lock().unwrap().push(tag);
+                })),
+                event_sink: Some(sink.clone()),
+                mcp_vision_passthrough: true,
+                session_log: None,
+                ephemeral_log_path: Some(dir.join("ephemeral.jsonl")),
+                task_types: None,
+                workflows: None,
+            },
+            &mut messages,
+            &mut known_tokens,
+        )
+        .await
+        .expect("existing loop succeeds");
+
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.final_answer, "I see the screen.");
+        assert_eq!(outcome.turns, 2);
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.observed_http_status, Some(200));
+
+        // Verify MCP vision pass-through injected an inline multimodal user message behind REATTACH_BOUNDARY.
+        let has_inline_img = messages.iter().any(|m| match m {
+            ChatMessage::User { parts } => parts.iter().any(|p| matches!(p, ContentPart::ImageUrl { url, .. } if url.starts_with("data:image/png;base64,"))),
+            _ => false,
+        });
+        assert!(has_inline_img, "expected MCP image attachment in messages");
+
+        // Verify EventSink captured structured TurnStarted/ToolStarted/ToolFinished/TurnCompleted records.
+        let records = sink.snapshot();
+        assert!(records.iter().any(|r| matches!(&r.payload, EventPayload::TurnStarted { step: 1, .. })));
+        assert!(records.iter().any(|r| matches!(&r.payload, EventPayload::ToolStarted { name, .. } if name == "custom_snap")));
+        assert!(records.iter().any(|r| matches!(&r.payload, EventPayload::ToolFinished { name, ok: true, .. } if name == "custom_snap")));
+        assert!(records.iter().any(|r| matches!(&r.payload, EventPayload::TurnCompleted { step: 2, .. })));
+
+        let tags = seen_events.lock().unwrap().clone();
+        assert!(tags.iter().any(|t| t == "tool_start:custom_snap"));
+        assert!(tags.iter().any(|t| t == "tool_done:custom_snap:true"));
+        assert!(tags.iter().any(|t| t == "delta:I see the screen."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_existing_messages_loop_honors_cancel_signal() {
+        let dir = std::env::temp_dir().join(format!("alex-existing-cancel-{}", utc_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = AlexLlmClient::new(AlexLlmConfig::new("http://127.0.0.1:9/v1", "alex-pro", ThinkingLevel::Off)).unwrap();
+        let tool_ctx = Arc::new(ToolContext::new(dir.clone(), dir.join("spill"), None).unwrap());
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        let _keep = cancel_tx;
+
+        let mut messages = vec![ChatMessage::user_text("Never reaches network")];
+        let mut known_tokens = 0u64;
+        let outcome = run_existing_messages_loop(
+            &client,
+            tool_ctx,
+            ExistingLoopOpts {
+                workspace: dir.clone(),
+                run_id: "run-cancel".into(),
+                session_id: "sess-cancel".into(),
+                turn_id: Some("turn-cancel".into()),
+                enable_tools: false,
+                allow_subagents: false,
+                include_capabilities: false,
+                max_turns: 4,
+                max_parallel: 1,
+                fast: false,
+                verify_after_edit: false,
+                tools_override: Some(vec![]),
+                tool_executor: None,
+                cancel_rx: Some(cancel_rx),
+                on_event: None,
+                event_sink: None,
+                mcp_vision_passthrough: false,
+                session_log: None,
+                ephemeral_log_path: None,
+                task_types: None,
+                workflows: None,
+            },
+            &mut messages,
+            &mut known_tokens,
+        )
+        .await
+        .expect("cancelled loop returns cleanly");
+
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.status, "cancelled");
+        assert_eq!(outcome.turns, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_active_tools(include_mcp_proxy: bool) -> Vec<ToolDef> {
+        let mut defs = vec![
+            ToolDef {
+                name: "read".into(),
+                description: "Read file".into(),
+                parameters: json!({"type": "object"}),
+            },
+            ToolDef {
+                name: "bash".into(),
+                description: "Run bash".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        if include_mcp_proxy {
+            defs.push(ToolDef {
+                name: "tool_search".into(),
+                description: "Search MCP tools".into(),
+                parameters: json!({"type": "object"}),
+            });
+            defs.push(ToolDef {
+                name: "tool_call".into(),
+                description: "Call paired MCP tool".into(),
+                parameters: json!({"type": "object"}),
+            });
+        }
+        defs
+    }
+
+    #[test]
+    fn recover_leaked_xml_direct_active_tool_and_typed_coercion() {
+        let tools = sample_active_tools(true);
+        let content = concat!(
+            "Checking the file now.\n",
+            "<tool_call>\n",
+            "<function=read>\n",
+            "<parameter=path> src/lib.rs </parameter>\n",
+            "<parameter=offset> 10 </parameter>\n",
+            "<parameter=strict> true </parameter>\n",
+            "<parameter=meta>{\"a\":1,\"tags\":[\"x\",\"y\"]}</parameter>\n",
+            "<parameter=items>[1, 2, 3]</parameter>\n",
+            "<parameter=zip>00712</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let calls = recover_leaked_xml_tool_calls(content, &tools);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "xml_rec_0");
+        assert_eq!(calls[0].name, "read");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["path"], "src/lib.rs");
+        assert_eq!(args["offset"], 10);
+        assert_eq!(args["strict"], true);
+        assert_eq!(args["meta"], json!({"a": 1, "tags": ["x", "y"]}));
+        assert_eq!(args["items"], json!([1, 2, 3]));
+        assert_eq!(args["zip"], "00712");
+        assert_eq!(strip_leaked_xml_tool_calls(content), "Checking the file now.");
+    }
+
+    #[test]
+    fn recover_leaked_xml_wraps_paired_mcp_tools_into_tool_call() {
+        let tools = sample_active_tools(true);
+        let content = concat!(
+            "<tool_call>\n",
+            "<function=desktop.desktop_cdp>\n",
+            "<parameter=action>eval_js</parameter>\n",
+            "<parameter=slot_id>avs01-r2</parameter>\n",
+            "<parameter=timeout_ms>5000</parameter>\n",
+            "</function>\n",
+            "</tool_call>"
+        );
+        let calls = recover_leaked_xml_tool_calls(content, &tools);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "xml_rec_0");
+        assert_eq!(calls[0].name, "tool_call");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["name"], "desktop.desktop_cdp");
+        assert_eq!(
+            args["arguments"],
+            json!({"action": "eval_js", "slot_id": "avs01-r2", "timeout_ms": 5000})
+        );
+        assert_eq!(strip_leaked_xml_tool_calls(content), "");
+
+        // Also handles bare MCP tool name like `desktop_cdp` when `tool_call` is active.
+        let bare = "<tool_call><function=desktop_cdp><parameter=slot_id>s1</parameter></function></tool_call>";
+        let bare_calls = recover_leaked_xml_tool_calls(bare, &tools);
+        assert_eq!(bare_calls.len(), 1);
+        assert_eq!(bare_calls[0].name, "tool_call");
+        let bare_args: Value = serde_json::from_str(&bare_calls[0].arguments).unwrap();
+        assert_eq!(bare_args["name"], "desktop_cdp");
+        assert_eq!(bare_args["arguments"], json!({"slot_id": "s1"}));
+
+        // Fail-closed when `tool_call` is NOT in active_tools.
+        let no_mcp_tools = sample_active_tools(false);
+        assert!(recover_leaked_xml_tool_calls(content, &no_mcp_tools).is_empty());
+    }
+
+    #[test]
+    fn recover_leaked_xml_multiple_blocks_and_prose_fail_closed() {
+        let tools = sample_active_tools(true);
+        let multi = concat!(
+            "<tool_call>\n<function=desktop.desktop_list>\n</function>\n</tool_call>\n",
+            "<tool_call>\n<function=void.void_ui>\n<parameter=panel>inspector</parameter>\n<parameter=open>false</parameter>\n</function>\n</tool_call>"
+        );
+        let calls = recover_leaked_xml_tool_calls(multi, &tools);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "xml_rec_0");
+        assert_eq!(calls[0].name, "tool_call");
+        let a0: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a0, json!({"name": "desktop.desktop_list", "arguments": {}}));
+
+        assert_eq!(calls[1].id, "xml_rec_1");
+        assert_eq!(calls[1].name, "tool_call");
+        let a1: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(
+            a1,
+            json!({"name": "void.void_ui", "arguments": {"panel": "inspector", "open": false}})
+        );
+
+        // Normal prose with no XML returns empty.
+        assert!(recover_leaked_xml_tool_calls("All done! Everything passed.", &tools).is_empty());
+        // Unclosed / malformed XML fails closed.
+        assert!(
+            recover_leaked_xml_tool_calls("<tool_call><function=read><parameter=path>a.rs", &tools)
+                .is_empty()
+        );
+        assert!(
+            recover_leaked_xml_tool_calls(
+                "<tool_call><function=read><parameter=path>a.rs</function></tool_call>",
+                &tools
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_existing_messages_loop_recovers_leaked_qwen_xml_tool_call_and_continues() {
+        // Step 1: Qwen emits leaked XML <tool_call> as plain text with zero native tool_calls!
+        let leaked_xml = "<tool_call>\\n<function=desktop.desktop_cdp>\\n<parameter=action>eval_js</parameter>\\n<parameter=slot_id>avs01-r2</parameter>\\n</function>\\n</tool_call>";
+        let step1 = format!(
+            "data: {{\"id\":\"x1\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{leaked_xml}\"}},\"finish_reason\":null}}]}}\n\n\
+             data: {{\"id\":\"x1\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":80,\"completion_tokens\":25}}}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let step2 = concat!(
+            "data: {\"id\":\"x2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Evaluated DOM cleanly.\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"x2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":12}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let base_url = spawn_mock_sse_server(vec![step1, step2]).await;
+
+        let dir = std::env::temp_dir().join(format!("alex-xml-rec-loop-{}", utc_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client =
+            AlexLlmClient::new(AlexLlmConfig::new(&base_url, "alex-free", ThinkingLevel::Off)).unwrap();
+        let tool_ctx = Arc::new(ToolContext::new(dir.clone(), dir.join("spill"), None).unwrap());
+
+        let called = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let called_c = Arc::clone(&called);
+        let tool_hook: ToolExecutorHook = Arc::new(move |name, args| {
+            let sink = Arc::clone(&called_c);
+            Box::pin(async move {
+                let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+                sink.lock().unwrap().push((name, parsed));
+                Some(ToolOutcome::ok(r#"{"ok":true,"title":"AVS-01"}"#))
+            })
+        });
+
+        let mut messages = vec![
+            ChatMessage::System("You are Alex.".into()),
+            ChatMessage::user_text("Inspect the desktop page."),
+        ];
+        let mut known_tokens = 0u64;
+        let outcome = run_existing_messages_loop(
+            &client,
+            tool_ctx,
+            ExistingLoopOpts {
+                workspace: dir.clone(),
+                run_id: "run-xml-rec".into(),
+                session_id: "sess-xml-rec".into(),
+                turn_id: Some("turn-xml-rec".into()),
+                enable_tools: true,
+                allow_subagents: false,
+                include_capabilities: true,
+                max_turns: 4,
+                max_parallel: 1,
+                fast: false,
+                verify_after_edit: false,
+                tools_override: Some(sample_active_tools(true)),
+                tool_executor: Some(tool_hook),
+                cancel_rx: None,
+                on_event: None,
+                event_sink: None,
+                mcp_vision_passthrough: true,
+                session_log: None,
+                ephemeral_log_path: Some(dir.join("ephemeral.jsonl")),
+                task_types: None,
+                workflows: None,
+            },
+            &mut messages,
+            &mut known_tokens,
+        )
+        .await
+        .expect("loop recovers leaked XML tool call cleanly");
+
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.turns, 2);
+        assert_eq!(outcome.final_answer, "Evaluated DOM cleanly.");
+
+        let calls = called.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "tool_call");
+        assert_eq!(calls[0].1["name"], "desktop.desktop_cdp");
+        assert_eq!(calls[0].1["arguments"]["action"], "eval_js");
+        assert_eq!(calls[0].1["arguments"]["slot_id"], "avs01-r2");
+
+        // Ensure the assistant message in history was stripped of raw XML and paired with Tool msg.
+        let assistant_with_tc = messages.iter().find_map(|m| match m {
+            ChatMessage::Assistant { content, tool_calls, .. } if !tool_calls.is_empty() => {
+                Some((content.clone(), tool_calls.clone()))
+            }
+            _ => None,
+        });
+        let (a_content, a_tcs) = assistant_with_tc.expect("paired assistant tool_calls message");
+        assert!(a_content.is_none(), "leaked XML should be stripped from assistant content");
+        assert_eq!(a_tcs.len(), 1);
+        assert!(messages.iter().any(|m| matches!(m, ChatMessage::Tool { tool_call_id, .. } if tool_call_id == &a_tcs[0].id)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

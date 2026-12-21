@@ -8,5 +8,6 @@
 
 pub mod contract;
 pub mod guard;
+pub mod host_abi;
 pub mod runtime;
 pub mod transport;

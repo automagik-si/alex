@@ -3,6 +3,16 @@ import { PURPOSES, STEP_III, WIRED_PURPOSES, type Origin, type Purpose, type Pur
 import { sourcesFor, type SourceId } from '../data/sources';
 import type { ExploreStep, SshSealReceipt } from '../lib/connect';
 import type { ExtractProgressEvent, ExtractSummaryEvent } from '../lib/extract';
+import { CURATED_PETS } from '../lib/identityApi';
+import {
+  buildChecklistItems,
+  findCuratedPalette,
+  findCuratedPet,
+  formatVoiceLabel,
+  type IdentityOnboardingState,
+  type OnboardingStepId,
+} from '../lib/identityOnboarding';
+import type { TrainerSessionConfig } from '../lib/trainerPurpose';
 
 /**
  * Slice 1's scripted "runtime": each function returns the RFC 6902 patches a
@@ -327,7 +337,11 @@ export function purposeChoicesPatches(): JsonPatch[] {
   ];
 }
 
-const WIRED_LABEL: Record<string, string> = { cx: 'Explorar o ambiente CX', coding: 'Testar o caminho de código' };
+const WIRED_LABEL: Record<string, string> = {
+  cx: 'Explorar o ambiente CX',
+  coding: 'Testar o caminho de código',
+  trainer: 'Abrir o modo Trainer',
+};
 
 /** Under a conversation about any other purpose: the paths wired end to end stay a tap away. */
 export function explorePathsPatches(): JsonPatch[] {
@@ -339,5 +353,265 @@ export function explorePathsPatches(): JsonPatch[] {
         press: { action: 'choosePurpose', params: { purpose: id } },
       })),
     ),
+  ];
+}
+
+// --- Conversational Identity Onboarding (Her-style live checklist + step cards) ---
+
+function onboardingStepElement(
+  turn: string,
+  state: IdentityOnboardingState,
+  step: OnboardingStepId,
+  opts?: { saving?: boolean; error?: string | null; folded?: boolean },
+): { key: string; element: UIElement } {
+  const saving = opts?.saving ?? false;
+  const error = opts?.error ?? state.lastError ?? null;
+  const folded = opts?.folded ?? false;
+
+  if (step === 'identity') {
+    return {
+      key: 'id-step-identity',
+      element: el('IdentityNameCard', {
+        turn,
+        name: state.draft.name,
+        tagline: state.draft.tagline,
+        creatorHandle: state.draft.creator.handle,
+        saving,
+        error,
+        folded,
+      }),
+    };
+  }
+  if (step === 'palette') {
+    return {
+      key: 'id-step-palette',
+      element: el('IdentityPaletteCard', {
+        turn,
+        selectedPaletteId: state.selectedPaletteId,
+        draft: state.draft,
+        saving,
+        error,
+        folded,
+      }),
+    };
+  }
+  if (step === 'pet') {
+    return {
+      key: 'id-step-pet',
+      element: el('IdentityPetCard', {
+        turn,
+        selectedPetId: state.selectedPetId,
+        customBrief: state.customPetBrief,
+        saving,
+        error,
+        folded,
+      }),
+    };
+  }
+  if (step === 'voice') {
+    return {
+      key: 'id-step-voice',
+      element: el('IdentityVoiceCard', {
+        turn,
+        voiceMode: state.voiceMode,
+        provider: state.voice.provider,
+        sampleRateHz: state.voice.sample_rate_hz,
+        hasAdapter: Boolean(state.voice.adapter_sha256),
+        saving,
+        error,
+        folded,
+      }),
+    };
+  }
+  const palette = state.selectedPaletteId ? findCuratedPalette(state.selectedPaletteId) : null;
+  const pet = findCuratedPet(state.selectedPetId) ?? CURATED_PETS[0];
+  return {
+    key: 'id-step-commit',
+    element: el('IdentityCommitCard', {
+      turn,
+      draft: state.draft,
+      soul: state.soul,
+      paletteLabel: palette ? palette.label : 'Paleta personalizada',
+      petLabel: state.customPetBrief.trim() ? 'Companheiro sob medida' : pet.name,
+      voiceLabel: formatVoiceLabel(state.voiceMode),
+      commitCount: state.commitCount,
+      headSha: state.headSha,
+      saving,
+      committed: state.completed.commit,
+      error,
+      folded,
+    }),
+  };
+}
+
+export const onboardingStepKey = (step: OnboardingStepId): string => `id-step-${step}`;
+
+export function onboardingChecklistProps(
+  turn: string,
+  state: IdentityOnboardingState,
+  opts?: { saving?: boolean; folded?: boolean },
+): Record<string, unknown> {
+  return {
+    turn,
+    activeStep: state.activeStep,
+    steps: buildChecklistItems(state),
+    identityName: state.draft.name.trim() || 'Alex',
+    commitCount: state.commitCount,
+    headSha: state.headSha,
+    saving: opts?.saving ?? false,
+    folded: opts?.folded ?? false,
+  };
+}
+
+/** Stream the live checklist card plus the currently active inline step card. */
+export function onboardingTurnPatches(
+  turn: string,
+  state: IdentityOnboardingState,
+  opts?: { includeStepCard?: boolean; saving?: boolean; error?: string | null },
+): JsonPatch[] {
+  const includeStep = opts?.includeStepCard ?? true;
+  const stepCard = onboardingStepElement(turn, state, state.activeStep, {
+    saving: opts?.saving,
+    error: opts?.error,
+    folded: false,
+  });
+  return [
+    ...root(),
+    ...mount('root', 'id-checklist', el('OnboardingChecklistCard', onboardingChecklistProps(turn, state, { saving: opts?.saving }))),
+    ...(includeStep ? mount('root', stepCard.key, stepCard.element) : []),
+  ];
+}
+
+/** Update the live checklist props in place without remounting. */
+export function onboardingChecklistUpdatePatches(
+  turn: string,
+  state: IdentityOnboardingState,
+  opts?: { saving?: boolean; folded?: boolean },
+): JsonPatch[] {
+  const props = onboardingChecklistProps(turn, state, opts);
+  return Object.entries(props).map(([k, v]) => replace(`/elements/id-checklist/props/${k}`, v));
+}
+
+/** Switch the active step card inside an existing onboarding turn (folding any other open step cards). */
+export function onboardingSwitchStepPatches(
+  turn: string,
+  state: IdentityOnboardingState,
+  existingKeys: string[],
+): JsonPatch[] {
+  const target = onboardingStepElement(turn, state, state.activeStep, { folded: false });
+  const patches: JsonPatch[] = [...onboardingChecklistUpdatePatches(turn, state)];
+
+  for (const key of existingKeys) {
+    if (key.startsWith('id-step-') && key !== target.key) {
+      patches.push(replace(`/elements/${key}/props/folded`, true));
+    }
+  }
+
+  if (existingKeys.includes(target.key)) {
+    for (const [k, v] of Object.entries(target.element.props)) {
+      patches.push(replace(`/elements/${target.key}/props/${k}`, v));
+    }
+  } else {
+    patches.push(...mount('root', target.key, target.element));
+  }
+
+  return patches;
+}
+
+/** Fold an entire onboarding turn's checklist + open step cards, optionally leaving a verified receipt. */
+export function onboardingTurnFoldPatches(
+  existingKeys: string[],
+  receipt?: { label: string; value: string },
+): JsonPatch[] {
+  const patches: JsonPatch[] = [];
+  if (existingKeys.includes('id-checklist')) {
+    patches.push(replace('/elements/id-checklist/props/folded', true));
+  }
+  for (const key of existingKeys) {
+    if (key.startsWith('id-step-')) {
+      patches.push(replace(`/elements/${key}/props/folded`, true));
+    }
+  }
+  if (receipt && !existingKeys.includes('receipt')) {
+    patches.push(...mount('root', 'receipt', el('RuntimeReceipt', { label: receipt.label, value: receipt.value, mark: null, open: false })));
+  }
+  return patches;
+}
+
+export function onboardingStepSavingPatches(step: OnboardingStepId, saving: boolean, error: string | null = null): JsonPatch[] {
+  const key = onboardingStepKey(step);
+  return [
+    replace('/elements/id-checklist/props/saving', saving),
+    replace(`/elements/${key}/props/saving`, saving),
+    replace(`/elements/${key}/props/error`, error),
+  ];
+}
+
+// --- Trainer Purpose (Her-style inline setup card + receipt fold) ---
+
+export function trainerSetupPatches(turn: string, config: TrainerSessionConfig): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount(
+      'root',
+      'trainer-setup',
+      el('TrainerSetupCard', {
+        turn,
+        pluginSlug: config.pluginSlug,
+        customPluginSlug: config.isCustomPlugin ? config.pluginSlug : '',
+        loopMode: config.loopMode,
+        settled: 'open',
+        folded: false,
+      }),
+    ),
+  ];
+}
+
+export function trainerSetupDraftPatches(config: TrainerSessionConfig): JsonPatch[] {
+  return [
+    replace('/elements/trainer-setup/props/pluginSlug', config.pluginSlug),
+    replace('/elements/trainer-setup/props/customPluginSlug', config.isCustomPlugin ? config.pluginSlug : ''),
+    replace('/elements/trainer-setup/props/loopMode', config.loopMode),
+  ];
+}
+
+export function trainerSetupConfirmPatches(label: string, value: string): JsonPatch[] {
+  return [
+    replace('/elements/trainer-setup/props/settled', 'confirmed'),
+    replace('/elements/trainer-setup/props/folded', true),
+    ...mount('root', 'receipt', el('RuntimeReceipt', { label, value, mark: null, open: false })),
+  ];
+}
+
+export const trainerSetupFoldPatches = (): JsonPatch[] => [
+  replace('/elements/trainer-setup/props/folded', true),
+];
+
+export function trainerActiveActionsPatches(): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount('root', 'actions', el('ActionRow')),
+    ...mount(
+      'actions',
+      'reopen-trainer',
+      el('LinkAction', { label: 'Ajustar treino' }, { press: { action: 'reopenTrainerSetup', params: {} } }),
+    ),
+    ...restart(),
+  ];
+}
+
+// --- Dynamic Settings Ontology inline cards ---
+
+export function settingControlPatches(turn: string, settingId: string): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount('root', 'setting-control', el('SettingControlCard', { turn, settingId, folded: false })),
+  ];
+}
+
+export function settingsOverviewPatches(turn: string): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount('root', 'settings-overview', el('SettingsOverviewCard', { turn, folded: false })),
   ];
 }

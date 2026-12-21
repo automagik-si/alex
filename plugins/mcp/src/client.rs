@@ -484,6 +484,7 @@ fn looks_like_http_405(err: &anyhow::Error) -> bool {
     msg.contains("405") || msg.contains("method not allowed")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_streamable_http_catalog(
     server_name: &str,
     description: &str,
@@ -515,6 +516,7 @@ async fn fetch_streamable_http_catalog(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_streamable_http_tool(
     url: &str,
     allow_stateless: bool,

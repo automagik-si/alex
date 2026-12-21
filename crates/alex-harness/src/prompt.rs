@@ -13,7 +13,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Trailing delimiter placed immediately ahead of volatile inline PNG attachments.
 pub const REATTACH_BOUNDARY: &str = "<!-- ALEX_REATTACH_BOUNDARY -->";
@@ -32,25 +32,58 @@ pub struct PromptProfile {
     pub has_completion_gate: bool,
 }
 
-/// Resolve the effective system prompt (`message[0]`) using RFC 0001 precedence:
-/// 1. Explicit override (`--system` / `--system-file`)
-/// 2. Project `<workspace>/.alex/SYSTEM.md` (skipped when `ALEX_POLICY_LOCKED=1`)
-/// 3. User/Box global `~/.alex/SYSTEM.md` (`$ALEX_HOME/SYSTEM.md`)
-/// 4. Embedded model-agnostic Core default (`build_system_prompt`)
+/// Resolve the canonical Alex home directory (`$ALEX_DIR`):
+/// 1. `$ALEX_DIR` (if non-empty, tilde-expanded)
+/// 2. Legacy `$ALEX_HOME` / `$HOME/.alex` via `alex_agentd::auth::alex_home_dir()`
+pub fn resolve_alex_dir() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("ALEX_DIR") {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde_path(trimmed));
+        }
+    }
+    alex_agentd::auth::alex_home_dir()
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Resolve the effective system prompt (`message[0]`) with canonical `SOUL.md`:
+/// 1. Explicit CLI override (`--system` / `--system-file`)
+/// 2. Project `<workspace>/.alex/SYSTEM.md` CLI override (skipped when `ALEX_POLICY_LOCKED=1`)
+/// 3. Global `<alex_dir>/SYSTEM.md` override (when explicitly present)
+/// 4. Canonical persona `<alex_dir>/repo/SOUL.md` (or `<alex_dir>/SOUL.md`)
+/// 5. Embedded model-agnostic Core default (`build_system_prompt`)
 pub fn resolve_system_prompt(
     workspace: &Path,
     explicit_override: Option<&str>,
     profile: PromptProfile,
 ) -> String {
-    let global_home = alex_agentd::auth::alex_home_dir();
+    let global_home = resolve_alex_dir();
+    resolve_system_prompt_with_alex_dir(workspace, global_home.as_deref(), explicit_override, profile)
+}
+
+/// Resolve the effective system prompt using an explicit `$ALEX_DIR` root (e.g., from `alex-serve`).
+pub fn resolve_system_prompt_with_alex_dir(
+    workspace: &Path,
+    alex_dir: Option<&Path>,
+    explicit_override: Option<&str>,
+    profile: PromptProfile,
+) -> String {
     let policy_locked = alex_agentd::auth::is_policy_locked();
-    resolve_system_prompt_from_dirs(
-        workspace,
-        global_home.as_deref(),
-        explicit_override,
-        policy_locked,
-        profile,
-    )
+    resolve_system_prompt_from_dirs(workspace, alex_dir, explicit_override, policy_locked, profile)
 }
 
 pub fn resolve_system_prompt_from_dirs(
@@ -68,10 +101,16 @@ pub fn resolve_system_prompt_from_dirs(
     {
         return project_sys;
     }
-    if let Some(home) = global_home
-        && let Some(global_sys) = read_bounded_markdown(&home.join("SYSTEM.md"), MAX_SYSTEM_FILE_BYTES)
-    {
-        return global_sys;
+    if let Some(home) = global_home {
+        if let Some(global_sys) = read_bounded_markdown(&home.join("SYSTEM.md"), MAX_SYSTEM_FILE_BYTES) {
+            return global_sys;
+        }
+        if let Some(repo_soul) = read_bounded_markdown(&home.join("repo").join("SOUL.md"), MAX_SYSTEM_FILE_BYTES) {
+            return repo_soul;
+        }
+        if let Some(direct_soul) = read_bounded_markdown(&home.join("SOUL.md"), MAX_SYSTEM_FILE_BYTES) {
+            return direct_soul;
+        }
     }
     build_system_prompt(profile)
 }
@@ -375,6 +414,46 @@ mod tests {
         // 5. Explicit --system beats everything.
         let explicit = resolve_system_prompt_from_dirs(&ws, Some(&home), Some("CLI Explicit"), true, profile);
         assert_eq!(explicit, "CLI Explicit");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn soul_md_in_alex_repo_is_canonical_and_system_md_remains_override() {
+        let root = std::env::temp_dir().join(format!("alex-soul-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("project");
+        let alex_dir = root.join("alex_dir");
+        fs::create_dir_all(ws.join(".alex")).unwrap();
+        fs::create_dir_all(alex_dir.join("repo")).unwrap();
+
+        let profile = PromptProfile {
+            enable_tools: true,
+            enable_subagents: true,
+            visual_qc: false,
+            has_completion_gate: false,
+        };
+
+        // 1. Canonical `$ALEX_DIR/repo/SOUL.md` is loaded when no SYSTEM.md override is present.
+        fs::write(alex_dir.join("repo/SOUL.md"), "# Alex Soul\nCanonical persona.").unwrap();
+        let soul = resolve_system_prompt_from_dirs(&ws, Some(&alex_dir), None, false, profile);
+        assert_eq!(soul, "# Alex Soul\nCanonical persona.");
+
+        // 2. Policy lock still loads canonical `$ALEX_DIR/repo/SOUL.md` (ignoring project overrides).
+        fs::write(ws.join(".alex/SYSTEM.md"), "Project CLI Override").unwrap();
+        let unlocked = resolve_system_prompt_from_dirs(&ws, Some(&alex_dir), None, false, profile);
+        assert_eq!(unlocked, "Project CLI Override");
+        let locked = resolve_system_prompt_from_dirs(&ws, Some(&alex_dir), None, true, profile);
+        assert_eq!(locked, "# Alex Soul\nCanonical persona.");
+
+        // 3. Explicit `$ALEX_DIR/SYSTEM.md` overrides `repo/SOUL.md` when explicitly present.
+        fs::write(alex_dir.join("SYSTEM.md"), "Global CLI Override").unwrap();
+        let global_override = resolve_system_prompt_from_dirs(&ws, Some(&alex_dir), None, true, profile);
+        assert_eq!(global_override, "Global CLI Override");
+
+        // 4. Explicit `--system` beats everything.
+        let cli = resolve_system_prompt_from_dirs(&ws, Some(&alex_dir), Some("Explicit --system"), true, profile);
+        assert_eq!(cli, "Explicit --system");
 
         let _ = fs::remove_dir_all(&root);
     }
