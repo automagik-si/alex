@@ -115,6 +115,47 @@ export type LiveToolEvent =
       duration_ms: number;
       output_preview: string;
       child?: LiveChildMeta | null;
+    }
+  | {
+      type: 'child_started';
+      child_id: string;
+      label: string;
+      kind: string;
+      task: string;
+      slot_id?: string | null;
+    }
+  | {
+      type: 'child_delta';
+      child_id: string;
+      text_delta?: string | null;
+      reasoning_delta?: string | null;
+    }
+  | {
+      type: 'child_tool_started';
+      child_id: string;
+      call_id: string;
+      tool: string;
+      args_preview: string;
+      slot_id?: string | null;
+    }
+  | {
+      type: 'child_tool_finished';
+      child_id: string;
+      call_id: string;
+      tool: string;
+      ok: boolean;
+      duration_ms: number;
+      output_preview: string;
+      slot_id?: string | null;
+    }
+  | {
+      type: 'child_finished';
+      child_id: string;
+      status: string;
+      ok: boolean;
+      summary: string;
+      duration_ms: number;
+      slot_id?: string | null;
     };
 
 export interface ChatOptions {
@@ -227,7 +268,17 @@ export async function streamChat({ messages, model = CHAT_MODEL, signal, onReaso
       if (chunk.error) throw new RuntimeError('refused', errorText(chunk.error));
       if (chunk.model) answeredBy = chunk.model;
       if (chunk.usage) usage = chunk.usage;
-      if (chunk.alex_event && (chunk.alex_event.type === 'tool_started' || chunk.alex_event.type === 'tool_finished')) {
+      if (
+        chunk.alex_event &&
+        (chunk.alex_event.type === 'tool_started' ||
+          chunk.alex_event.type === 'tool_finished' ||
+          chunk.alex_event.type === 'child_started' ||
+          chunk.alex_event.type === 'child_delta' ||
+          chunk.alex_event.type === 'child_tool_started' ||
+          chunk.alex_event.type === 'child_tool_finished' ||
+          chunk.alex_event.type === 'child_finished')
+      ) {
+        mark();
         onToolEvent?.(chunk.alex_event);
       }
       const choice = chunk.choices?.[0];
