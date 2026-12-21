@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach artifacts to (e.g. v0.2.0 or edge)"
+        description: "Release tag to rebuild (e.g. v0.6.12), or edge to publish dev's current commit as v<version> + edge"
         required: true
         default: "v0.2.0"
 
@@ -25,32 +25,52 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
-      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
-      is_edge: ${{ steps.resolve.outputs.is_edge }}
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      checkout_ref: ${{ steps.resolve.outputs.commit }}
+      publish_edge: ${{ steps.resolve.outputs.publish_edge }}
     steps:
+      # Full history: the patch number counts commits (scripts/version.sh).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - id: resolve
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-            if [ "$TAG" = "edge" ]; then
-              echo "tag=edge" >> "$GITHUB_OUTPUT"
-              echo "checkout_ref=dev" >> "$GITHUB_OUTPUT"
-              echo "is_edge=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-              echo "checkout_ref=${TAG}" >> "$GITHUB_OUTPUT"
-              echo "is_edge=false" >> "$GITHUB_OUTPUT"
-            fi
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$INPUT_TAG" != "edge" ]; then
+            # Rebuild an existing release tag.
+            COMMIT="$(git rev-parse "${INPUT_TAG}^{commit}")"
+            VERSION="${INPUT_TAG#v}"
+            TAG="$INPUT_TAG"
+            PUBLISH_EDGE=false
           elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-            echo "checkout_ref=${{ github.ref }}" >> "$GITHUB_OUTPUT"
-            echo "is_edge=false" >> "$GITHUB_OUTPUT"
+            COMMIT="${{ github.sha }}"
+            VERSION="${{ github.ref_name }}"
+            VERSION="${VERSION#v}"
+            TAG="${{ github.ref_name }}"
+            PUBLISH_EDGE=false
           else
-            echo "tag=edge" >> "$GITHUB_OUTPUT"
-            echo "checkout_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-            echo "is_edge=true" >> "$GITHUB_OUTPUT"
+            # Push to dev (or a manual "edge" run): every commit is its own release v<MAJOR>.<MINOR>.<commits>.
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              COMMIT="$(git rev-parse origin/dev)"
+            else
+              COMMIT="${{ github.sha }}"
+            fi
+            VERSION="$(scripts/version.sh "$COMMIT")"
+            TAG="v${VERSION}"
+            PUBLISH_EDGE=true
           fi
+          echo "Release ${TAG} (version ${VERSION}) from ${COMMIT}; edge mirror: ${PUBLISH_EDGE}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "commit=${COMMIT}"
+            echo "publish_edge=${PUBLISH_EDGE}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: meta
@@ -72,6 +92,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.checkout_ref }}
+
+      - name: Stamp release version into Cargo.toml
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          if [ -x scripts/stamp-version.sh ]; then
+            scripts/stamp-version.sh "$VERSION"
+            echo "EXPECT_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          else
+            echo "note: this commit predates scripts/stamp-version.sh; building with the Cargo.toml version."
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -133,6 +164,9 @@ jobs:
             BIN_DIR="target/release"
           fi
           "$BIN_DIR/alex" --version
+          if [ -n "${EXPECT_VERSION:-}" ]; then
+            test "$("$BIN_DIR/alex" --version)" = "alex ${EXPECT_VERSION}"
+          fi
           "$BIN_DIR/alex" --help >/dev/null
           for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow alex-dataguard alex-simworld; do
             "$BIN_DIR/$plug" --alex-manifest >/dev/null
@@ -171,7 +205,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.meta.outputs.checkout_ref }}
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v4
         with:
@@ -182,85 +216,64 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           SIGNING_KEY_PEM: ${{ secrets.ALEX_PLUGIN_SIGNING_KEY_PEM }}
+        run: scripts/release-sums.sh dist "$TAG"
+
+      # Rolling `edge` mirror for `install.sh --edge` and `alex update --edge`: same binaries,
+      # archives renamed to alex-edge-<target>.tar.gz and re-summed/re-signed.
+      - name: Prepare edge mirror assets
+        if: needs.meta.outputs.publish_edge == 'true'
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          SIGNING_KEY_PEM: ${{ secrets.ALEX_PLUGIN_SIGNING_KEY_PEM }}
         run: |
-          cd dist
-          sha256sum alex-*.tar.gz alex-mcp-* alex-sandbox-* alex-serve-* alex-bridges-* alex-voice-* alex-bench-* alex-workflow-* alex-dataguard-* alex-simworld-* | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          python3 - "$TAG" <<'PY'
-          import json, pathlib, sys
-          tag = sys.argv[1]
-          sums = {}
-          for line in pathlib.Path("SHA256SUMS.txt").read_text().splitlines():
-              parts = line.split()
-              if len(parts) >= 2:
-                  sums[parts[1].lstrip("*")] = parts[0]
-          plugins = []
-          for name in ("mcp", "sandbox", "serve", "bridges", "voice", "bench", "workflow", "dataguard", "simworld"):
-              prefix = f"alex-{name}-"
-              for asset, sha in sorted(sums.items()):
-                  if asset.startswith(prefix):
-                      target = asset.removeprefix(prefix)
-                      plugins.append({
-                          "name": name,
-                          "binary": f"alex-{name}",
-                          "target": target,
-                          "asset": asset,
-                          "sha256": sha,
-                      })
-          manifest = {
-              "schema_version": "1.0",
-              "release_tag": tag,
-              "plugins": plugins,
-          }
-          pathlib.Path("plugins-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-          PY
-          if [ -n "$SIGNING_KEY_PEM" ]; then
-            TMP_KEY="$(mktemp)"
-            TMP_PUB="$(mktemp)"
-            TMP_SIG="$(mktemp)"
-            trap 'rm -f "$TMP_KEY" "$TMP_PUB" "$TMP_SIG"' EXIT
-            chmod 600 "$TMP_KEY"
-            printf '%s\n' "$SIGNING_KEY_PEM" > "$TMP_KEY"
-            openssl pkey -in "$TMP_KEY" -pubout -out "$TMP_PUB"
-            openssl pkeyutl -sign -inkey "$TMP_KEY" -rawin -in SHA256SUMS.txt -out "$TMP_SIG"
-            openssl pkeyutl -verify -pubin -inkey "$TMP_PUB" -rawin -in SHA256SUMS.txt -sigfile "$TMP_SIG"
-            python3 -c 'import pathlib, sys; b=pathlib.Path(sys.argv[1]).read_bytes(); assert len(b)==64; print(b.hex())' "$TMP_SIG" > SHA256SUMS.sig
-            echo "Signed and verified SHA256SUMS.sig (64-byte Ed25519)."
-          else
-            echo "note: ALEX_PLUGIN_SIGNING_KEY_PEM not set; skipping SHA256SUMS.sig generation."
-          fi
+          mkdir -p dist-edge
+          for f in dist/alex-*; do
+            case "$(basename "$f")" in
+              "alex-${TAG}-"*.tar.gz) cp "$f" "dist-edge/alex-edge-${f#"dist/alex-${TAG}-"}" ;;
+              *) cp "$f" dist-edge/ ;;
+            esac
+          done
+          rm -f dist-edge/SHA256SUMS.txt dist-edge/SHA256SUMS.sig dist-edge/plugins-manifest.json
+          scripts/release-sums.sh dist-edge edge
 
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
-          IS_EDGE: ${{ needs.meta.outputs.is_edge }}
+          COMMIT_SHA: ${{ needs.meta.outputs.commit }}
+          PUBLISH_EDGE: ${{ needs.meta.outputs.publish_edge }}
         run: |
-          COMMIT_SHA="$(git rev-parse HEAD)"
-          SHORT_SHA="$(git rev-parse --short HEAD)"
-          if [ "$IS_EDGE" = "true" ]; then
-            NOTES="$(printf 'Rolling prebuilt binaries built automatically from `dev` commit `%s` (Linux x86_64 + macOS Apple Silicon arm64).\n\nInstall without compiling:\n```bash\ncurl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge\n```' "$COMMIT_SHA")"
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          SHORT_SHA="$(git rev-parse --short "$COMMIT_SHA")"
+
+          # The versioned release. Builds from dev become the latest stable release, which is
+          # what `alex update` and install.sh pick up.
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$REPO" \
+              --target "$COMMIT_SHA" \
+              --title "Alex ${TAG}" \
+              --generate-notes \
+              --latest="$PUBLISH_EDGE"
+          fi
+
+          if [ "$PUBLISH_EDGE" = "true" ]; then
+            NOTES="$(printf 'Rolling prebuilt binaries built automatically from `dev` commit `%s` (%s; Linux x86_64 + macOS Apple Silicon arm64).\n\nInstall without compiling:\n```bash\ncurl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge\n```' "$COMMIT_SHA" "$TAG")"
             # Move rolling 'edge' tag to the built commit
             git tag -f edge "$COMMIT_SHA"
             git push origin refs/tags/edge --force
-            if gh release view edge --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              gh release edit edge --repo "${{ github.repository }}" \
-                --title "Alex edge (${SHORT_SHA})" \
+            if gh release view edge --repo "$REPO" >/dev/null 2>&1; then
+              gh release edit edge --repo "$REPO" \
+                --title "Alex edge ${TAG} (${SHORT_SHA})" \
                 --notes "$NOTES" \
                 --prerelease
-              gh release upload edge dist/* --repo "${{ github.repository }}" --clobber
+              gh release upload edge dist-edge/* --repo "$REPO" --clobber
             else
-              gh release create edge dist/* --repo "${{ github.repository }}" \
-                --title "Alex edge (${SHORT_SHA})" \
+              gh release create edge dist-edge/* --repo "$REPO" \
+                --title "Alex edge ${TAG} (${SHORT_SHA})" \
                 --notes "$NOTES" \
                 --prerelease
-            fi
-          else
-            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-              gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
-            else
-              gh release create "$TAG" dist/* --repo "${{ github.repository }}" \
-                --title "Alex ${TAG}" \
-                --generate-notes
             fi
           fi
