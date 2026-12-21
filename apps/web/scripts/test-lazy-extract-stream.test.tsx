@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import {
   collectActiveExtractJobIds,
+  collectAwaitingSummaryJobIds,
   createLazyExtractStream,
+  EXTRACT_SUMMARY_GRACE_MS,
   type ExtractJobRecord,
   type ExtractProgressEvent,
   type ExtractSubscriptionHandlers,
@@ -37,6 +39,77 @@ function makeSummary(): ExtractSummaryEvent {
     clean_written: 95,
     pii_masked: 5,
     canary_blocked: 0,
+  };
+}
+
+function makeRecord(
+  jobId: string,
+  status: ExtractProgressEvent['status'],
+  summary: ExtractSummaryEvent | null,
+): ExtractJobRecord {
+  return {
+    jobId,
+    label: null,
+    progress: makeProgress(jobId, status),
+    summary,
+    startedAt: '2026-12-18T00:00:00Z',
+    updatedAt: '2026-12-18T00:01:00Z',
+  };
+}
+
+/** Stream over a fake transport and a manual clock, so no test waits on real time. */
+function makeHarness() {
+  const timers: { at: number; fn: () => void }[] = [];
+  const seen = { opens: 0, closes: 0, progress: [] as string[], summaries: [] as string[] };
+  let now = 0;
+  let live: ExtractSubscriptionHandlers | null = null;
+  const stream = createLazyExtractStream(
+    {
+      onProgress: (p) => seen.progress.push(`${p.jobId}:${p.status}`),
+      onSummary: (id) => seen.summaries.push(id),
+    },
+    (handlers) => {
+      seen.opens += 1;
+      live = handlers;
+      return () => {
+        seen.closes += 1;
+        live = null;
+      };
+    },
+    {
+      schedule: (fn, ms) => {
+        const timer = { at: now + ms, fn };
+        timers.push(timer);
+        return () => {
+          const i = timers.indexOf(timer);
+          if (i >= 0) timers.splice(i, 1);
+        };
+      },
+    },
+  );
+  return {
+    stream,
+    seen,
+    pendingTimers: () => timers.length,
+    advance(ms: number) {
+      now += ms;
+      for (const timer of timers.filter((t) => t.at <= now)) {
+        timers.splice(timers.indexOf(timer), 1);
+        timer.fn();
+      }
+    },
+    // Like a real EventSource, a closed transport delivers nothing.
+    progress: (jobId: string, status: ExtractProgressEvent['status']) =>
+      live?.onProgress?.(makeProgress(jobId, status), { label: 'CRM' }),
+    summary: (jobId: string) => live?.onSummary?.(jobId, makeSummary()),
+    snapshot: (jobs: ExtractJobRecord[]) => live?.onSnapshot?.(jobs),
+    /** Step II settled while `job-1` is still extracting: the usual Step III state. */
+    startJobThenSettleStepTwo() {
+      stream.sync({ authReady: true, stepTwoOpen: true });
+      this.progress('job-1', 'GREEN');
+      stream.sync({ stepTwoOpen: false });
+      expect(stream.isOpen()).toBe(true);
+    },
   };
 }
 
@@ -103,17 +176,21 @@ describe('Lazy /_alex/connect/extract/events SSE lifecycle (HTTP/1.1 6-socket hy
     expect(stream.isOpen()).toBe(true);
     expect(closes).toBe(0);
 
-    // Job completes + summary arrives -> socket closes cleanly immediately.
+    // Job completes -> socket stays open for the separate summary event, then closes with it.
     currentHandlers?.onProgress?.(makeProgress('job-1', 'COMPLETED'), { label: 'CRM' });
+    expect(stream.isOpen()).toBe(true);
+    expect(closes).toBe(0);
+    currentHandlers?.onSummary?.('job-1', makeSummary());
+    expect(seenSummaries).toEqual(['job-1']);
     expect(stream.isOpen()).toBe(false);
     expect(closes).toBe(1);
 
-    // Summary after Step II closes on another active job also closes cleanly.
+    // A summary for a restored active job also closes cleanly.
     stream.sync({ stepTwoOpen: false, restoredActiveJobIds: ['job-2'] });
     expect(opens).toBe(2);
     expect(stream.isOpen()).toBe(true);
     currentHandlers?.onSummary?.('job-2', makeSummary());
-    expect(seenSummaries).toEqual(['job-2']);
+    expect(seenSummaries).toEqual(['job-1', 'job-2']);
     expect(stream.isOpen()).toBe(false);
     expect(closes).toBe(2);
   });
@@ -136,15 +213,7 @@ describe('Lazy /_alex/connect/extract/events SSE lifecycle (HTTP/1.1 6-socket hy
     expect(opens).toBe(1);
     expect(stream.isOpen()).toBe(true);
 
-    const terminalJob: ExtractJobRecord = {
-      jobId: 'stale-job',
-      label: null,
-      progress: makeProgress('stale-job', 'COMPLETED'),
-      summary: makeSummary(),
-      startedAt: '2026-12-18T00:00:00Z',
-      updatedAt: '2026-12-18T00:01:00Z',
-    };
-    currentHandlers?.onSnapshot?.([terminalJob]);
+    currentHandlers?.onSnapshot?.([makeRecord('stale-job', 'COMPLETED', makeSummary())]);
     expect(stream.isOpen()).toBe(false);
     expect(closes).toBe(1);
 
@@ -176,8 +245,179 @@ describe('Lazy /_alex/connect/extract/events SSE lifecycle (HTTP/1.1 6-socket hy
     expect(closes).toBe(2);
   });
 
-  test('collectActiveExtractJobIds detects only non-terminal unsummarized ExtractProgressCard turns', () => {
-    const activeIds = collectActiveExtractJobIds([
+  test('COMPLETED keeps the socket open after Step II closes until the summary is delivered', () => {
+    const h = makeHarness();
+    h.startJobThenSettleStepTwo();
+
+    h.progress('job-1', 'COMPLETED');
+    expect(h.stream.isOpen()).toBe(true);
+    expect(h.seen.closes).toBe(0);
+
+    h.summary('job-1');
+    expect(h.seen.summaries).toEqual(['job-1']);
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.seen.closes).toBe(1);
+    expect(h.pendingTimers()).toBe(0);
+  });
+
+  test('COMPLETED without a summary closes once the 5s grace elapses, and repeats do not extend it', () => {
+    const h = makeHarness();
+    h.startJobThenSettleStepTwo();
+    expect(EXTRACT_SUMMARY_GRACE_MS).toBe(5000);
+
+    h.progress('job-1', 'COMPLETED');
+    h.advance(4000);
+    h.progress('job-1', 'COMPLETED');
+    h.advance(999);
+    expect(h.stream.isOpen()).toBe(true);
+
+    h.advance(1);
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.seen.closes).toBe(1);
+    expect(h.pendingTimers()).toBe(0);
+  });
+
+  test('summaryGraceMs drives the default timer', async () => {
+    let closed = () => {};
+    const closing = new Promise<void>((resolve) => {
+      closed = resolve;
+    });
+    let live: ExtractSubscriptionHandlers = {};
+    const stream = createLazyExtractStream(
+      {},
+      (handlers) => {
+        live = handlers;
+        return closed;
+      },
+      { summaryGraceMs: 1 },
+    );
+    stream.sync({ authReady: true, restoredActiveJobIds: ['job-1'] });
+    live.onProgress?.(makeProgress('job-1', 'COMPLETED'), { label: null });
+    expect(stream.isOpen()).toBe(true);
+    await closing;
+    expect(stream.isOpen()).toBe(false);
+  });
+
+  test('an elapsed grace never closes a socket that Step II or another job still needs', () => {
+    const h = makeHarness();
+    h.startJobThenSettleStepTwo();
+    h.progress('job-2', 'GREEN');
+    h.progress('job-1', 'COMPLETED');
+    h.advance(EXTRACT_SUMMARY_GRACE_MS);
+    expect(h.stream.isOpen()).toBe(true);
+
+    h.stream.sync({ stepTwoOpen: true });
+    h.progress('job-2', 'COMPLETED');
+    h.advance(EXTRACT_SUMMARY_GRACE_MS);
+    expect(h.stream.isOpen()).toBe(true);
+    h.stream.sync({ stepTwoOpen: false });
+    expect(h.stream.isOpen()).toBe(false);
+  });
+
+  test('FAILED closes immediately, with no grace period', () => {
+    const h = makeHarness();
+    h.startJobThenSettleStepTwo();
+
+    h.progress('job-1', 'FAILED');
+    expect(h.seen.progress).toEqual(['job-1:GREEN', 'job-1:FAILED']);
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.seen.closes).toBe(1);
+    expect(h.pendingTimers()).toBe(0);
+  });
+
+  test('a snapshot ends the grace when it carries the summary or omits the job, and keeps it otherwise', () => {
+    for (const jobs of [[makeRecord('job-1', 'COMPLETED', makeSummary())], []]) {
+      const h = makeHarness();
+      h.startJobThenSettleStepTwo();
+      h.progress('job-1', 'COMPLETED');
+      h.snapshot([makeRecord('job-1', 'COMPLETED', null)]);
+      expect(h.stream.isOpen()).toBe(true);
+      expect(h.pendingTimers()).toBe(1);
+
+      h.snapshot(jobs);
+      expect(h.stream.isOpen()).toBe(false);
+      expect(h.pendingTimers()).toBe(0);
+    }
+  });
+
+  test('dispose() closes an open socket, clears the grace timer and blocks later sync()', () => {
+    const h = makeHarness();
+    h.startJobThenSettleStepTwo();
+    h.progress('job-1', 'COMPLETED');
+    expect(h.pendingTimers()).toBe(1);
+
+    h.stream.dispose();
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.seen.closes).toBe(1);
+    expect(h.pendingTimers()).toBe(0);
+
+    h.stream.sync({
+      authReady: true,
+      stepTwoOpen: true,
+      restoredActiveJobIds: ['job-2'],
+      restoredAwaitingSummaryJobIds: ['job-3'],
+    });
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.seen.opens).toBe(1);
+    expect(h.pendingTimers()).toBe(0);
+  });
+
+  test('reset() clears the grace timer and a later Step II reopens cleanly', () => {
+    const h = makeHarness();
+    h.startJobThenSettleStepTwo();
+    h.progress('job-1', 'COMPLETED');
+
+    h.stream.reset();
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.pendingTimers()).toBe(0);
+
+    h.stream.sync({ stepTwoOpen: true });
+    expect(h.stream.isOpen()).toBe(true);
+    expect(h.seen.opens).toBe(2);
+    // Nothing from before the reset keeps the reopened socket alive.
+    h.stream.sync({ stepTwoOpen: false });
+    expect(h.stream.isOpen()).toBe(false);
+    expect(h.seen.closes).toBe(2);
+  });
+
+  test('reload with a COMPLETED card missing its summary reopens briefly and recovers it from the snapshot', () => {
+    const turns = [
+      {
+        role: 'alex',
+        spec: {
+          elements: {
+            extract: {
+              type: 'ExtractProgressCard',
+              props: { jobId: 'job-1', progress: makeProgress('job-1', 'COMPLETED'), summary: null },
+            },
+          },
+        },
+      },
+    ];
+    const restored = {
+      authReady: true,
+      stepTwoOpen: false,
+      restoredActiveJobIds: collectActiveExtractJobIds(turns),
+      restoredAwaitingSummaryJobIds: collectAwaitingSummaryJobIds(turns),
+    };
+    expect(restored.restoredActiveJobIds).toEqual([]);
+    expect(restored.restoredAwaitingSummaryJobIds).toEqual(['job-1']);
+
+    const healed = makeHarness();
+    healed.stream.sync(restored);
+    expect(healed.stream.isOpen()).toBe(true);
+    healed.snapshot([makeRecord('job-1', 'COMPLETED', makeSummary())]);
+    expect(healed.stream.isOpen()).toBe(false);
+
+    // No snapshot at all, e.g. when restored into a stream that was already open: still bounded.
+    const silent = makeHarness();
+    silent.stream.sync(restored);
+    silent.advance(EXTRACT_SUMMARY_GRACE_MS);
+    expect(silent.stream.isOpen()).toBe(false);
+  });
+
+  test('restored job collectors split unsummarized cards into active and awaiting-summary', () => {
+    const turns = [
       {
         role: 'alex',
         spec: {
@@ -211,7 +451,19 @@ describe('Lazy /_alex/connect/extract/events SSE lifecycle (HTTP/1.1 6-socket hy
           },
         },
       },
-    ]);
-    expect(activeIds).toEqual(['job-live']);
+      {
+        role: 'alex',
+        spec: {
+          elements: {
+            extract: {
+              type: 'ExtractProgressCard',
+              props: { jobId: 'job-failed', progress: makeProgress('job-failed', 'FAILED'), summary: null },
+            },
+          },
+        },
+      },
+    ];
+    expect(collectActiveExtractJobIds(turns)).toEqual(['job-live']);
+    expect(collectAwaitingSummaryJobIds(turns)).toEqual(['job-done']);
   });
 });

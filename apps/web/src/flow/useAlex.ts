@@ -76,6 +76,7 @@ import {
 import type { ConnectState, ExploreReport, ExploreStep } from '../lib/connect';
 import {
   collectActiveExtractJobIds,
+  collectAwaitingSummaryJobIds,
   createLazyExtractStream,
   type ExtractProgressEvent,
   type ExtractSummaryEvent,
@@ -1233,6 +1234,7 @@ export function useAlex(
         authReady: true,
         stepTwoOpen: live.current.stepTwo === 'open',
         restoredActiveJobIds: collectActiveExtractJobIds(live.current.turns),
+        restoredAwaitingSummaryJobIds: collectAwaitingSummaryJobIds(live.current.turns),
       });
     })();
 
@@ -1313,6 +1315,7 @@ export function useAlex(
             extractStreamRef.current?.sync({
               stepTwoOpen: res.session.stepTwo === 'open',
               restoredActiveJobIds: collectActiveExtractJobIds(normalized),
+              restoredAwaitingSummaryJobIds: collectAwaitingSummaryJobIds(normalized),
             });
             counters.current.turn = Math.max(counters.current.turn, res.session.counters.turn);
             counters.current.wire = Math.max(counters.current.wire, res.session.counters.wire);
@@ -1587,6 +1590,12 @@ export function useAlex(
       } else if (item.kind === 'vault-seal' && elems['vault-seal'] && elems['vault-seal'].props.folded === false && elems['vault-seal'].props.status !== 'done') {
         amend(item.turn, [...vaultSealFoldPatches(), ...collapseTool(item.turn)]);
       }
+    }
+
+    // Folding dismisses Step II, so settle it before any await: left 'open' it would hold the
+    // extraction SSE socket indefinitely. Callers that continue Step II reopen it themselves.
+    if ((openWizards.length > 0 || openCards.length > 0) && live.current.stepTwo === 'open') {
+      syncStepTwo(connectTally(live.current.connect.current()).ready ? 'done' : 'later');
     }
 
     if (openWizards.length) {
@@ -1981,8 +1990,9 @@ export function useAlex(
   const openConnect = (): boolean =>
     sequence(async (run) => {
       retireInvites();
-      await foldOpenWizards(run);
+      // Read before folding, which settles a Step II that is still open.
       const editing = live.current.stepTwo === 'done' || live.current.stepTwo === 'later';
+      await foldOpenWizards(run);
       const origin = live.current.origin ?? (live.current.purpose === 'coding' ? 'github' : 'khal');
       userTurn({ text: editing ? 'Editar conexões' : 'Conectar somente leitura', seed: true });
       await run.sleep(reduceMotion() ? 0 : 320);
@@ -2019,7 +2029,9 @@ export function useAlex(
         return;
       }
       retireInvites();
+      const continuesStepTwo = live.current.stepTwo === 'open';
       await foldOpenWizards(run);
+      if (continuesStepTwo) syncStepTwo('open');
       userTurn({ text: 'Inspecionar servidor', seed: true });
       const turn = alexTurn('Delegando tarefa de exploração');
       const state = (await live.current.connect.refresh()) ?? live.current.connect.current();
