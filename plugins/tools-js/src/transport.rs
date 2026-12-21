@@ -319,6 +319,12 @@ pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<HttpResponseDa
 /// Pluggable HTTP transport (live PQ TLS 1.3 in production, deterministic `FixtureTransport` offline).
 pub trait HttpTransport: Send + Sync {
     fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a>;
+
+    /// Returns `true` when this transport enforces an active [`ShadowNetworkPolicy`] so
+    /// execution guards automatically isolate shadow-mode runs from live idempotency caches.
+    fn is_shadow_mode(&self) -> bool {
+        false
+    }
 }
 
 /// Network-layer Shadow Mode safety policy: blocks non-`GET`/`HEAD` HTTP methods AND any
@@ -359,6 +365,54 @@ fn percent_decode_ascii_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Validate a normalized lowercase RFC 1035 / RFC 1123 hostname (`[a-z0-9.-]`,
+/// 1..=253 chars, non-empty labels 1..=63 chars, no leading/trailing hyphens).
+fn is_valid_rfc_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    for label in host.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return false;
+        }
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalize and strictly validate a single `--shadow-block-hosts` rule (exact RFC hostname
+/// or leading-dot `.suffix`, with optional single trailing root dot).
+fn normalize_shadow_host_rule(entry: &str) -> Result<Option<String>> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Allow at most a single optional trailing DNS root dot (reject `.`, `..`, `host..`).
+    let norm = lower.strip_suffix('.').unwrap_or(&lower);
+    if norm.is_empty() || norm.ends_with('.') {
+        bail!(
+            "invalid shadow host rule `{entry}` (expected RFC hostname or `.suffix` using `[a-z0-9.-]`)"
+        );
+    }
+    let bare = norm.strip_prefix('.').unwrap_or(norm);
+    if !is_valid_rfc_hostname(bare) {
+        bail!(
+            "invalid shadow host rule `{entry}` (expected RFC hostname or `.suffix` using `[a-z0-9.-]`)"
+        );
+    }
+    Ok(Some(norm.to_string()))
+}
+
 impl ShadowNetworkPolicy {
     /// Fail-closed Shadow policy blocking ALL non-`GET`/`HEAD` HTTP requests to every host.
     pub fn block_all_non_get() -> Self {
@@ -367,6 +421,11 @@ impl ShadowNetworkPolicy {
             blocked_hosts: Vec::new(),
             blocked_path_prefixes: Vec::new(),
         }
+    }
+
+    /// Returns `true` when any shadow restriction (non-GET blocking or blocked paths) is active.
+    pub fn is_active(&self) -> bool {
+        self.block_non_get || !self.blocked_path_prefixes.is_empty()
     }
 
     /// Build a Shadow policy from CLI flags and environment variables:
@@ -394,23 +453,9 @@ impl ShadowNetworkPolicy {
         let mut blocked_hosts = Vec::new();
         if let Some(csv) = raw_hosts {
             for entry in csv.split(',') {
-                let norm = entry.trim().to_ascii_lowercase();
-                let norm = norm.trim_end_matches('.').to_string();
-                if norm.is_empty() {
-                    continue;
+                if let Some(norm) = normalize_shadow_host_rule(entry)? {
+                    blocked_hosts.push(norm);
                 }
-                let bare = norm.strip_prefix('.').unwrap_or(&norm);
-                if bare.is_empty()
-                    || bare.contains('/')
-                    || bare.contains(':')
-                    || bare.contains('*')
-                    || bare.chars().any(char::is_whitespace)
-                {
-                    bail!(
-                        "invalid shadow host rule `{entry}` (expected lowercase FQDN or `.suffix`)"
-                    );
-                }
-                blocked_hosts.push(norm);
             }
         }
         let raw_paths = cli_paths_csv
@@ -552,6 +597,10 @@ impl<T: HttpTransport> HttpTransport for ShadowGuardTransport<T> {
             self.inner.execute(req, meta).await
         })
     }
+
+    fn is_shadow_mode(&self) -> bool {
+        self.policy.is_active() || self.inner.is_shadow_mode()
+    }
 }
 
 /// Production PQ TLS 1.3 (`aws-lc-rs`, `X25519MLKEM768`) HTTP transport with zero redirects
@@ -666,6 +715,10 @@ impl HttpTransport for LiveHttpTransport {
                 json,
             })
         })
+    }
+
+    fn is_shadow_mode(&self) -> bool {
+        self.shadow_policy.is_active()
     }
 }
 
@@ -803,5 +856,74 @@ impl HttpTransport for FaultInjectingTransport {
                 }),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_block_hosts_enforces_strict_rfc_hostname_validation() {
+        let valid_63 = format!("{}.example.com", "a".repeat(63));
+        let valid_cases = [
+            "api.example.com",
+            "API.Example.COM.",
+            ".prod.internal",
+            ".prod.internal.",
+            "localhost",
+            "127.0.0.1",
+            "a-1.b-2.example-3.org",
+            valid_63.as_str(),
+        ];
+        for rule in valid_cases {
+            let policy = ShadowNetworkPolicy::from_env_and_flags(false, Some(rule), None)
+                .unwrap_or_else(|e| panic!("expected valid shadow host rule `{rule}`: {e:#}"));
+            assert!(policy.block_non_get);
+            assert!(policy.is_active());
+            assert_eq!(policy.blocked_hosts.len(), 1);
+        }
+
+        let label_64 = format!("{}.example.com", "a".repeat(64));
+        let host_254 = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        let invalid_cases = [
+            "user@api.example.com",
+            "api@example.com",
+            ".@example.com",
+            "api_v2.example.com",
+            "*.example.com",
+            "api.example.com:443",
+            "https://api.example.com",
+            "api.example.com/v1",
+            "api.example.com?foo=bar",
+            "api.example.com#frag",
+            ".",
+            "..",
+            "..example.com",
+            "api..example.com",
+            "api.example.com..",
+            "-api.example.com",
+            "api-.example.com",
+            ".-prod.internal",
+            ".prod-.internal",
+            "api .example.com",
+            "café.example.com",
+            label_64.as_str(),
+            host_254.as_str(),
+        ];
+        for rule in invalid_cases {
+            let err = ShadowNetworkPolicy::from_env_and_flags(false, Some(rule), None)
+                .expect_err(&format!("expected malformed shadow host rule `{rule}` to fail"));
+            assert!(
+                format!("{err:#}").contains("invalid shadow host rule"),
+                "unexpected error for `{rule}`: {err:#}"
+            );
+        }
     }
 }

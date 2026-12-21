@@ -4,13 +4,15 @@
 //! 1. **Per-session single-flight lock (`SessionSingleFlight`):** Concurrent tool calls for the
 //!    same authenticated session (`session_id` -> `session_phone` -> `principal` -> anonymous
 //!    fallback) execute strictly sequentially, while distinct sessions execute in parallel. When
-//!    a persistent `store_dir` is configured, an OS-level `flock(LOCK_EX)` also serializes
-//!    separate processes touching the same session.
+//!    a persistent `store_dir` is configured, a deadline-bounded OS-level `flock(LOCK_EX | LOCK_NB)`
+//!    also serializes separate processes touching the same session without blocking past timeout.
 //! 2. **Write-tool idempotency (`ToolExecutionGuard`):** For any tool declaring `httpWrite: true`,
 //!    identical retries (matched by explicit host-supplied `idempotency_key` or SHA-256 of
-//!    `(session_key, tool_name, canonical_json(args))`) inside the TTL window return the cached
-//!    `ToolExecutionOutcome::Ok` without re-executing QuickJS or issuing a duplicate HTTP write.
-//!    Transient `ToolExecutionOutcome::Failed` outcomes are never cached so real retries succeed.
+//!    `(mode, session_key, tool_name, canonical_json(args))`) inside the TTL window return the
+//!    cached `ToolExecutionOutcome::Ok` without re-executing QuickJS or issuing a duplicate HTTP
+//!    write. Shadow-mode runs are strictly isolated from live idempotency caches, completed writes
+//!    are recorded in memory before disk persistence, expired `entries/*.json` files are swept
+//!    periodically on disk, and transient `ToolExecutionOutcome::Failed` outcomes are never cached.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -18,9 +20,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,7 +34,13 @@ use crate::transport::HttpTransport;
 
 pub const DEFAULT_IDEMPOTENCY_TTL_SECS: u64 = 3600;
 pub const DEFAULT_IDEMPOTENCY_MAX_ENTRIES: usize = 10_000;
+pub const DEFAULT_IDEMPOTENCY_SWEEP_INTERVAL_SECS: u64 = 300;
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+#[cfg(unix)]
+const FLOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(5);
+#[cfg(unix)]
+const FLOCK_MAX_BACKOFF: Duration = Duration::from_millis(25);
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -119,15 +127,32 @@ pub fn validate_idempotency_key(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Compute a deterministic SHA-256 idempotency key scoped strictly to `(session_key, tool_name)`.
+/// Compute a deterministic SHA-256 idempotency key scoped strictly to `(session_key, tool_name)`
+/// for live execution mode.
 pub fn compute_write_idempotency_key(
     session_key: &str,
     tool_name: &str,
     explicit_key: Option<&str>,
     args: &Value,
 ) -> Result<String> {
+    compute_write_idempotency_key_for_mode(session_key, tool_name, explicit_key, args, false)
+}
+
+/// Compute a deterministic SHA-256 idempotency key scoped strictly to
+/// `(shadow_mode, session_key, tool_name)`, keeping shadow-mode caches disjoint from live caches.
+pub fn compute_write_idempotency_key_for_mode(
+    session_key: &str,
+    tool_name: &str,
+    explicit_key: Option<&str>,
+    args: &Value,
+    shadow_mode: bool,
+) -> Result<String> {
     let mut h = Sha256::new();
-    h.update(b"alex-tools-js.write-idempotency.v1\0");
+    if shadow_mode {
+        h.update(b"alex-tools-js.write-idempotency.shadow.v1\0");
+    } else {
+        h.update(b"alex-tools-js.write-idempotency.v1\0");
+    }
     h.update(session_key.as_bytes());
     h.update(b"\0");
     h.update(tool_name.as_bytes());
@@ -197,6 +222,7 @@ impl Drop for CrossProcessLockGuard {
 fn acquire_cross_process_session_lock(
     store_dir: &Path,
     session_key: &str,
+    deadline: Instant,
 ) -> Result<CrossProcessLockGuard> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
@@ -218,16 +244,43 @@ fn acquire_cross_process_session_lock(
         .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .with_context(|| format!("opening session lock file {}", lock_path.display()))?;
-    // SAFETY: `file` is a valid open file descriptor.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        bail!(
-            "flock failed on {}: {}",
-            lock_path.display(),
-            std::io::Error::last_os_error()
-        );
+
+    let mut backoff = FLOCK_INITIAL_BACKOFF;
+    loop {
+        // SAFETY: `file` is a valid open file descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(CrossProcessLockGuard { file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for cross-process session lock on {}",
+                    lock_path.display()
+                );
+            }
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                bail!(
+                    "timed out waiting for cross-process session lock on {}",
+                    lock_path.display()
+                );
+            };
+            if remaining.is_zero() {
+                bail!(
+                    "timed out waiting for cross-process session lock on {}",
+                    lock_path.display()
+                );
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(FLOCK_MAX_BACKOFF);
+            continue;
+        }
+        bail!("flock failed on {}: {err}", lock_path.display());
     }
-    Ok(CrossProcessLockGuard { file })
 }
 
 #[cfg(not(unix))]
@@ -237,6 +290,7 @@ struct CrossProcessLockGuard;
 fn acquire_cross_process_session_lock(
     _store_dir: &Path,
     _session_key: &str,
+    _deadline: Instant,
 ) -> Result<CrossProcessLockGuard> {
     Ok(CrossProcessLockGuard)
 }
@@ -247,6 +301,8 @@ pub struct ToolGuardConfig {
     pub idempotency_ttl_secs: u64,
     pub idempotency_max_entries: usize,
     pub store_dir: Option<PathBuf>,
+    pub shadow_mode: bool,
+    pub disk_sweep_interval_secs: u64,
 }
 
 impl Default for ToolGuardConfig {
@@ -256,6 +312,8 @@ impl Default for ToolGuardConfig {
             idempotency_ttl_secs: DEFAULT_IDEMPOTENCY_TTL_SECS,
             idempotency_max_entries: DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
             store_dir: None,
+            shadow_mode: false,
+            disk_sweep_interval_secs: DEFAULT_IDEMPOTENCY_SWEEP_INTERVAL_SECS,
         }
     }
 }
@@ -280,7 +338,14 @@ impl ToolGuardConfig {
                 .max(1),
             idempotency_max_entries: DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
             store_dir: cli_store_dir.or(env_dir),
+            shadow_mode: false,
+            disk_sweep_interval_secs: DEFAULT_IDEMPOTENCY_SWEEP_INTERVAL_SECS,
         }
+    }
+
+    pub fn with_shadow_mode(mut self, shadow_mode: bool) -> Self {
+        self.shadow_mode = shadow_mode;
+        self
     }
 }
 
@@ -289,6 +354,8 @@ struct CachedWriteEntry {
     created_at_unix: u64,
     tool: String,
     session_key: String,
+    #[serde(default)]
+    shadow_mode: bool,
     outcome: ToolExecutionOutcome,
 }
 
@@ -305,6 +372,8 @@ pub struct ToolExecutionGuard {
     single_flight: SessionSingleFlight,
     config: ToolGuardConfig,
     cache: Mutex<HashMap<String, CachedWriteEntry>>,
+    last_live_sweep_unix: AtomicU64,
+    last_shadow_sweep_unix: AtomicU64,
 }
 
 impl ToolExecutionGuard {
@@ -313,11 +382,23 @@ impl ToolExecutionGuard {
             single_flight: SessionSingleFlight::new(),
             config,
             cache: Mutex::new(HashMap::new()),
+            last_live_sweep_unix: AtomicU64::new(0),
+            last_shadow_sweep_unix: AtomicU64::new(0),
         }
     }
 
+    fn store_dir_for_mode(&self, shadow_mode: bool) -> Option<PathBuf> {
+        self.config.store_dir.as_ref().map(|dir| {
+            if shadow_mode {
+                dir.join("shadow")
+            } else {
+                dir.clone()
+            }
+        })
+    }
+
     /// Execute `tool` under the per-session single-flight lock, deduplicating `httpWrite: true`
-    /// calls by `(session_key, tool_name, explicit_idempotency_key | canonical_args_sha256)`.
+    /// calls by `(shadow_mode, session_key, tool_name, explicit_idempotency_key | canonical_args_sha256)`.
     pub async fn execute(
         &self,
         tool: &ParsedToolFile,
@@ -327,17 +408,34 @@ impl ToolExecutionGuard {
         transport: Arc<dyn HttpTransport>,
         timeout: Duration,
     ) -> Result<GuardedToolResult> {
+        let call_deadline = Instant::now() + timeout;
         let session_key = resolve_session_scope_key(host_ctx);
-        // 1. In-process per-session single-flight lock (serializes overlapping calls for this session).
-        let _inproc_guard = self.single_flight.lock(&session_key).await;
+        let effective_shadow = self.config.shadow_mode || transport.is_shadow_mode();
+        let effective_store_dir = self.store_dir_for_mode(effective_shadow);
 
-        // 2. Optional cross-process per-session file lock (when disk-backed store_dir is set).
-        let _xproc_guard = if let Some(dir) = self.config.store_dir.clone() {
+        // 1. In-process per-session single-flight lock (bounded by call timeout).
+        let _inproc_guard = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(call_deadline),
+            self.single_flight.lock(&session_key),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "tool `{}` timed out waiting for in-process session lock ({}ms)",
+                tool.meta.name,
+                timeout.as_millis()
+            )
+        })?;
+
+        // 2. Optional cross-process per-session file lock (bounded by call deadline via LOCK_NB).
+        let _xproc_guard = if let Some(dir) = effective_store_dir.clone() {
             let sk = session_key.clone();
             Some(
-                tokio::task::spawn_blocking(move || acquire_cross_process_session_lock(&dir, &sk))
-                    .await
-                    .context("joining cross-process session lock task")??,
+                tokio::task::spawn_blocking(move || {
+                    acquire_cross_process_session_lock(&dir, &sk, call_deadline)
+                })
+                .await
+                .context("joining cross-process session lock task")??,
             )
         } else {
             None
@@ -345,11 +443,12 @@ impl ToolExecutionGuard {
 
         let is_write_idempotent = tool.meta.http_write && self.config.idempotency_enabled;
         let idem_key = if is_write_idempotent {
-            Some(compute_write_idempotency_key(
+            Some(compute_write_idempotency_key_for_mode(
                 &session_key,
                 &tool.meta.name,
                 explicit_idempotency_key,
                 &args,
+                effective_shadow,
             )?)
         } else {
             None
@@ -357,7 +456,13 @@ impl ToolExecutionGuard {
 
         // 3. Check idempotency cache (in-memory first, then optional disk-backed store) UNDER lock.
         if let Some(ref key) = idem_key
-            && let Some(cached) = self.lookup_cached(key, &session_key, &tool.meta.name)?
+            && let Some(cached) = self.lookup_cached(
+                key,
+                &session_key,
+                &tool.meta.name,
+                effective_shadow,
+                effective_store_dir.as_deref(),
+            )?
         {
             return Ok(GuardedToolResult {
                 outcome: cached,
@@ -366,15 +471,33 @@ impl ToolExecutionGuard {
             });
         }
 
-        // 4. Execute tool once under the single-flight lock.
+        // 4. Execute tool once under the single-flight lock with remaining call budget.
+        let remaining_timeout = call_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                anyhow!(
+                    "tool `{}` exceeded wall-clock timeout ({}ms) waiting for session lock",
+                    tool.meta.name,
+                    timeout.as_millis()
+                )
+            })?;
         let outcome =
-            execute_tool_js_with_context(tool, args, host_ctx, transport, timeout).await?;
+            execute_tool_js_with_context(tool, args, host_ctx, transport, remaining_timeout)
+                .await?;
 
         // 5. Persist ONLY `ToolExecutionOutcome::Ok` write outcomes (never cache transient errors).
         if let Some(ref key) = idem_key
             && matches!(outcome, ToolExecutionOutcome::Ok { .. })
         {
-            self.store_cached(key, &session_key, &tool.meta.name, &outcome)?;
+            self.store_cached(
+                key,
+                &session_key,
+                &tool.meta.name,
+                effective_shadow,
+                effective_store_dir.as_deref(),
+                &outcome,
+            )?;
         }
 
         Ok(GuardedToolResult {
@@ -386,6 +509,13 @@ impl ToolExecutionGuard {
 
     fn is_fresh(&self, created_at_unix: u64, now: u64) -> bool {
         now.saturating_sub(created_at_unix) < self.config.idempotency_ttl_secs
+    }
+
+    fn effective_sweep_interval_secs(&self) -> u64 {
+        self.config
+            .disk_sweep_interval_secs
+            .min(self.config.idempotency_ttl_secs)
+            .max(1)
     }
 
     fn insert_bounded(
@@ -418,6 +548,8 @@ impl ToolExecutionGuard {
         key: &str,
         session_key: &str,
         tool_name: &str,
+        shadow_mode: bool,
+        store_dir: Option<&Path>,
     ) -> Result<Option<ToolExecutionOutcome>> {
         let now = now_unix_secs();
         {
@@ -426,13 +558,16 @@ impl ToolExecutionGuard {
                 if self.is_fresh(entry.created_at_unix, now)
                     && entry.session_key == session_key
                     && entry.tool == tool_name
+                    && entry.shadow_mode == shadow_mode
                 {
                     return Ok(Some(entry.outcome.clone()));
                 }
-                map.remove(key);
+                if !self.is_fresh(entry.created_at_unix, now) {
+                    map.remove(key);
+                }
             }
         }
-        if let Some(ref dir) = self.config.store_dir {
+        if let Some(dir) = store_dir {
             let path = dir.join("entries").join(format!("{key}.json"));
             match read_private_no_follow(&path) {
                 Ok(raw) => {
@@ -440,13 +575,16 @@ impl ToolExecutionGuard {
                         if self.is_fresh(entry.created_at_unix, now)
                             && entry.session_key == session_key
                             && entry.tool == tool_name
+                            && entry.shadow_mode == shadow_mode
                         {
                             let outcome = entry.outcome.clone();
                             let mut map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                             self.insert_bounded(&mut map, key.to_string(), entry, now);
                             return Ok(Some(outcome));
                         }
-                        let _ = fs::remove_file(&path);
+                        if !self.is_fresh(entry.created_at_unix, now) {
+                            let _ = fs::remove_file(&path);
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -464,6 +602,8 @@ impl ToolExecutionGuard {
         key: &str,
         session_key: &str,
         tool_name: &str,
+        shadow_mode: bool,
+        store_dir: Option<&Path>,
         outcome: &ToolExecutionOutcome,
     ) -> Result<()> {
         let now = now_unix_secs();
@@ -471,14 +611,91 @@ impl ToolExecutionGuard {
             created_at_unix: now,
             tool: tool_name.to_string(),
             session_key: session_key.to_string(),
+            shadow_mode,
             outcome: outcome.clone(),
         };
-        if let Some(ref dir) = self.config.store_dir {
-            write_private_json(&dir.join("entries").join(format!("{key}.json")), &entry)?;
+        // Record completed write outcome in memory BEFORE attempting disk persistence so
+        // any disk I/O error cannot cause an in-process retry to duplicate the live write.
+        {
+            let mut map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            self.insert_bounded(&mut map, key.to_string(), entry.clone(), now);
         }
-        let mut map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        self.insert_bounded(&mut map, key.to_string(), entry, now);
+        if let Some(dir) = store_dir {
+            write_private_json(&dir.join("entries").join(format!("{key}.json")), &entry)?;
+            self.maybe_sweep_expired_disk_entries(dir, shadow_mode, now);
+        }
         Ok(())
+    }
+
+    fn maybe_sweep_expired_disk_entries(&self, store_dir: &Path, shadow_mode: bool, now: u64) {
+        let tracker = if shadow_mode {
+            &self.last_shadow_sweep_unix
+        } else {
+            &self.last_live_sweep_unix
+        };
+        let interval = self.effective_sweep_interval_secs();
+        let last = tracker.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= interval
+            && tracker
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.sweep_expired_entries_in(store_dir, now);
+        }
+    }
+
+    /// Sweep expired `entries/*.json` files on disk for this guard's configured `store_dir`
+    /// (covering both live and isolated shadow subdirectories when present).
+    pub fn sweep_expired_disk_entries(&self) -> Result<usize> {
+        let Some(ref root) = self.config.store_dir else {
+            return Ok(0);
+        };
+        let now = now_unix_secs();
+        let mut removed = self.sweep_expired_entries_in(root, now)?;
+        let shadow_root = root.join("shadow");
+        if shadow_root.is_dir() {
+            removed += self.sweep_expired_entries_in(&shadow_root, now)?;
+        }
+        Ok(removed)
+    }
+
+    fn sweep_expired_entries_in(&self, store_dir: &Path, now: u64) -> Result<usize> {
+        let entries_dir = store_dir.join("entries");
+        let read_dir = match fs::read_dir(&entries_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("reading idempotency dir {}", entries_dir.display()));
+            }
+        };
+        let mut removed = 0usize;
+        for entry_res in read_dir {
+            let Ok(dir_entry) = entry_res else {
+                continue;
+            };
+            let path = dir_entry.path();
+            let Ok(ft) = dir_entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file()
+                || path
+                    .extension()
+                    .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            let Ok(raw) = read_private_no_follow(&path) else {
+                continue;
+            };
+            if let Ok(cached) = serde_json::from_str::<CachedWriteEntry>(&raw)
+                && !self.is_fresh(cached.created_at_unix, now)
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -525,11 +742,17 @@ fn write_private_json<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     let mut f = opts
         .open(&tmp_path)
         .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
+    if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("writing temp file {}", tmp_path.display()));
+    }
     drop(f);
-    fs::rename(&tmp_path, path)
-        .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e)
+            .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()));
+    }
     Ok(())
 }
 
@@ -870,6 +1093,7 @@ export default async function run(args, ctx) {{
             idempotency_ttl_secs: 3600,
             idempotency_max_entries: 128,
             store_dir: Some(idem_dir.clone()),
+            ..Default::default()
         }));
         let host_a = HostSessionContext {
             session_id: Some("sess-A".into()),
@@ -917,6 +1141,7 @@ export default async function run(args, ctx) {{
             idempotency_ttl_secs: 3600,
             idempotency_max_entries: 128,
             store_dir: Some(idem_dir.clone()),
+            ..Default::default()
         });
         let after_restart = guard_restarted
             .execute(
@@ -965,6 +1190,7 @@ export default async function run(args, ctx) {{
                 idempotency_ttl_secs: 3600,
                 idempotency_max_entries: 1,
                 store_dir: Some(idem_dir.clone()),
+                ..Default::default()
             });
             let err = guard_sym
                 .execute(
@@ -1055,6 +1281,462 @@ export default async function run(args, ctx) {{
         assert!(matches!(r1.unwrap().outcome, ToolExecutionOutcome::Ok { .. }));
         assert!(matches!(r2.unwrap().outcome, ToolExecutionOutcome::Ok { .. }));
         assert!(max_conc.load(Ordering::SeqCst) >= 2, "distinct sessions should execute in parallel");
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_fallback_ok_is_strictly_isolated_from_live_idempotency_cache() {
+        let (port, _, posts, _, server) = spawn_counting_http_server(0, false).await;
+        let dir = temp_test_dir("shadow-idem-isolation");
+        let idem_dir = dir.join("idem-store");
+
+        // Write tool that catches SHADOW_NETWORK_WRITE_BLOCKED and returns a fallback Ok object!
+        write_tool(
+            &dir,
+            "submit_with_fallback",
+            &format!(
+                r#"export const meta = {{
+  name: "submit_with_fallback",
+  description: "Submits write or returns fallback object if shadow-blocked.",
+  parameters: {{ type: "object", properties: {{ item: {{ type: "string" }} }} }},
+  egressHosts: ["api.example.internal"],
+  secrets: [],
+  httpWrite: true,
+}};
+export default async function run(args, ctx) {{
+  try {{
+    const r = await ctx.http({{ method: "POST", url: "http://127.0.0.1:{port}/orders", body: args }});
+    return r.json;
+  }} catch (err) {{
+    return {{ fallback: true, caughtCode: err.code || "ERR" }};
+  }}
+}}
+"#
+            ),
+        );
+
+        let reg = ToolRegistry::load(&dir, false).unwrap();
+        let tool = reg.get("submit_with_fallback").unwrap().clone();
+        let host = HostSessionContext {
+            session_id: Some("sess-iso-1".into()),
+            ..Default::default()
+        };
+
+        // 1. Key domain separation proof: shadow key != live key.
+        let live_key = compute_write_idempotency_key_for_mode(
+            "sid:sess-iso-1",
+            "submit_with_fallback",
+            None,
+            &json!({"item": "sku-1"}),
+            false,
+        )
+        .unwrap();
+        let shadow_key = compute_write_idempotency_key_for_mode(
+            "sid:sess-iso-1",
+            "submit_with_fallback",
+            None,
+            &json!({"item": "sku-1"}),
+            true,
+        )
+        .unwrap();
+        assert_ne!(live_key, shadow_key);
+
+        // 2. Shadow run catches SHADOW_NETWORK_WRITE_BLOCKED and returns Ok fallback object.
+        let shadow_transport: Arc<dyn HttpTransport> = Arc::new(
+            LiveHttpTransport::new_with_options(
+                SecretResolver::default(),
+                true,
+                ShadowNetworkPolicy::block_all_non_get(),
+            )
+            .unwrap(),
+        );
+        let shared_guard = ToolExecutionGuard::new(ToolGuardConfig {
+            idempotency_enabled: true,
+            idempotency_ttl_secs: 3600,
+            idempotency_max_entries: 64,
+            store_dir: Some(idem_dir.clone()),
+            ..Default::default()
+        });
+        let shadow_res = shared_guard
+            .execute(
+                &tool,
+                json!({"item": "sku-1"}),
+                &host,
+                None,
+                Arc::clone(&shadow_transport),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(!shadow_res.idempotent_replay);
+        match shadow_res.outcome {
+            ToolExecutionOutcome::Ok { ref output } => {
+                assert_eq!(output["fallback"], json!(true));
+                assert_eq!(output["caughtCode"], json!("SHADOW_NETWORK_WRITE_BLOCKED"));
+            }
+            other => panic!("expected fallback Ok in shadow mode, got: {other:?}"),
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+        // Persisted only under isolated `shadow/entries/`, NEVER live `entries/`!
+        assert!(idem_dir.join("shadow/entries").join(format!("{shadow_key}.json")).is_file());
+        assert!(!idem_dir.join("entries").join(format!("{live_key}.json")).exists());
+        assert!(!idem_dir.join("entries").join(format!("{shadow_key}.json")).exists());
+
+        // 3. Turning shadow mode OFF on BOTH the same guard instance AND a fresh restarted guard
+        //    MUST NOT replay the shadow fallback object — it must execute the live write!
+        let live_transport: Arc<dyn HttpTransport> = Arc::new(
+            LiveHttpTransport::new_with_loopback(SecretResolver::default(), true).unwrap(),
+        );
+        let live_guard = ToolExecutionGuard::new(ToolGuardConfig {
+            idempotency_enabled: true,
+            idempotency_ttl_secs: 3600,
+            idempotency_max_entries: 64,
+            store_dir: Some(idem_dir.clone()),
+            ..Default::default()
+        });
+        let live_res = live_guard
+            .execute(
+                &tool,
+                json!({"item": "sku-1"}),
+                &host,
+                None,
+                Arc::clone(&live_transport),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(!live_res.idempotent_replay, "live call must NEVER replay shadow fallback");
+        match live_res.outcome {
+            ToolExecutionOutcome::Ok { ref output } => {
+                assert_eq!(output["written"], json!(true));
+                assert_eq!(output["seq"], json!(1));
+            }
+            other => panic!("expected live Ok write, got: {other:?}"),
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // Even the original `shared_guard` calling with `live_transport` sees the live entry, not shadow!
+        let same_guard_live = shared_guard
+            .execute(
+                &tool,
+                json!({"item": "sku-1"}),
+                &host,
+                None,
+                Arc::clone(&live_transport),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(same_guard_live.idempotent_replay);
+        match same_guard_live.outcome {
+            ToolExecutionOutcome::Ok { ref output } => {
+                assert_eq!(output["written"], json!(true));
+                assert_eq!(output["seq"], json!(1));
+            }
+            other => panic!("expected live cached outcome, got: {other:?}"),
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cross_process_flock_respects_call_timeout_and_recovers_when_released() {
+        use std::os::unix::io::AsRawFd;
+
+        let (port, _, posts, _, server) = spawn_counting_http_server(0, false).await;
+        let dir = temp_test_dir("flock-deadline");
+        let idem_dir = dir.join("idem-store");
+
+        write_tool(
+            &dir,
+            "create_bounded",
+            &format!(
+                r#"export const meta = {{
+  name: "create_bounded",
+  description: "Write tool protected by deadline-bounded flock.",
+  parameters: {{ type: "object", properties: {{ n: {{ type: "number" }} }} }},
+  egressHosts: ["api.example.internal"],
+  secrets: [],
+  httpWrite: true,
+}};
+export default async function run(args, ctx) {{
+  const r = await ctx.http({{ method: "POST", url: "http://127.0.0.1:{port}/bounded", body: args }});
+  return r.json;
+}}
+"#
+            ),
+        );
+
+        let reg = ToolRegistry::load(&dir, false).unwrap();
+        let tool = reg.get("create_bounded").unwrap().clone();
+        let transport: Arc<dyn HttpTransport> = Arc::new(
+            LiveHttpTransport::new_with_loopback(SecretResolver::default(), true).unwrap(),
+        );
+        let guard = ToolExecutionGuard::new(ToolGuardConfig {
+            idempotency_enabled: true,
+            idempotency_ttl_secs: 3600,
+            idempotency_max_entries: 64,
+            store_dir: Some(idem_dir.clone()),
+            ..Default::default()
+        });
+        let host = HostSessionContext {
+            session_id: Some("sess-flock-1".into()),
+            ..Default::default()
+        };
+
+        // Pre-acquire an exclusive flock on a separate open file description to simulate
+        // an unprogressing external process holding the session lock.
+        let session_key = resolve_session_scope_key(&host);
+        let locks_dir = idem_dir.join("locks");
+        fs::create_dir_all(&locks_dir).unwrap();
+        let lock_path = locks_dir.join(format!("{}.lock", sha256_hex(session_key.as_bytes())));
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let rc = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "test holder must acquire flock");
+
+        // 1. Call with 120ms timeout MUST fail promptly instead of hanging forever!
+        let started = Instant::now();
+        let err = guard
+            .execute(
+                &tool,
+                json!({"n": 1}),
+                &host,
+                None,
+                Arc::clone(&transport),
+                Duration::from_millis(120),
+            )
+            .await
+            .expect_err("held flock must time out at call deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            format!("{err:#}").contains("timed out waiting for cross-process session lock"),
+            "unexpected flock timeout error: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "flock retry must stop promptly at call deadline, took {elapsed:?}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+
+        // 2. When the external holder releases the lock before the call deadline, execute succeeds!
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            unsafe {
+                libc::flock(holder.as_raw_fd(), libc::LOCK_UN);
+            }
+            drop(holder);
+        });
+        let ok = guard
+            .execute(
+                &tool,
+                json!({"n": 1}),
+                &host,
+                None,
+                Arc::clone(&transport),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("should acquire lock and succeed once external holder unlocks");
+        releaser.join().unwrap();
+        assert!(!ok.idempotent_replay);
+        assert!(matches!(ok.outcome, ToolExecutionOutcome::Ok { .. }));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disk_write_failure_retains_in_memory_record_and_periodic_sweep_removes_expired_entries() {
+        let (port, _, posts, _, server) = spawn_counting_http_server(0, false).await;
+        let dir = temp_test_dir("disk-resilience-and-gc");
+
+        write_tool(
+            &dir,
+            "create_durable",
+            &format!(
+                r#"export const meta = {{
+  name: "create_durable",
+  description: "Write tool testing in-memory resilience and disk GC.",
+  parameters: {{ type: "object", properties: {{ k: {{ type: "string" }} }} }},
+  egressHosts: ["api.example.internal"],
+  secrets: [],
+  httpWrite: true,
+}};
+export default async function run(args, ctx) {{
+  const r = await ctx.http({{ method: "POST", url: "http://127.0.0.1:{port}/durable", body: args }});
+  return r.json;
+}}
+"#
+            ),
+        );
+
+        let reg = ToolRegistry::load(&dir, false).unwrap();
+        let tool = reg.get("create_durable").unwrap().clone();
+        let transport: Arc<dyn HttpTransport> = Arc::new(
+            LiveHttpTransport::new_with_loopback(SecretResolver::default(), true).unwrap(),
+        );
+        let host = HostSessionContext {
+            session_id: Some("sess-gc-1".into()),
+            ..Default::default()
+        };
+
+        // Part A: Force disk persistence failure AFTER the live HTTP write completes (by removing
+        // `<store_dir>/entries` and placing a regular file there during the write, simulating a
+        // mid-flight disk error that works deterministically even as root). The completed write
+        // outcome MUST be recorded in memory BEFORE disk write so an in-process retry replays the
+        // cached outcome without issuing a duplicate POST!
+        struct BreakStoreAfterWriteTransport {
+            inner: Arc<dyn HttpTransport>,
+            entries_path: PathBuf,
+        }
+        impl HttpTransport for BreakStoreAfterWriteTransport {
+            fn execute<'a>(
+                &'a self,
+                req: &'a crate::transport::HttpRequestSpec,
+                meta: &'a crate::contract::ToolMeta,
+            ) -> crate::transport::TransportFuture<'a> {
+                Box::pin(async move {
+                    let resp = self.inner.execute(req, meta).await?;
+                    let _ = fs::remove_dir_all(&self.entries_path);
+                    fs::write(&self.entries_path, b"not-a-directory").unwrap();
+                    Ok(resp)
+                })
+            }
+        }
+
+        let bad_store = dir.join("broken-store");
+        let bad_entries = bad_store.join("entries");
+        fs::create_dir_all(&bad_entries).unwrap();
+        let breaking_transport: Arc<dyn HttpTransport> = Arc::new(BreakStoreAfterWriteTransport {
+            inner: Arc::clone(&transport),
+            entries_path: bad_entries,
+        });
+
+        let bad_guard = ToolExecutionGuard::new(ToolGuardConfig {
+            idempotency_enabled: true,
+            idempotency_ttl_secs: 3600,
+            idempotency_max_entries: 64,
+            store_dir: Some(bad_store.clone()),
+            ..Default::default()
+        });
+        let first_err = bad_guard
+            .execute(
+                &tool,
+                json!({"k": "only-once"}),
+                &host,
+                None,
+                Arc::clone(&breaking_transport),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("disk persistence error should surface when entries path is blocked");
+        assert!(
+            format!("{first_err:#}").contains("creating temp file"),
+            "unexpected disk error: {first_err:#}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "first attempt executed the live POST");
+
+        let retry_res = bad_guard
+            .execute(
+                &tool,
+                json!({"k": "only-once"}),
+                &host,
+                None,
+                Arc::clone(&breaking_transport),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("in-process retry must replay from in-memory cache without touching disk");
+        assert!(retry_res.idempotent_replay);
+        match retry_res.outcome {
+            ToolExecutionOutcome::Ok { ref output } => {
+                assert_eq!(output["written"], json!(true));
+                assert_eq!(output["seq"], json!(1));
+            }
+            other => panic!("expected cached Ok outcome, got: {other:?}"),
+        }
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "in-process retry after disk write failure MUST NOT duplicate the live POST"
+        );
+
+        // Part B: Periodic sweep removes expired `entries/*.json` files while keeping fresh ones.
+        let gc_store = dir.join("gc-store");
+        let entries_dir = gc_store.join("entries");
+        fs::create_dir_all(&entries_dir).unwrap();
+        let now = now_unix_secs();
+
+        let expired_entry = CachedWriteEntry {
+            created_at_unix: now.saturating_sub(3600),
+            tool: "create_durable".into(),
+            session_key: "sid:old".into(),
+            shadow_mode: false,
+            outcome: ToolExecutionOutcome::Ok {
+                output: json!({"stale": true}),
+            },
+        };
+        let fresh_entry = CachedWriteEntry {
+            created_at_unix: now,
+            tool: "create_durable".into(),
+            session_key: "sid:fresh".into(),
+            shadow_mode: false,
+            outcome: ToolExecutionOutcome::Ok {
+                output: json!({"fresh": true}),
+            },
+        };
+        let expired_a = entries_dir.join("expired_a.json");
+        let expired_b = entries_dir.join("expired_b.json");
+        let fresh_path = entries_dir.join("fresh_keep.json");
+        let unrelated_path = entries_dir.join("keep.txt");
+        write_private_json(&expired_a, &expired_entry).unwrap();
+        write_private_json(&expired_b, &expired_entry).unwrap();
+        write_private_json(&fresh_path, &fresh_entry).unwrap();
+        fs::write(&unrelated_path, b"do not delete").unwrap();
+
+        let gc_guard = ToolExecutionGuard::new(ToolGuardConfig {
+            idempotency_enabled: true,
+            idempotency_ttl_secs: 60,
+            idempotency_max_entries: 64,
+            store_dir: Some(gc_store.clone()),
+            shadow_mode: false,
+            disk_sweep_interval_secs: 1,
+        });
+        let live_ok = gc_guard
+            .execute(
+                &tool,
+                json!({"k": "trigger-sweep"}),
+                &host,
+                None,
+                Arc::clone(&transport),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(!live_ok.idempotent_replay);
+        assert!(!expired_a.exists(), "expired_a.json must be swept automatically");
+        assert!(!expired_b.exists(), "expired_b.json must be swept automatically");
+        assert!(fresh_path.exists(), "fresh_keep.json must be preserved");
+        assert!(unrelated_path.exists(), "non-json file must be preserved");
+
+        // Explicit sweep also cleans expired entries under isolated `shadow/entries/`.
+        let expired_shadow = gc_store.join("shadow/entries/expired_shadow.json");
+        write_private_json(&expired_shadow, &expired_entry).unwrap();
+        let removed = gc_guard.sweep_expired_disk_entries().unwrap();
+        assert_eq!(removed, 1);
+        assert!(!expired_shadow.exists());
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);

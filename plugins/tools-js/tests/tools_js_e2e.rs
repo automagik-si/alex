@@ -1739,3 +1739,258 @@ export default async function run(args, ctx) {
     let _ = s2.wait().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn fixture_example_disables_idempotency_persistence_shadow_isolates_mcp_and_rejects_bad_hosts() {
+    let dir = unique_tmp("tools-js-hardening-e2e");
+    let idem_dir = dir.join("idem-store");
+    fs::create_dir_all(dir.join("tools")).unwrap();
+
+    // Write tool with an inline fixture example that emits a unique token per execution,
+    // and in live mode catches SHADOW_NETWORK_WRITE_BLOCKED into a fallback Ok object.
+    let tool_src = r#"
+export const meta = {
+  name: "fallback_writer",
+  description: "Write tool that returns fallback Ok if shadow-blocked.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["orderId"],
+    properties: { orderId: { type: "string" } }
+  },
+  egressHosts: ["api.example.com"],
+  secrets: ["UNSET_LIVE_SECRET"],
+  httpWrite: true,
+  allowPiiUnscrub: false
+};
+export const examples = [
+  {
+    name: "ok_fixture",
+    args: { orderId: "ord-fx-1" },
+    hostContext: { sessionId: "fx-sess-1" },
+    fixtures: [
+      {
+        method: "POST",
+        url: "https://api.example.com/v1/write",
+        status: 201,
+        json: { created: true }
+      }
+    ],
+    expect: { ok: true }
+  }
+];
+export default async function run(args, ctx) {
+  if (args.orderId === "ord-fx-1") {
+    const r = await ctx.http({
+      method: "POST",
+      url: "https://api.example.com/v1/write",
+      body: { orderId: args.orderId }
+    });
+    return {
+      created: r.json.created,
+      nonce: `${Math.random().toString(16).slice(2)}-${Date.now()}`
+    };
+  }
+  try {
+    const r = await ctx.http({
+      method: "POST",
+      url: "https://api.example.com/v1/write",
+      headers: { Authorization: `Bearer ${ctx.secret("UNSET_LIVE_SECRET")}` },
+      body: { orderId: args.orderId }
+    });
+    return { created: r.json.created };
+  } catch (err) {
+    if (err && err.code === "SHADOW_NETWORK_WRITE_BLOCKED") {
+      return { fallback: true, caught: err.code };
+    }
+    throw err;
+  }
+}
+"#;
+    fs::write(dir.join("tools/fallback_writer.js"), tool_src).unwrap();
+    let parsed =
+        alex_tools_js::contract::parse_tool_source("tools/fallback_writer.js", tool_src).unwrap();
+    let att_payload = alex_tools_js::contract::ToolAttestPayload::build(
+        "abcdefgh",
+        "svc-test",
+        "tools/fallback_writer.js",
+        &parsed.sha256_raw,
+        &parsed.meta,
+    )
+    .unwrap();
+    let att_rec = alex_tools_js::contract::ToolAttestationRecord {
+        args_digest: att_payload.args_digest(),
+        payload: att_payload,
+        passkey_receipt: Some("passkey-test-receipt".into()),
+    };
+    fs::create_dir_all(dir.join(".alex/attestations")).unwrap();
+    fs::write(
+        dir.join(".alex/attestations/fallback_writer.tool_attest.json"),
+        serde_json::to_string_pretty(&att_rec).unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alex-tools-js");
+
+    // 1. `--fixture-example` MUST disable write-idempotency persistence even when
+    //    both `--idempotency-dir` and `ALEX_TOOLS_JS_IDEMPOTENCY_DIR` are supplied.
+    let run_fixture = || async {
+        Command::new(bin)
+            .args([
+                "call",
+                "fallback_writer",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--fixture-example",
+                "ok_fixture",
+                "--args",
+                r#"{"orderId":"ord-fx-1"}"#,
+                "--idempotency-dir",
+                idem_dir.to_str().unwrap(),
+            ])
+            .env("ALEX_TOOLS_JS_IDEMPOTENCY_DIR", idem_dir.to_str().unwrap())
+            .output()
+            .await
+            .expect("run call --fixture-example")
+    };
+    let fx1 = run_fixture().await;
+    assert!(
+        fx1.status.success(),
+        "fixture call 1 failed: stderr={}",
+        String::from_utf8_lossy(&fx1.stderr)
+    );
+    let fx1_json: Value = serde_json::from_slice(&fx1.stdout).unwrap();
+    assert_eq!(fx1_json["status"], "ok");
+    assert!(fx1_json.get("idempotentReplay").is_none());
+
+    let fx2 = run_fixture().await;
+    assert!(fx2.status.success());
+    let fx2_json: Value = serde_json::from_slice(&fx2.stdout).unwrap();
+    assert_eq!(fx2_json["status"], "ok");
+    assert!(
+        fx2_json.get("idempotentReplay").is_none(),
+        "fixture call must never replay from idempotency cache"
+    );
+    assert_ne!(
+        fx1_json["output"]["nonce"], fx2_json["output"]["nonce"],
+        "fixture calls must execute fresh"
+    );
+    assert!(
+        !idem_dir.exists(),
+        "--fixture-example must never create or write to idempotency store dir"
+    );
+
+    // 2. Shadow-mode `serve-mcp` caching an Ok fallback (after catching SHADOW_NETWORK_WRITE_BLOCKED)
+    //    MUST NEVER replay after shadow mode is turned off on the same `--idempotency-dir`!
+    async fn rpc(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: Value,
+    ) -> Value {
+        let mut s = serde_json::to_string(&req).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let line = stdout.next_line().await.unwrap().expect("mcp response");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let mut shadow_srv = Command::new(bin)
+        .args([
+            "serve-mcp",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--shadow-mode",
+            "--idempotency-dir",
+            idem_dir.to_str().unwrap(),
+        ])
+        .env_remove("UNSET_LIVE_SECRET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn shadow serve-mcp");
+    let mut s_in = shadow_srv.stdin.take().unwrap();
+    let mut s_out = BufReader::new(shadow_srv.stdout.take().unwrap()).lines();
+
+    let shadow_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "tools_js_call",
+            "arguments": { "name": "fallback_writer", "args": { "orderId": "ord-live-99" } },
+            "_meta": { "session": { "sessionId": "iso-sess-1" } }
+        }
+    });
+    let shadow_resp = rpc(&mut s_in, &mut s_out, shadow_req.clone()).await;
+    assert_eq!(shadow_resp["result"]["isError"], json!(false));
+    let shadow_payload: Value =
+        serde_json::from_str(shadow_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(shadow_payload["status"], "ok");
+    assert_eq!(shadow_payload["output"]["fallback"], json!(true));
+    assert_eq!(
+        shadow_payload["output"]["caught"],
+        json!("SHADOW_NETWORK_WRITE_BLOCKED")
+    );
+    drop(s_in);
+    let _ = shadow_srv.wait().await;
+
+    // Now start LIVE `serve-mcp` (shadow mode OFF) pointing at the exact same `--idempotency-dir`.
+    let mut live_srv = Command::new(bin)
+        .args([
+            "serve-mcp",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--idempotency-dir",
+            idem_dir.to_str().unwrap(),
+        ])
+        .env_remove("ALEX_TOOLS_JS_SHADOW_MODE")
+        .env_remove("ALEX_TOOLS_JS_SHADOW_BLOCK_HOSTS")
+        .env_remove("ALEX_TOOLS_JS_SHADOW_BLOCK_PATHS")
+        .env_remove("UNSET_LIVE_SECRET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn live serve-mcp");
+    let mut l_in = live_srv.stdin.take().unwrap();
+    let mut l_out = BufReader::new(live_srv.stdout.take().unwrap()).lines();
+
+    let live_resp = rpc(&mut l_in, &mut l_out, shadow_req).await;
+    // Live execution must NOT replay the shadow fallback Ok object — it executes live and hits
+    // missing secret `UNSET_LIVE_SECRET` (HTTP_TRANSPORT_ERROR), proving isolation!
+    assert_eq!(live_resp["result"]["isError"], json!(true));
+    let live_payload: Value =
+        serde_json::from_str(live_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(live_payload["status"], "failed");
+    assert_eq!(live_payload["code"], "HTTP_TRANSPORT_ERROR");
+    assert!(live_payload.get("idempotentReplay").is_none());
+    drop(l_in);
+    let _ = live_srv.wait().await;
+
+    // 3. CLI rejects malformed `--shadow-block-hosts` rules such as `@` or empty labels fail-closed!
+    for bad_host in ["user@api.example.com", "api..example.com", "-bad.example.com"] {
+        let out = Command::new(bin)
+            .args([
+                "serve-mcp",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--shadow-block-hosts",
+                bad_host,
+            ])
+            .output()
+            .await
+            .expect("run serve-mcp with bad host");
+        assert!(
+            !out.status.success(),
+            "malformed --shadow-block-hosts `{bad_host}` must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid shadow host rule"),
+            "expected invalid shadow host rule for `{bad_host}`, got: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
