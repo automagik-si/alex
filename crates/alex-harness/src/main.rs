@@ -11,8 +11,8 @@ use alex_agentd::alex_llm::{
     resolve_api_key_with_source, validate_fast_mode_for_model,
 };
 use alex_agentd::auth::{
-    DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
-    env_base_url, load_config_api_base, load_credentials, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
+    DEFAULT_PORTAL_URL, DEVICE_KEY_SOURCE, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
+    env_base_url, load_config_api_base, load_credentials, load_credentials_with_path, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
     save_config_api_base,
     save_credentials, save_direct_api_key,
 };
@@ -26,7 +26,9 @@ use alex_harness::plugins::{
 };
 use alex_harness::roles::{RoleCliOverrides, RolePolicy, RolesFile};
 use alex_harness::session_log::default_sessions_root;
-use alex_harness::sign_in::{is_hosted_gateway, needs_sign_in, run_failure_message, same_origin};
+use alex_harness::sign_in::{
+    LOGIN_KEY_SOURCE, is_hosted_gateway, needs_sign_in, run_failure_message, same_endpoint, same_origin,
+};
 use alex_harness::tui_session::{
     AttachedTuiOptions, TuiSessionOptions, launch_attached_tui, launch_interactive_tui,
 };
@@ -684,11 +686,11 @@ fn parse_headless_args_at(raw: &[String], env_base: String) -> Result<HeadlessAr
     Ok(out)
 }
 
-/// Orchestrator config plus the label of where its key came from.
+/// Orchestrator config plus the label of where the key it sends came from, `None` without a key.
 /// Precedence: explicit CLI flags > --roles-file > env vars > built-in defaults.
 fn orchestrator_llm(parsed: &HeadlessArgs) -> Result<(AlexLlmConfig, Option<String>)> {
     let mut llm = AlexLlmConfig::new(parsed.ambient_base_url.as_str(), parsed.model.as_str(), parsed.thinking);
-    let (key, source) = resolve_api_key_with_source(None, parsed.api_key_env.as_deref()).unzip();
+    let (key, mut source) = resolve_api_key_with_source(None, parsed.api_key_env.as_deref()).unzip();
     llm.api_key = key;
     if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
         llm.max_tokens = mt;
@@ -703,7 +705,20 @@ fn orchestrator_llm(parsed: &HeadlessArgs) -> Result<(AlexLlmConfig, Option<Stri
     if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
         llm.context_window = cw;
     }
+    if llm.api_key.is_none() {
+        // The role policy dropped the key, because the endpoint is on another host.
+        source = None;
+    } else if source.as_deref().is_some_and(|s| came_with_login(s, &llm.base_url)) {
+        source = Some(LOGIN_KEY_SOURCE.to_string());
+    }
     Ok((llm, source))
+}
+
+/// True when device login saved both the key in the file `source` and the endpoint `base_url`.
+fn came_with_login(source: &str, base_url: &str) -> bool {
+    load_credentials_with_path(None)
+        .is_some_and(|(c, path)| path.display().to_string() == source && c.key_source == DEVICE_KEY_SOURCE)
+        && load_config_api_base(None).is_some_and(|saved| same_endpoint(&saved, base_url))
 }
 
 async fn run_login(raw: &[String]) -> Result<()> {

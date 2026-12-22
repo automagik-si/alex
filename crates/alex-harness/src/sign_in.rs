@@ -7,12 +7,19 @@ fn parse_base_url(raw: &str) -> Option<Url> {
     Url::parse(raw.trim().trim_end_matches('/')).ok()
 }
 
-/// True for the hosted gateway, whatever the host case, default port, trailing slash or padding.
-pub fn is_hosted_gateway(base_url: &str) -> bool {
-    match (parse_base_url(base_url), parse_base_url(DEFAULT_BASE_URL)) {
-        (Some(url), Some(hosted)) => url.origin() == hosted.origin() && url.path() == hosted.path(),
+/// `key_source` label for a token that `alex login` saved together with the endpoint in use.
+pub const LOGIN_KEY_SOURCE: &str = "alex-login";
+
+/// True for one endpoint, whatever the host case, default port, trailing slash or padding.
+pub fn same_endpoint(a: &str, b: &str) -> bool {
+    match (parse_base_url(a), parse_base_url(b)) {
+        (Some(a), Some(b)) => a.origin() == b.origin() && a.path() == b.path(),
         _ => false,
     }
+}
+
+pub fn is_hosted_gateway(base_url: &str) -> bool {
+    same_endpoint(base_url, DEFAULT_BASE_URL)
 }
 
 /// True when both base URLs send credentials to the same scheme, host and port.
@@ -29,7 +36,8 @@ pub fn needs_sign_in(llm: &AlexLlmConfig) -> bool {
 }
 
 /// Explain a failed run: the cause, plus the next step when the endpoint rejected the key.
-/// `key_source` is the label from `resolve_api_key_with_source`.
+/// `key_source` says where the key that was sent came from: a label from
+/// `resolve_api_key_with_source`, or `LOGIN_KEY_SOURCE`.
 pub fn run_failure_message(
     status: &str,
     final_answer: &str,
@@ -40,17 +48,6 @@ pub fn run_failure_message(
         return format!("alex run ended with non-completed status `{status}`");
     }
     let mut msg = final_answer.trim().to_string();
-    // Some gateways echo the rejected key in the error body. The marker uses square brackets because
-    // the TUI's markdown drops `<..>`. Shorter values are local placeholders such as `none`, and
-    // hiding those would garble the message.
-    if let Some(key) = llm
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| k.len() >= 8)
-    {
-        msg = msg.replace(key, "[key hidden]");
-    }
     if final_answer.contains("LLM fatal HTTP 401:") {
         msg.push_str("\n\n");
         msg.push_str(&rejected_key_hint(
@@ -74,7 +71,7 @@ fn rejected_key_hint(hosted: bool, key_source: Option<&str>) -> String {
             "The key in the mounted secret `{path}` was rejected. Update that secret, then try again."
         );
     }
-    if hosted {
+    if hosted || source == LOGIN_KEY_SOURCE {
         "Your Alex token was rejected. Run `alex login` to sign in again.".to_string()
     } else {
         "This endpoint needs its own key. Put the key in an environment variable and pass the \
@@ -157,9 +154,8 @@ mod tests {
             "{custom}"
         );
 
-        for msg in [saved, custom] {
-            assert!(!msg.contains("secret-k-123"), "key value printed: {msg}");
-        }
+        let tenant = hint("https://other.example/v1", LOGIN_KEY_SOURCE);
+        assert!(tenant.contains("`alex login`"), "{tenant}");
     }
 
     #[test]

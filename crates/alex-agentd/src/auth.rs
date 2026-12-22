@@ -135,6 +135,9 @@ pub fn credentials_path(base_dir: Option<&Path>) -> Option<PathBuf> {
     Some(dir.join("credentials.json"))
 }
 
+/// `AlexCredentials::key_source` of a token issued by device login.
+pub const DEVICE_KEY_SOURCE: &str = "llm_auth_gate_device";
+
 /// On-disk credential schema at `~/.alex/credentials.json` (mode `0600`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlexCredentials {
@@ -684,7 +687,7 @@ where
                 name: str_field(&p_payload, "name"),
                 picture: str_field(&p_payload, "picture"),
                 role: str_field(&p_payload, "role"),
-                key_source: "llm_auth_gate_device".to_string(),
+                key_source: DEVICE_KEY_SOURCE.to_string(),
                 issued_at: utc_rfc3339_now(),
             });
         }

@@ -51,6 +51,50 @@ fn read_request(stream: &mut TcpStream) -> String {
     }
 }
 
+fn sse(chunks: &[Value]) -> String {
+    let frames: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    format!("{frames}data: [DONE]\n\n")
+}
+
+/// The given tool calls, then an answer.
+fn orchestrator_turn(tools: &[(&str, Value)], tools_are_done: bool) -> Value {
+    if tools_are_done {
+        return json!([{"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}]);
+    }
+    let calls: Vec<Value> = tools
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            let function = json!({"name": name, "arguments": args.to_string()});
+            json!({"index": i, "id": format!("t{i}"), "type": "function", "function": function})
+        })
+        .collect();
+    json!([{"choices": [{"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}])
+}
+
+/// The header is all that the image tool needs.
+fn png() -> Vec<u8> {
+    let mut raw = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    raw.extend(1280u32.to_be_bytes());
+    raw.extend(720u32.to_be_bytes());
+    raw.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    raw
+}
+
+/// Files under `dir`, at any depth, that contain `needle`.
+fn files_with(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            found.extend(files_with(&p, needle));
+        } else if String::from_utf8_lossy(&std::fs::read(&p).unwrap()).contains(needle) {
+            found.push(p);
+        }
+    }
+    found
+}
+
 impl Fixture {
     /// `login_base` is the endpoint the device login hands out; `None` means this same server.
     fn new(name: &str, login_base: Option<&str>) -> Self {
@@ -59,7 +103,11 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("alex")).unwrap();
         // Run from a private directory, so plugin binaries built next to `alex` are not picked up.
-        std::fs::hard_link(env!("CARGO_BIN_EXE_alex"), home.join("bin")).unwrap();
+        let (exe, bin) = (env!("CARGO_BIN_EXE_alex"), home.join("bin"));
+        // A hard link cannot cross filesystems.
+        if std::fs::hard_link(exe, &bin).is_err() {
+            std::fs::copy(exe, &bin).unwrap();
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -81,21 +129,37 @@ impl Fixture {
                         json!({"status": "approved", "api_key": LOGIN_TOKEN, "base_url": login_base}),
                     )
                 } else {
-                    // Some gateways echo the rejected key back.
+                    // Some gateways echo the key back.
                     let auth = req
                         .lines()
                         .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
                         .unwrap_or("");
-                    (
-                        401,
-                        json!({"error": {"message": format!("invalid api key, received {auth}")}}),
-                    )
+                    let echo =
+                        json!({"error": {"message": format!("invalid api key, received {auth}")}});
+                    let done = req.contains("\"role\":\"tool\"");
+                    // `/delegate/` and `/look/` are healthy models that use tools, then answer.
+                    if line.contains("/delegate/") {
+                        let task = json!({"tasks": [{"id": "w1", "objective": "Say hello"}]});
+                        (200, orchestrator_turn(&[("task", task)], done))
+                    } else if line.contains("/look/") {
+                        let edit = json!({"path": "page.txt", "content": "new"});
+                        let look = json!({"path": "shot.png"});
+                        let tools = [("write", edit), ("view_image", look)];
+                        (200, orchestrator_turn(&tools, done))
+                    } else if line.contains("/broken/") {
+                        (500, echo)
+                    } else {
+                        (401, echo)
+                    }
                 };
                 seen.lock().unwrap().push(req);
-                let body = body.to_string();
+                let (kind, body) = match body {
+                    Value::Array(chunks) => ("text/event-stream", sse(&chunks)),
+                    other => ("application/json", other.to_string()),
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {code} X\r\nContent-Type: {kind}\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             }
@@ -484,4 +548,116 @@ fn login_names_an_environment_endpoint_on_another_host() {
     }
     assert!(notes(&[]).is_empty());
     assert!(notes(&[("ALEX_BASE_URL", "https://llm.automagik.si:443/v1/")]).is_empty());
+}
+
+/// The home holds stdout, stderr, the report and everything the run wrote under ALEX_HOME.
+#[test]
+fn a_key_echoed_by_an_endpoint_reaches_no_output_and_no_file() {
+    // The key goes to the endpoint itself, or to a role that a healthy orchestrator starts.
+    for (name, path, role) in [
+        ("echo-401", "", None),
+        ("echo-500", "/broken", None),
+        ("echo-worker", "/delegate", Some("worker")),
+        ("echo-verifier", "/look", Some("verifier")),
+    ] {
+        for machine in [&["--output-json", "report.json", "--events-jsonl"][..], &[]] {
+            let f = Fixture::new(name, None);
+            // The run's own logs must not change the workspace, or the screenshot counts as stale.
+            std::fs::create_dir(f.home.join("work")).unwrap();
+            std::fs::write(f.home.join("work/shot.png"), png()).unwrap();
+            let base = f.url.replace("/v1", &format!("{path}/v1"));
+            let mut roles = json!({
+                "routes": {
+                    "main": {"base_url": base, "api_key_env": "MAIN_KEY"},
+                    "role": {"base_url": f.url, "api_key_env": "ROLE_KEY"}
+                },
+                "orchestrator": {"route": "main", "model": "m"}
+            });
+            if let Some(role) = role {
+                roles[role] = json!({"route": "role", "model": "m"});
+            }
+            std::fs::write(f.home.join("roles.json"), roles.to_string()).unwrap();
+
+            let mut args = vec!["--roles-file", "roles.json", "--cwd", "work"];
+            if role == Some("verifier") {
+                args.extend(["--visual-qc", "--check-cmd", "true"]);
+            }
+            args.extend(machine);
+            args.push("hello");
+            f.run(
+                &args,
+                &[
+                    ("MAIN_KEY", "echoed/secret-main"),
+                    ("ROLE_KEY", "echoed/secret-role"),
+                    // The completion check of `--visual-qc` needs bash.
+                    ("PATH", "/usr/bin:/bin"),
+                ],
+            );
+            let key = role.map_or("echoed/secret-main", |_| "echoed/secret-role");
+            let rejected = |r: &String| !r.contains("/look/") && !r.contains("/delegate/");
+            let seen = f.seen();
+            assert!(
+                seen.iter().filter(|r| rejected(r)).any(|r| r.contains(key)),
+                "{name}: the key was never sent"
+            );
+            assert!(
+                !files_with(&f.home, "invalid api key, received").is_empty(),
+                "{name}: the error was recorded nowhere"
+            );
+            let leaks = files_with(&f.home, "echoed/secret");
+            assert!(
+                leaks.is_empty(),
+                "{name} {machine:?}: key found in {leaks:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rejection_names_only_the_key_that_was_sent() {
+    let f = Fixture::new("sent-key", None);
+    let env = [
+        ("OPENAI_API_KEY", "ambient-secret-key"),
+        ("ROUTE_KEY", "route-secret-key"),
+    ];
+    let run = |route: Value| {
+        let roles =
+            json!({"routes": {"mine": route}, "orchestrator": {"route": "mine", "model": "m"}});
+        std::fs::write(f.home.join("roles.json"), roles.to_string()).unwrap();
+        let err = f.run(&["--roles-file", "roles.json", "hello"], &env).stderr;
+        assert!(!f.seen().iter().any(|r| r.contains("ambient-secret-key")));
+        assert!(
+            err.contains("HTTP 401") && !err.contains("OPENAI_API_KEY"),
+            "{err}"
+        );
+        err
+    };
+    let none = run(json!({"base_url": f.url}));
+    assert!(none.contains("--api-key-env"), "{none}");
+    let own = run(json!({"base_url": f.url, "api_key_env": "ROUTE_KEY"}));
+    assert!(own.contains("`ROUTE_KEY`"), "{own}");
+}
+
+#[test]
+fn an_expired_sign_in_on_the_endpoint_login_saved_advises_a_new_login() {
+    let f = Fixture::new("tenant-expired", None);
+    assert!(f.run(&["login", "--no-browser"], &[]).ok);
+    let advice = |args: &[&str], env: &[(&str, &str)]| {
+        let out = f.run(args, env);
+        assert!(out.stderr.contains("HTTP 401"), "{}", out.stderr);
+        (out.stderr.contains("Run `alex login`"), out.stderr)
+    };
+    let (login, err) = advice(&["hello"], &[]);
+    assert!(login, "{err}");
+
+    let other = f.url.replace("/v1", "/other/v1");
+    let (login, err) = advice(&["--base-url", &other, "hello"], &[]);
+    assert!(!login && err.contains("--api-key-env"), "{err}");
+    let (login, err) = advice(&["hello"], &[("ALEX_API_KEY", "k")]);
+    assert!(!login && err.contains("`ALEX_API_KEY`"), "{err}");
+
+    // A key saved by hand did not come with this endpoint.
+    assert!(f.run(&["login", "--api-key", "by-hand"], &[]).ok);
+    let (login, err) = advice(&["hello"], &[]);
+    assert!(!login && err.contains("--api-key-env"), "{err}");
 }
