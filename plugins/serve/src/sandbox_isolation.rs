@@ -10,7 +10,7 @@
 //!   domain sockets stay under Linux's 108-byte `sun_path` limit.
 //! - Git workspaces are provisioned with **`git clone --shared`** (NEVER `git worktree`), so
 //!   compromised sandboxes cannot tamper with the host repo's `.git/hooks`, `refs/alex/good`,
-//!   or working tree. `refs/alex/keep/<short_8hex>` protects the borrowed objects from GC.
+//!   or working tree. `refs/alex/keep/<short_8hex>-<uuid>` protects the borrowed objects from GC.
 //! - Everything a sandbox can write is hostile. The host NEVER runs git with a sandbox gitdir:
 //!   results are imported by copying raw objects into a host-owned staging repository, checking
 //!   them there, and fetching a bundle into `refs/alex/tasks/<encoded_task_id>`.
@@ -45,6 +45,8 @@ pub const UNIX_SOCK_PATH_LIMIT: usize = 108;
 
 /// Each pack costs one `index-pack` process; git's own auto-gc keeps far fewer.
 const MAX_SANDBOX_PACKS: usize = 1024;
+
+const KEEP_REF_PREFIX: &str = "refs/alex/keep/";
 
 /// Longest encoded task id used verbatim in a ref; longer ids are hashed.
 const MAX_REF_COMPONENT: usize = 128;
@@ -171,6 +173,10 @@ pub struct SandboxMeta {
     pub source_repo: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_rev: Option<String>,
+    /// Ref in `source_repo` that protects the borrowed objects from GC. Its name is unique, since
+    /// other `$ALEX_DIR`s may pick the same `short_id` for the same source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_ref: Option<String>,
     pub created_at_ms: i64,
 }
 
@@ -302,8 +308,8 @@ impl SandboxManager {
             .map(|src| resolve_base(src, requested_rev))
             .transpose()?;
 
-        let short_id =
-            self.allocate_sandbox(task_id, pinned.as_ref().map(|(src, _)| src.as_path()))?;
+        let short_id = self.allocate_sandbox(task_id)?;
+        let keep_ref = format!("{KEEP_REF_PREFIX}{short_id}-{}", Uuid::new_v4().simple());
         let sandbox_dir = self.sandboxes_dir().join(&short_id);
         let work_dir = sandbox_dir.join("work");
         let tmp_dir = sandbox_dir.join("tmp");
@@ -315,6 +321,7 @@ impl SandboxManager {
             workspace: workspace.clone(),
             source_repo: pinned.as_ref().map(|(src, _)| src.clone()),
             base_rev: base_rev.clone(),
+            keep_ref: pinned.is_some().then(|| keep_ref.clone()),
             created_at_ms: utc_ms() as i64,
         };
         let populate = || -> Result<()> {
@@ -329,7 +336,7 @@ impl SandboxManager {
                     run_git(host_git(Some(src)).args([
                         "update-ref",
                         "--no-deref",
-                        &keep_ref(&short_id),
+                        &keep_ref,
                         base,
                         &zero,
                     ]))?;
@@ -610,16 +617,7 @@ impl SandboxManager {
             let short_id = entry.file_name().to_string_lossy().to_string();
             let should_preserve = match self.read_meta(&short_id).ok().flatten() {
                 Some(m) => task_is_active(db, &m.task_id)?,
-                // Older layouts kept metadata where the sandbox could forge it. The directory
-                // name is a hash of the task id, so match it against the database instead.
-                None => {
-                    let mut active = false;
-                    for task in db.list_tasks(None)? {
-                        active |= short_id_candidate(&task.id, 0) == short_id
-                            && task_is_active(db, &task.id)?;
-                    }
-                    active
-                }
+                None => unrecorded_sandbox_may_be_active(db, &short_id)?,
             };
 
             if should_preserve {
@@ -645,17 +643,11 @@ impl SandboxManager {
     }
 
     /// Claim an unused short id by creating its directory.
-    fn allocate_sandbox(&self, task_id: &str, source: Option<&Path>) -> Result<String> {
+    fn allocate_sandbox(&self, task_id: &str) -> Result<String> {
         let base_dir = self.sandboxes_dir();
         for attempt in 0u32..16 {
             let candidate = short_id_candidate(task_id, attempt);
             if fs::symlink_metadata(self.meta_path(&candidate)).is_ok() {
-                continue;
-            }
-            // Another `$ALEX_DIR` sharing this source repo may own the keep ref.
-            if let Some(source) = source
-                && resolve_ref(source, &keep_ref(&candidate))?.is_some()
-            {
                 continue;
             }
             match fs::create_dir(base_dir.join(&candidate)) {
@@ -706,7 +698,11 @@ impl SandboxManager {
             (None, None) => true,
             _ => false,
         };
-        if meta.short_id != short_id || !base_ok {
+        let own_keep_prefix = format!("{KEEP_REF_PREFIX}{short_id}-");
+        let keep_ok = meta.keep_ref.as_ref().is_none_or(|k| {
+            k.strip_prefix(&own_keep_prefix).is_some_and(|uuid| is_hex(uuid, 32))
+        });
+        if meta.short_id != short_id || !base_ok || !keep_ok {
             bail!("inconsistent sandbox metadata for `{short_id}`");
         }
         Ok(Some(meta))
@@ -717,19 +713,12 @@ impl SandboxManager {
         let Some(meta) = self.read_meta(short_id)? else {
             return Ok(());
         };
-        if let (Some(source), Some(base)) = (&meta.source_repo, &meta.base_rev)
+        if let (Some(source), Some(base), Some(keep)) =
+            (&meta.source_repo, &meta.base_rev, &meta.keep_ref)
             && source.exists()
+            && resolve_ref(source, keep)?.as_deref() == Some(base.as_str())
         {
-            let keep = keep_ref(short_id);
-            if resolve_ref(source, &keep)?.as_deref() == Some(base.as_str()) {
-                run_git(host_git(Some(source)).args([
-                    "update-ref",
-                    "--no-deref",
-                    "-d",
-                    &keep,
-                    base,
-                ]))?;
-            }
+            run_git(host_git(Some(source)).args(["update-ref", "--no-deref", "-d", keep, base]))?;
         }
         fs::remove_file(self.meta_path(short_id))?;
         Ok(())
@@ -1053,10 +1042,6 @@ fn encode_task_ref_component(task_id: &str) -> Result<String> {
     Ok(encoded)
 }
 
-fn keep_ref(short_id: &str) -> String {
-    format!("refs/alex/keep/{short_id}")
-}
-
 fn short_id_candidate(task_id: &str, attempt: u32) -> String {
     let mut hasher = Sha256::new();
     hasher.update(task_id.as_bytes());
@@ -1075,6 +1060,24 @@ fn short_id_candidate(task_id: &str, attempt: u32) -> String {
 fn task_is_active(db: &StateDb, task_id: &str) -> Result<bool> {
     let non_terminal = db.get_task(task_id)?.is_some_and(|t| t.state != "terminal");
     Ok(non_terminal || db.count_task_leases(task_id)? > 0)
+}
+
+/// Older layouts kept metadata where the sandbox could forge it, so only the directory name counts.
+/// A task's first sandbox is named after a hash of its id. Later ones got a random name, which any
+/// active task might own.
+fn unrecorded_sandbox_may_be_active(db: &StateDb, short_id: &str) -> Result<bool> {
+    if validate_short_id(short_id).is_err() {
+        return Ok(false);
+    }
+    let mut any_active = false;
+    for task in db.list_tasks(None)? {
+        let active = task_is_active(db, &task.id)?;
+        if short_id_candidate(&task.id, 0) == short_id {
+            return Ok(active);
+        }
+        any_active |= active;
+    }
+    Ok(any_active)
 }
 
 fn default_home_dirs() -> Vec<PathBuf> {
@@ -1475,9 +1478,7 @@ mod tests {
     fn init_fixture_git_repo(repo_dir: &Path) -> String {
         fs::create_dir_all(repo_dir).unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(repo_dir)
+            let out = host_git(Some(repo_dir))
                 .args(args)
                 .output()
                 .unwrap();
@@ -1496,6 +1497,39 @@ mod tests {
         run(&["add", "hello.txt"]);
         run(&["commit", "-q", "-m", "initial commit"]);
         run(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn recorded_keep_refs_must_be_the_sandboxs_own() {
+        let root = std::env::temp_dir().join(format!("alex-keep-{}", Uuid::new_v4().simple()));
+        let mgr = SandboxManager::new(&root).unwrap();
+        let uuid = "0123456789abcdef0123456789abcdef";
+        let read = |keep: String| {
+            let meta = SandboxMeta {
+                task_id: "t".into(),
+                short_id: "0a1b2c3d".into(),
+                workspace: WorkspaceTarget::Scratch,
+                source_repo: None,
+                base_rev: None,
+                keep_ref: Some(keep),
+                created_at_ms: 1,
+            };
+            mgr.write_meta(&meta).unwrap();
+            mgr.read_meta("0a1b2c3d")
+        };
+        assert!(read(format!("refs/alex/keep/0a1b2c3d-{uuid}")).unwrap().is_some());
+        for bad in [
+            "refs/alex/keep/".to_string(),
+            "refs/alex/keep/../heads/dev".into(),
+            "refs/alex/keep/0a1b2c3d".into(),
+            "refs/alex/keep/0a1b2c3d-".into(),
+            format!("refs/alex/keep/0a1b2c3e-{uuid}"),
+            format!("refs/alex/keep/0a1b2c3d-{}", uuid.to_uppercase()),
+            format!("refs/heads/0a1b2c3d-{uuid}"),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1578,9 +1612,7 @@ mod tests {
         // Make a commit inside the sandbox work_dir.
         fs::write(sb.work_dir.join("hello.txt"), "v2 from sandbox\n").unwrap();
         let git_sb = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&sb.work_dir)
+            let out = host_git(Some(&sb.work_dir))
                 .args(args)
                 .output()
                 .unwrap();
