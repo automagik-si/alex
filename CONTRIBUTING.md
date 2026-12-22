@@ -20,8 +20,10 @@ These three gates apply to every pull request:
    - Measure total diff size as `additions + deletions` against the base branch at the time of first review.
    - If an open PR grows past **2×** its first-reviewed diff size, stop adding commits to it: either split the PR into focused parts or run a full independent re-review from scratch before merging.
 3. **Zero Unreviewed Merges**
-   - Every PR requires an explicit independent GitHub review approving the exact merge head commit, plus green required CI checks, before merging.
-   - Any push after review approval voids that approval until the delta (or full PR if the 2× circuit-breaker triggers) is re-reviewed.
+   - Before merging, every PR needs green required CI checks and a verdict from a reviewer who did not write the change. The reviewer can be a person or a separate agent session.
+   - The reviewer posts the verdict as a PR comment: `SHIP`, `FIX-FIRST` or `BLOCKED`, the full SHA of the commit reviewed, and each finding with its `file:line`. Only `SHIP` on the exact merge head allows the merge.
+   - Any push after the verdict voids it until the delta (or full PR if the 2× circuit-breaker triggers) is re-reviewed.
+   - Automated review bots help, but their comments do not count as the verdict.
 
 ## Local Verification Before Opening a PR
 
