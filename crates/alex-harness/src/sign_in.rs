@@ -10,6 +10,21 @@ fn parse_base_url(raw: &str) -> Option<Url> {
 /// `key_source` label for a token that `alex login` saved together with the endpoint in use.
 pub const LOGIN_KEY_SOURCE: &str = "alex-login";
 
+/// A base URL as it may be printed: a hand-edited one can carry credentials.
+pub fn printable_endpoint(base_url: &str) -> String {
+    let Some(mut url) = parse_base_url(base_url) else {
+        return "an endpoint that is not a valid URL".to_string();
+    };
+    if url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none() {
+        return base_url.trim().to_string();
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
 /// True for one endpoint, whatever the host case, default port, trailing slash or padding.
 pub fn same_endpoint(a: &str, b: &str) -> bool {
     match (parse_base_url(a), parse_base_url(b)) {

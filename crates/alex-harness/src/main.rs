@@ -11,7 +11,7 @@ use alex_agentd::alex_llm::{
     resolve_api_key_with_source, validate_fast_mode_for_model,
 };
 use alex_agentd::auth::{
-    DEFAULT_PORTAL_URL, DEVICE_KEY_SOURCE, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
+    DEFAULT_PORTAL_URL, DEVICE_KEY_SOURCE, DeviceLoginError, DeviceLoginOptions, clear_config_api_base, clear_credentials, credentials_path,
     env_base_url, load_config_api_base, load_credentials, load_credentials_with_path, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
     save_config_api_base,
     save_credentials, save_direct_api_key,
@@ -24,10 +24,10 @@ use alex_harness::plugins::{
     list_plugins_status, lookup_official_plugin, plugins_dir, remove_plugin_in,
     resolve_plugin_binary, run_plugin_passthrough,
 };
-use alex_harness::roles::{RoleCliOverrides, RolePolicy, RolesFile};
+use alex_harness::roles::{RoleCliOverrides, RolePolicy, RolesFile, validate_base_url};
 use alex_harness::session_log::default_sessions_root;
 use alex_harness::sign_in::{
-    LOGIN_KEY_SOURCE, is_hosted_gateway, needs_sign_in, run_failure_message, same_endpoint, same_origin,
+    LOGIN_KEY_SOURCE, is_hosted_gateway, needs_sign_in, printable_endpoint, run_failure_message, same_endpoint, same_origin,
 };
 use alex_harness::tui_session::{
     AttachedTuiOptions, TuiSessionOptions, launch_attached_tui, launch_interactive_tui,
@@ -319,9 +319,11 @@ fn render_help(topics: &[&str]) -> String {
         ["auth"] | ["login"] | ["whoami"] | ["logout"] => "\
             alex auth — Automagik ID authentication & credential storage\n\n\
             COMMANDS:\n  \
-              alex login [--api-key KEY] [--create] [--no-browser] [--device-url URL] [--poll-url URL]\n  \
+              alex login [--create] [--no-browser] [--device-url URL] [--poll-url URL]\n  \
+              alex login --api-key KEY [--base-url URL]\n  \
+                                          save a key; without --base-url the saved endpoint is kept\n  \
               alex whoami [--json]        show active identity, masked key & auth source\n  \
-              alex logout                 remove saved credentials\n\n\
+              alex logout                 remove saved credentials and the saved endpoint\n\n\
             STORAGE:\n  \
               Writes mode-0600 ~/.alex/credentials.json ($ALEX_HOME or $ALEX_CONFIG_DIR).\n  \
               Silently reads legacy ~/.config/alex/credentials.json and read-only Arca\n  \
@@ -724,6 +726,7 @@ fn came_with_login(source: &str, base_url: &str) -> bool {
 async fn run_login(raw: &[String]) -> Result<()> {
     let mut opts = DeviceLoginOptions::default();
     let mut direct_api_key: Option<String> = None;
+    let mut direct_base_url: Option<String> = None;
     let mut i = 0;
     while i < raw.len() {
         let arg = raw[i].as_str();
@@ -737,6 +740,7 @@ async fn run_login(raw: &[String]) -> Result<()> {
                 return Ok(());
             }
             "--api-key" => direct_api_key = Some(next(&mut i, arg)?),
+            "--base-url" => direct_base_url = Some(next(&mut i, arg)?),
             "--create" => opts.create_account = true,
             "--no-browser" => opts.open_browser = false,
             "--device-url" | "--device-start-url" => opts.device_start_url = next(&mut i, arg)?,
@@ -747,17 +751,59 @@ async fn run_login(raw: &[String]) -> Result<()> {
     }
 
     if let Some(key) = direct_api_key {
+        if key.trim().is_empty() {
+            bail!("--api-key must not be empty");
+        }
+        if let Some(url) = &direct_base_url {
+            save_endpoint(&validate_base_url(url).context("invalid --base-url")?).context("key not saved")?;
+        }
         let (path, creds) = save_direct_api_key(&key, None)?;
         println!(
             "Saved Alex token ({}) to {} (mode 0600).",
             mask_secret(&creds.api_key),
             path.display()
         );
+        println!("Endpoint that will receive it: {}", printable_endpoint(&resolve_base_url(None)));
+        match load_config_api_base(None) {
+            Some(saved) => note_env_endpoint(&saved, "the saved endpoint"),
+            None => note_env_endpoint(DEFAULT_BASE_URL, "the default endpoint"),
+        }
+        if direct_base_url.is_none() {
+            println!("If the key belongs to another endpoint, add --base-url URL.");
+        }
         return Ok(());
+    }
+    if direct_base_url.is_some() {
+        bail!("--base-url needs --api-key: signing in with Automagik ID gets the endpoint from your account");
     }
 
     device_sign_in(&opts).await?;
     Ok(())
+}
+
+/// Save `base_url` unless it is already in use. Call it before saving the key: a saved key without
+/// its endpoint would be sent to another host. The hosted default needs no file.
+fn save_endpoint(base_url: &str) -> Result<()> {
+    let must_save = match load_config_api_base(None) {
+        Some(saved) => saved != base_url,
+        None => !is_hosted_gateway(base_url),
+    };
+    if must_save {
+        save_config_api_base(base_url, None).with_context(|| format!("could not save your endpoint {base_url}"))?;
+    }
+    Ok(())
+}
+
+/// Say so when an environment variable sends the key to another host than `base_url`.
+fn note_env_endpoint(base_url: &str, what: &str) {
+    if let Some((var, url)) = env_base_url()
+        && !same_origin(&url, base_url)
+    {
+        println!(
+            "note: `{var}` points to another host and wins over {what} {}. Unset it to use that one.",
+            printable_endpoint(base_url)
+        );
+    }
 }
 
 /// Sign in with Automagik ID and return the endpoint the new token belongs to.
@@ -773,16 +819,8 @@ async fn device_sign_in(opts: &DeviceLoginOptions) -> Result<String> {
     .await
     {
         Ok(res) => {
-            // Endpoint first: a saved token without its endpoint would be sent to another host.
-            // An endpoint saved by an earlier account is replaced; the hosted default needs no file.
-            let must_save = match load_config_api_base(None) {
-                Some(saved) => saved != res.base_url,
-                None => !is_hosted_gateway(&res.base_url),
-            };
-            if must_save {
-                save_config_api_base(&res.base_url, None)
-                    .with_context(|| format!("not signed in: could not save your endpoint {}", res.base_url))?;
-            }
+            // An endpoint saved by an earlier account is replaced.
+            save_endpoint(&res.base_url).context("not signed in")?;
             let creds = res.into_credentials();
             let path = save_credentials(&creds, None)?;
             let who = [&res.name, &res.user_id, &res.subject]
@@ -795,14 +833,7 @@ async fn device_sign_in(opts: &DeviceLoginOptions) -> Result<String> {
                 mask_secret(&creds.api_key),
                 path.display()
             );
-            if let Some((var, url)) = env_base_url()
-                && !same_origin(&url, &res.base_url)
-            {
-                println!(
-                    "note: `{var}` points to another host and wins over your account's endpoint {}. Unset it to use your account.",
-                    res.base_url
-                );
-            }
+            note_env_endpoint(&res.base_url, "your account's endpoint");
             println!("Try: alex models  or  alex \"hello\"");
             Ok(res.base_url)
         }
@@ -918,6 +949,10 @@ fn run_logout(raw: &[String]) -> Result<()> {
         println!("Signed out (removed {}).", path.display());
     } else {
         println!("Already signed out (no credentials file at {}).", path.display());
+    }
+    // The next key may belong to another account, so it must not inherit this endpoint.
+    if let Some(url) = clear_config_api_base(None).context("could not remove the saved endpoint")? {
+        println!("Removed the saved endpoint {}.", printable_endpoint(&url));
     }
 
     let env_vars: Vec<&str> = ["AUTOMAGIK_LLM_API_KEY", "ALEX_API_KEY", "OPENAI_API_KEY"]

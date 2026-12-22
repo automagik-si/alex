@@ -73,7 +73,10 @@ alex codex
 alex claude
 alex app-server --listen ws://127.0.0.1:8787
 
-# Sign out
+# Use your own key, and optionally the gateway it belongs to
+alex login --api-key KEY --base-url https://gateway.example/v1
+
+# Sign out (also forgets the saved endpoint)
 alex logout
 ```
 

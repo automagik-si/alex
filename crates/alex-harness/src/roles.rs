@@ -235,7 +235,7 @@ impl RolesFile {
     }
 }
 
-fn validate_base_url(raw: &str) -> Result<String> {
+pub fn validate_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("base_url must not be empty");
