@@ -451,6 +451,7 @@ async fn an_echoed_token_is_redacted_however_it_is_encoded() {
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
     let raw = |code, body: &str| Reply::Http(code, String::new(), body.as_bytes().to_vec());
     let gate = r#"{"status":"gate_failed","summary":"saw ECHO","checks":[{"name":"ECHO","passed":false}]}"#;
+    let mut cases = Vec::new();
     for echo in [r#"land\/to\"ken-0123"#, r#"land/to\"ken-0123"#, r#"\u006cand/to\u0022ken-0123"#] {
         for (reply, code) in [
             (raw(422, &gate.replace("ECHO", echo)), 4),
@@ -459,20 +460,55 @@ async fn an_echoed_token_is_redacted_however_it_is_encoded() {
             // Not JSON, so it cannot be decoded.
             (raw(502, &format!("<p>bad {echo}</p>")), 1),
         ] {
-            let server = mock(reply).await;
-            for json in [&[][..], &["--json"]] {
-                let mut args = vec!["--endpoint", &server.url, "--token-file", token.to_str().unwrap(), "--repo", "r"];
-                args.extend_from_slice(json);
-                let run = land(&repo, &args).await;
-                assert_eq!(run.code, code, "{}", run.err);
-                let shown = format!("{}{}", run.out, run.err);
-                for part in ["to\"ken", "to\\\"ken", "to\\u0022ken", "to\\\\u0022ken", "ken-0123"] {
-                    assert!(!shown.contains(part), "{echo}: {shown}");
-                }
-                assert!(shown.contains("[redacted]") || shown.contains("withheld"), "{shown}");
+            cases.push((reply, code));
+        }
+    }
+    // Upstream bodies and log lines, passed on raw or inside a string of the server's own JSON.
+    let every_char: String = SECRET.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+    for upstream in [
+        json!({ "auth": SECRET }).to_string(),
+        json!({ "error": json!({ "auth": SECRET }).to_string() }).to_string(),
+        every_char,
+        r#"\u006cand/to\u0022ken-0123"#.into(),
+        "<p>bad land/to&quot;ken-0123</p>".into(),
+        "<p>bad land/to&#34;ken-0123</p>".into(),
+        "<p>bad land&#x2F;to&#x22;ken-0123</p>".into(),
+        "<p>bad land/to&amp;quot;ken-0123</p>".into(),
+        r"nginx: land/to\x22ken-0123".into(),
+        "/login?t=land%2Fto%22ken-0123".into(),
+        "/login?t=land%252fto%2522ken-0123".into(),
+        // Still not plain after many layers.
+        format!("%{}22", "25".repeat(40)),
+    ] {
+        cases.push((raw(502, &upstream), 1));
+        cases.push((reply(401, json!({ "error": format!("upstream: {upstream}") })), 1));
+        let checks = json!([{ "name": upstream, "passed": false }]);
+        cases.push((reply(422, json!({ "status": "gate_failed", "summary": upstream, "checks": checks })), 4));
+    }
+    let mut leaks = Vec::new();
+    for (reply, code) in cases {
+        let Reply::Http(_, _, body) = &reply else { unreachable!() };
+        let body = String::from_utf8_lossy(body).into_owned();
+        let server = mock(reply).await;
+        for json in [&[][..], &["--json"]] {
+            let mut args = vec!["--endpoint", &server.url, "--token-file", token.to_str().unwrap(), "--repo", "r"];
+            args.extend_from_slice(json);
+            let run = land(&repo, &args).await;
+            assert_eq!(run.code, code, "{}", run.err);
+            let shown = format!("{}{}", run.out, run.err);
+            let hidden = shown.contains("[redacted]") || shown.contains("withheld");
+            if shown.contains("ken-0123") || !hidden {
+                leaks.push(format!("{code} {json:?} {body}"));
             }
         }
     }
+    assert!(leaks.is_empty(), "{} leaks:\n{}", leaks.len(), leaks.join("\n"));
+
+    // Escapes that do not hide the token stay readable.
+    let harmless = r#"<p>100% of caf\u00e9 &amp; land&#47;to failed %zz &unknown; \"#;
+    let server = mock(raw(502, harmless)).await;
+    let run = land(&repo, &["--endpoint", &server.url, "--token-file", token.to_str().unwrap()]).await;
+    assert!(run.err.contains(harmless), "{}", run.err);
 
     // Too short to redact without mangling ordinary text, so it is never sent.
     fs::write(&token, "abc1234").unwrap();
@@ -480,6 +516,42 @@ async fn an_echoed_token_is_redacted_however_it_is_encoded() {
     let run = land(&repo, &["--endpoint", &server.url, "--token-file", token.to_str().unwrap()]).await;
     assert!(run.code == 1 && run.err.contains("shorter than") && !run.err.contains("abc1234"), "{}", run.err);
     assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+}
+
+/// Decoding, cleaning and serializing the text again must not put the token back together.
+#[tokio::test]
+async fn an_echoed_token_is_not_rebuilt_on_the_way_out() {
+    let (tmp, repo) = fixture();
+    let token = tmp.path("secret");
+    let mut leaks = Vec::new();
+    for (secret, echo) in [
+        (r"abc\ndef-01", r"abc\ndef-01"),
+        (r"abc\u0001def", r"abc\u0001def"),
+        ("abcd-0123", "ab\u{200e}cd-0123"),
+        ("abcd-0123", r"ab\u200ecd-0123"),
+        ("abcd-0123", r"ab\u0007cd-0123"),
+    ] {
+        fs::write(&token, secret).unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        for (status, code, body) in [
+            (401, 1, format!(r#"{{"error":"{echo}"}}"#)),
+            (502, 1, format!("<p>{echo}</p>")),
+            (422, 4, format!(r#"{{"status":"gate_failed","summary":"{echo}","checks":[]}}"#)),
+        ] {
+            let server = mock(Reply::Http(status, String::new(), body.clone().into_bytes())).await;
+            for json in [&[][..], &["--json"]] {
+                let mut args = vec!["--endpoint", &server.url, "--token-file", token.to_str().unwrap(), "--repo", "r"];
+                args.extend_from_slice(json);
+                let run = land(&repo, &args).await;
+                assert_eq!(run.code, code, "{}", run.err);
+                let shown = format!("{}{}", run.out, run.err).replace('\u{200e}', "");
+                if shown.contains(secret) || !(shown.contains("[redacted]") || shown.contains("withheld")) {
+                    leaks.push(format!("{secret}: {status} {json:?} {body}"));
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{} leaks:\n{}", leaks.len(), leaks.join("\n"));
 }
 
 #[tokio::test]

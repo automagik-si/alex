@@ -698,7 +698,10 @@ impl SandboxManager {
             (None, None) => true,
             _ => false,
         };
-        let keep_ok = meta.keep_ref.as_ref().is_none_or(|k| k.starts_with(KEEP_REF_PREFIX));
+        let own_keep_prefix = format!("{KEEP_REF_PREFIX}{short_id}-");
+        let keep_ok = meta.keep_ref.as_ref().is_none_or(|k| {
+            k.strip_prefix(&own_keep_prefix).is_some_and(|uuid| is_hex(uuid, 32))
+        });
         if meta.short_id != short_id || !base_ok || !keep_ok {
             bail!("inconsistent sandbox metadata for `{short_id}`");
         }
@@ -1494,6 +1497,39 @@ mod tests {
         run(&["add", "hello.txt"]);
         run(&["commit", "-q", "-m", "initial commit"]);
         run(&["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn recorded_keep_refs_must_be_the_sandboxs_own() {
+        let root = std::env::temp_dir().join(format!("alex-keep-{}", Uuid::new_v4().simple()));
+        let mgr = SandboxManager::new(&root).unwrap();
+        let uuid = "0123456789abcdef0123456789abcdef";
+        let read = |keep: String| {
+            let meta = SandboxMeta {
+                task_id: "t".into(),
+                short_id: "0a1b2c3d".into(),
+                workspace: WorkspaceTarget::Scratch,
+                source_repo: None,
+                base_rev: None,
+                keep_ref: Some(keep),
+                created_at_ms: 1,
+            };
+            mgr.write_meta(&meta).unwrap();
+            mgr.read_meta("0a1b2c3d")
+        };
+        assert!(read(format!("refs/alex/keep/0a1b2c3d-{uuid}")).unwrap().is_some());
+        for bad in [
+            "refs/alex/keep/".to_string(),
+            "refs/alex/keep/../heads/dev".into(),
+            "refs/alex/keep/0a1b2c3d".into(),
+            "refs/alex/keep/0a1b2c3d-".into(),
+            format!("refs/alex/keep/0a1b2c3e-{uuid}"),
+            format!("refs/alex/keep/0a1b2c3d-{}", uuid.to_uppercase()),
+            format!("refs/heads/0a1b2c3d-{uuid}"),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

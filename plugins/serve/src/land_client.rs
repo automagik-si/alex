@@ -42,6 +42,7 @@ pub const DEFAULT_TOKEN_FILE: &str = "/run/arca-secrets/arca_land_token";
 const MAX_TOKEN_BYTES: u64 = 16 * 1024;
 /// Anything shorter could not be redacted without mangling ordinary text.
 const MIN_TOKEN_BYTES: usize = 8;
+const MAX_ESCAPE_LAYERS: usize = 8;
 const CLI_SCHEMA: &str = "alex.land.cli.v1";
 
 // ---------------------------------------------------------------------------------------------
@@ -850,9 +851,91 @@ pub async fn submit_land_bundle_with_timeout(
     interpret(code, &text, token).map_err(|(reason, claims_success)| fail(reason, ambiguous || claims_success))
 }
 
-/// A server or proxy may echo the request headers back, so its text can hold the token.
+/// `text` without the token, which a server or proxy may echo back from the request headers. Text
+/// that holds it in an escaped form is withheld whole.
+fn hide_token(text: &str, token: &LandToken) -> String {
+    let shown = text.replace(&*token.0, "[redacted]");
+    // As `--json` prints it, since escaping a newline can spell a token that holds `\\n`.
+    if holds_escaped(&Value::from(&*shown).to_string(), &token.0) {
+        return "[withheld: it may contain the token]".into();
+    }
+    shown
+}
+
+/// Whether `token` shows up in `text` once JSON, C, HTML and URL escapes are undone, layer by layer.
+/// Text still escaped after `MAX_ESCAPE_LAYERS` counts as holding it. Characters that `clean` drops
+/// are ignored, as dropping them would join the token's parts.
+fn holds_escaped(text: &str, token: &str) -> bool {
+    let (mut text, mut plain_token) = (text.to_string(), token.to_string());
+    for _ in 0..MAX_ESCAPE_LAYERS {
+        text.retain(|c| !is_terminal_control(c));
+        plain_token.retain(|c| !is_terminal_control(c));
+        if text.contains(token) {
+            return true;
+        }
+        let (next, next_token) = (unescape(&text), unescape(&plain_token));
+        if next == text && next_token == plain_token {
+            // Any backslash left escapes a character that needed none.
+            return text.replace('\\', "").contains(&plain_token.replace('\\', ""));
+        }
+        (text, plain_token) = (next, next_token);
+    }
+    true
+}
+
+/// Undo one layer of escapes. What is not an escape stays as it is.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['\\', '&', '%']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (c, len) = leading_escape(rest).unwrap_or((char::from(rest.as_bytes()[0]), 1));
+        out.push(c);
+        rest = &rest[len..];
+    }
+    out + rest
+}
+
+/// The character that the escape at the start of `text` stands for, and the escape's length.
+fn leading_escape(text: &str) -> Option<(char, usize)> {
+    let hex = |from: usize, to: usize| {
+        let digits = text.get(from..to).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        Some((code_point(u32::from_str_radix(digits, 16).ok()?), to))
+    };
+    match text.as_bytes() {
+        [b'%', ..] => hex(1, 3),
+        [b'\\', b'x', ..] => hex(2, 4),
+        [b'\\', b'u', ..] => hex(2, 6),
+        [b'\\', c @ (b'"' | b'\'' | b'/' | b'\\'), ..] => Some((char::from(*c), 2)),
+        [b'&', ..] => {
+            let end = text.bytes().take(12).position(|b| b == b';')?;
+            let c = match &text[1..end] {
+                "quot" => '"',
+                "apos" => '\'',
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                name => {
+                    let number = name.strip_prefix('#')?;
+                    code_point(match number.strip_prefix(['x', 'X']) {
+                        Some(digits) => u32::from_str_radix(digits, 16).ok()?,
+                        None => number.parse().ok()?,
+                    })
+                }
+            };
+            Some((c, end + 1))
+        }
+        _ => None,
+    }
+}
+
+fn code_point(number: u32) -> char {
+    char::from_u32(number).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
 fn redact(value: &mut Value, token: &LandToken) {
-    let hide = |s: &str| s.replace(&token.0, "[redacted]");
+    let hide = |s: &str| hide_token(s, token);
     match value {
         Value::String(s) => *s = hide(s),
         Value::Number(n) if n.to_string().contains(&*token.0) => *value = hide(&n.to_string()).into(),
@@ -877,15 +960,9 @@ fn redacted_excerpt(text: &str, token: &LandToken) -> String {
             redact(&mut value, token);
             value.to_string()
         }
-        Err(_) => {
-            let shown = text.replace(&token.0, "[redacted]");
-            if text.contains("\\u") || shown.replace('\\', "").contains(&token.0.replace('\\', "")) {
-                return "[body withheld: it may contain the token]".into();
-            }
-            shown
-        }
+        Err(_) => text.to_string(),
     };
-    clean(&shown.chars().take(300).collect::<String>())
+    clean(&hide_token(&shown, token).chars().take(300).collect::<String>())
 }
 
 /// `Err` carries the message and whether the body claimed success despite being unacceptable.
@@ -909,9 +986,11 @@ fn interpret(code: u16, text: &str, token: &LandToken) -> Result<LandOutcome, (S
         Ok(outcome) => serde_json::to_value(outcome)
             .and_then(|mut value| {
                 redact(&mut value, token);
-                serde_json::from_value(value)
+                serde_json::from_value::<LandOutcome>(value)
             })
-            .map_err(|_| (format!("HTTP {code} response could not be redacted"), claims_success)),
+            .ok()
+            .filter(LandOutcome::well_formed)
+            .ok_or_else(|| (format!("HTTP {code} response could not be redacted"), claims_success)),
         Err(_) => Err((format!("HTTP {code} response is not a valid outcome: {}", excerpt()), claims_success)),
     }
 }
@@ -1358,6 +1437,14 @@ mod tests {
         for bad in ["", "\n", "short-1", "a b", "a\n\n", "a\tb", " a", "a\u{7f}", "é"] {
             assert!(LandToken::parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_hash_damaged_by_redaction_is_not_success() {
+        let landed = format!(r#"{{"status":"landed","commit_sha":"{SHA1}","receipt_sha256":"{SHA256}","ledger_ref":"l"}}"#);
+        let token = LandToken::parse(&SHA1[..8]).unwrap();
+        let (reason, claims_success) = interpret(200, &landed, &token).unwrap_err();
+        assert!(claims_success && !reason.contains(&*token.0), "{reason}");
     }
 
     #[test]
