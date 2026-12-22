@@ -51,3 +51,16 @@ anyhow = "1"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Dev/test builds (the test profile inherits dev) optimize this crypto: the
+# alex-vault and alex-expert tests spend their time in it. No effect on release.
+[profile.dev.package]
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }
+fips203 = { opt-level = 3 }
+fips204 = { opt-level = 3 }
+fips205 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+sha3 = { opt-level = 3 }
+keccak = { opt-level = 3 }
+digest = { opt-level = 3 }

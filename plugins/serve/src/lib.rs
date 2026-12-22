@@ -24,6 +24,7 @@ pub mod hc_bridge;
 pub mod identity_repo;
 pub mod inspection;
 pub mod jobs;
+pub mod land_client;
 pub mod live_voice;
 #[cfg(feature = "mounts")]
 pub mod mount;
