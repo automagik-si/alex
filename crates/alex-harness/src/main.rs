@@ -11,21 +11,24 @@ use alex_agentd::alex_llm::{
     resolve_api_key_with_source, validate_fast_mode_for_model,
 };
 use alex_agentd::auth::{
-    DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
-    load_credentials, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
+    DEFAULT_PORTAL_URL, DEVICE_KEY_SOURCE, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
+    env_base_url, load_config_api_base, load_credentials, load_credentials_with_path, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
     save_config_api_base,
     save_credentials, save_direct_api_key,
 };
 use alex_agentd::updater::{UpdateChannel, UpdateOptions, run_update};
-use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
+use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, report_unstarted_run, run_agent};
 use alex_harness::live_view::ViewMode;
 use alex_harness::plugins::{
-    UnlockOptions, UnlockOutcome, ensure_official_plugin_unlocked, is_safe_plugin_name,
+    OFFICIAL_PLUGINS, UnlockOptions, UnlockOutcome, ensure_official_plugin_unlocked, is_safe_plugin_name,
     list_plugins_status, lookup_official_plugin, plugins_dir, remove_plugin_in,
     resolve_plugin_binary, run_plugin_passthrough,
 };
 use alex_harness::roles::{RoleCliOverrides, RolePolicy, RolesFile};
 use alex_harness::session_log::default_sessions_root;
+use alex_harness::sign_in::{
+    LOGIN_KEY_SOURCE, is_hosted_gateway, needs_sign_in, run_failure_message, same_endpoint, same_origin,
+};
 use alex_harness::tui_session::{
     AttachedTuiOptions, TuiSessionOptions, launch_attached_tui, launch_interactive_tui,
 };
@@ -106,7 +109,56 @@ async fn main() -> Result<()> {
         Some(cmd) if is_safe_plugin_name(cmd) && resolve_plugin_binary(cmd).is_some() => {
             return run_plugin_subcommand(cmd, &args[1..]).await;
         }
+        // Advertised by `alex plugins` ("just run `alex <plugin>`"): unlock instead of prompting the model.
+        // Only the exact name: aliases such as `guard` are also ordinary words that start a prompt.
+        Some(cmd) if OFFICIAL_PLUGINS.iter().any(|p| p.name == cmd) => {
+            return run_plugin_subcommand(cmd, &args[1..]).await;
+        }
+        Some(cmd) if let Some(meant) = mistyped_command(cmd, args.len()) => {
+            bail!(
+                "unknown command `{cmd}`. Did you mean `alex {meant}`?\n\
+                 To send it to Alex as a prompt: alex -p \"{}\"",
+                args.join(" ")
+            );
+        }
         _ => return run_headless(&args).await,
+    }
+}
+
+/// Command a bare first word was probably meant to be, or `None` when it reads as a prompt.
+fn mistyped_command(word: &str, argc: usize) -> Option<&'static str> {
+    const COMMANDS: &[&str] = &[
+        "login", "whoami", "logout", "models", "update", "plugins", "serve", "daemon", "bridges",
+        "claude", "voice", "bench", "workflow", "sandbox",
+    ];
+    match word {
+        "plugin" => return Some("plugins"),
+        "model" if argc == 1 => return Some("models"),
+        "doctor" | "status" if argc == 1 => return Some("whoami"),
+        _ => {}
+    }
+    // Several words are a prompt, quoted or not; only a lone word can be a typo.
+    if argc != 1 || word.contains(char::is_whitespace) {
+        return None;
+    }
+    COMMANDS.iter().copied().find(|c| is_one_typo_away(word, c))
+}
+
+/// True when one insertion, deletion, substitution or adjacent swap turns `a` into `b`.
+fn is_one_typo_away(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (ra, rb) = (&a[start..], &b[start..]);
+    match ra.len().cmp(&rb.len()) {
+        std::cmp::Ordering::Less => ra == &rb[1..],
+        std::cmp::Ordering::Greater => &ra[1..] == rb,
+        std::cmp::Ordering::Equal => {
+            ra[1..] == rb[1..]
+                || (ra.len() >= 2 && ra[0] == rb[1] && ra[1] == rb[0] && ra[2..] == rb[2..])
+        }
     }
 }
 
@@ -376,7 +428,11 @@ struct HeadlessArgs {
 }
 
 fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
-    let env_base = resolve_base_url(None);
+    parse_headless_args_at(raw, resolve_base_url(None))
+}
+
+/// Parse with `env_base` as the endpoint used when no flag or orchestrator route names one.
+fn parse_headless_args_at(raw: &[String], env_base: String) -> Result<HeadlessArgs> {
     let env_model = std::env::var("ALEX_MODEL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -498,7 +554,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--fast" => out.fast = true,
             "--no-fast" => out.fast = false,
             "--base-url" => {
-                let bu = next(&mut i, arg)?;
+                let bu = next(&mut i, arg)?.trim().to_string();
                 out.base_url = bu.clone();
                 out.ambient_base_url = bu;
                 explicit_base_url = true;
@@ -630,6 +686,41 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
     Ok(out)
 }
 
+/// Orchestrator config plus the label of where the key it sends came from, `None` without a key.
+/// Precedence: explicit CLI flags > --roles-file > env vars > built-in defaults.
+fn orchestrator_llm(parsed: &HeadlessArgs) -> Result<(AlexLlmConfig, Option<String>)> {
+    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url.as_str(), parsed.model.as_str(), parsed.thinking);
+    let (key, mut source) = resolve_api_key_with_source(None, parsed.api_key_env.as_deref()).unzip();
+    llm.api_key = key;
+    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
+    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
+    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
+    if llm.api_key.is_none() {
+        // The role policy dropped the key, because the endpoint is on another host.
+        source = None;
+    } else if source.as_deref().is_some_and(|s| came_with_login(s, &llm.base_url)) {
+        source = Some(LOGIN_KEY_SOURCE.to_string());
+    }
+    Ok((llm, source))
+}
+
+/// True when device login saved both the key in the file `source` and the endpoint `base_url`.
+fn came_with_login(source: &str, base_url: &str) -> bool {
+    load_credentials_with_path(None)
+        .is_some_and(|(c, path)| path.display().to_string() == source && c.key_source == DEVICE_KEY_SOURCE)
+        && load_config_api_base(None).is_some_and(|saved| same_endpoint(&saved, base_url))
+}
+
 async fn run_login(raw: &[String]) -> Result<()> {
     let mut opts = DeviceLoginOptions::default();
     let mut direct_api_key: Option<String> = None;
@@ -665,7 +756,13 @@ async fn run_login(raw: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    match run_device_login(&opts, |uri, code| {
+    device_sign_in(&opts).await?;
+    Ok(())
+}
+
+/// Sign in with Automagik ID and return the endpoint the new token belongs to.
+async fn device_sign_in(opts: &DeviceLoginOptions) -> Result<String> {
+    match run_device_login(opts, |uri, code| {
         println!("\nSign in with Automagik ID to activate your Alex token:");
         println!("  Open: {uri}");
         if !code.is_empty() {
@@ -676,11 +773,18 @@ async fn run_login(raw: &[String]) -> Result<()> {
     .await
     {
         Ok(res) => {
+            // Endpoint first: a saved token without its endpoint would be sent to another host.
+            // An endpoint saved by an earlier account is replaced; the hosted default needs no file.
+            let must_save = match load_config_api_base(None) {
+                Some(saved) => saved != res.base_url,
+                None => !is_hosted_gateway(&res.base_url),
+            };
+            if must_save {
+                save_config_api_base(&res.base_url, None)
+                    .with_context(|| format!("not signed in: could not save your endpoint {}", res.base_url))?;
+            }
             let creds = res.into_credentials();
             let path = save_credentials(&creds, None)?;
-            if !res.base_url.is_empty() && res.base_url.trim_end_matches('/') != DEFAULT_BASE_URL {
-                let _ = save_config_api_base(&res.base_url, None);
-            }
             let who = [&res.name, &res.user_id, &res.subject]
                 .into_iter()
                 .find(|s| !s.is_empty())
@@ -691,8 +795,16 @@ async fn run_login(raw: &[String]) -> Result<()> {
                 mask_secret(&creds.api_key),
                 path.display()
             );
+            if let Some((var, url)) = env_base_url()
+                && !same_origin(&url, &res.base_url)
+            {
+                println!(
+                    "note: `{var}` points to another host and wins over your account's endpoint {}. Unset it to use your account.",
+                    res.base_url
+                );
+            }
             println!("Try: alex models  or  alex \"hello\"");
-            Ok(())
+            Ok(res.base_url)
         }
         Err(DeviceLoginError::Unavailable { status, url }) => {
             eprintln!("Device login endpoint unavailable (HTTP {status}) at {url}.");
@@ -933,10 +1045,12 @@ async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
                         "★ unlocked"
                     } else if p.builtin_transition {
                         "• built-in"
+                    } else if !p.available {
+                        "○ not available yet"
                     } else {
                         "○ unlockable"
                     };
-                    println!("  {:<10} {:<13} {}", p.name, badge, p.summary);
+                    println!("  {:<10} {:<19} {}", p.name, badge, p.summary);
                 }
                 println!("\nTip: just run `alex <plugin>` or ask Alex in TUI to unlock & pair tools automatically.");
             }
@@ -1047,8 +1161,11 @@ async fn run_models(raw: &[String]) -> Result<()> {
     Ok(())
 }
 
+const SIGNED_OUT: &str = "you're not signed in. Run `alex login` first, then try again.";
+
 async fn run_headless(raw: &[String]) -> Result<()> {
     let parsed = parse_headless_args(raw)?;
+    let resolved_llm = orchestrator_llm(&parsed); // before `parsed` is taken apart
     let prompt = if let Some(p) = parsed.prompt {
         p
     } else if let Some(path) = parsed.prompt_file {
@@ -1097,21 +1214,10 @@ async fn run_headless(raw: &[String]) -> Result<()> {
     let in_realism_bench = realism_env_run_id.is_some();
     let run_id = realism_env_run_id.unwrap_or_else(|| format!("alex-{}-{}", utc_ms(), std::process::id()));
 
-    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
-    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
-    // Precedence: explicit CLI flags > --roles-file > env vars > built-in defaults.
-    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
-        llm.max_tokens = mt;
-    }
-    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
-        llm.context_window = cw;
-    }
-    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
-    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
-        llm.max_tokens = mt;
-    }
-    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
-        llm.context_window = cw;
+    let (llm, key_source) = resolved_llm?;
+    let signed_out = needs_sign_in(&llm);
+    if signed_out && !parsed.events_jsonl && parsed.output_json.is_none() {
+        bail!(SIGNED_OUT);
     }
 
     let view_mode = if parsed.events_jsonl {
@@ -1130,8 +1236,8 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         None
     };
 
-    let report = run_agent(RunConfig {
-        llm,
+    let cfg = RunConfig {
+        llm: llm.clone(),
         workspace,
         sessions_root,
         run_id,
@@ -1152,8 +1258,12 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         role_policy: parsed.role_policy,
         compact_at_tokens: parsed.compact_at_tokens,
         max_media_request_bytes: parsed.max_media_request_bytes,
-    })
-    .await?;
+    };
+    let report = if signed_out {
+        report_unstarted_run(cfg, SIGNED_OUT)?
+    } else {
+        run_agent(cfg).await?
+    };
 
     if let Some(path) = parsed.output_json {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1162,7 +1272,7 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         std::fs::write(&path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
     if exit_code_for_headless_status(&report.status) != 0 {
-        bail!("alex run ended with non-completed status `{}`", report.status);
+        bail!("{}", run_failure_message(&report.status, &report.final_answer, &llm, key_source.as_deref()));
     }
     Ok(())
 }
@@ -1194,7 +1304,8 @@ async fn run_tui(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let parsed = parse_headless_args(args)?;
+    let mut parsed = parse_headless_args(args)?;
+    let resolved_llm = orchestrator_llm(&parsed); // before `parsed` is taken apart
     let system_prompt = if let Some(s) = parsed.system {
         Some(s)
     } else if let Some(path) = parsed.system_file {
@@ -1230,24 +1341,25 @@ async fn run_tui(args: &[String]) -> Result<()> {
     }
 
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
-    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
-    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
-    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
-        llm.max_tokens = mt;
-    }
-    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
-        llm.context_window = cw;
-    }
-    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
-    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
-        llm.max_tokens = mt;
-    }
-    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
-        llm.context_window = cw;
+    let (mut llm, mut api_key_source) = resolved_llm?;
+    if needs_sign_in(&llm) {
+        println!("Welcome to Alex. Sign in once to start.");
+        let login_base = device_sign_in(&DeviceLoginOptions::default()).await?;
+        // Parse again so that the worker and verifier roles follow the endpoint too.
+        parsed = parse_headless_args_at(args, login_base.clone())?;
+        (llm, api_key_source) = orchestrator_llm(&parsed)?;
+        if !same_origin(&llm.base_url, &login_base) {
+            bail!(
+                "you're signed in, but your account uses {login_base} and this session is set to {}. \
+                 Remove `--base-url` or the orchestrator route, then run `alex` again.",
+                llm.base_url
+            );
+        }
     }
 
     launch_interactive_tui(TuiSessionOptions {
         llm,
+        api_key_source,
         workspace,
         sessions_root,
         system_prompt,
@@ -1385,6 +1497,40 @@ mod cli_tests {
 
         let unknown = render_help(&["does", "not", "exist"]);
         assert!(unknown.contains("Available topics:"));
+    }
+
+    #[test]
+    fn mistyped_commands_are_caught_and_prompts_are_not() {
+        for (word, argc, meant) in [
+            ("lgoin", 1, "login"),
+            ("logn", 1, "login"),
+            ("update", 1, ""),
+            ("plugin", 2, "plugins"),
+            ("doctor", 1, "whoami"),
+            ("hello", 1, ""),
+            ("Fix the failing test", 1, ""),
+            ("model", 4, ""),
+            ("bencj", 3, ""),
+            ("log in", 1, ""),
+            ("log out", 1, ""),
+        ] {
+            assert_eq!(mistyped_command(word, argc).unwrap_or(""), meant, "{word}");
+        }
+    }
+
+    #[test]
+    fn the_login_endpoint_reaches_every_role_unless_one_was_set_explicitly() {
+        let bases = |args: &[&str]| {
+            let raw: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let parsed = parse_headless_args_at(&raw, "https://tenant.example/v1".into()).unwrap();
+            let worker = parsed.role_policy.worker.as_ref().map(|w| w.base_url.clone());
+            (orchestrator_llm(&parsed).unwrap().0.base_url, worker)
+        };
+        let tenant = "https://tenant.example/v1".to_string();
+        assert_eq!(bases(&[]), (tenant.clone(), None));
+        // Any role flag builds a policy whose orchestrator route is only inherited.
+        assert_eq!(bases(&["--worker-model", "alex-swarm"]), (tenant.clone(), Some(tenant)));
+        assert_eq!(bases(&["--base-url", " https://mine.example/v1 "]).0, "https://mine.example/v1");
     }
 
     #[test]

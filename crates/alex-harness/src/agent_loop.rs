@@ -139,7 +139,7 @@ pub struct TurnLatency {
     pub gateway_headers: GatewayHeaders,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunReport {
     pub run_id: String,
     pub status: String,
@@ -234,6 +234,36 @@ pub fn default_system_prompt(visual_qc: bool, enable_subagents: bool) -> String 
         visual_qc,
         has_completion_gate: visual_qc,
     })
+}
+
+/// Report a run that stopped before its first model call, in the same session log, events and
+/// report shape as a run whose model call failed.
+pub fn report_unstarted_run(cfg: RunConfig, reason: &str) -> Result<RunReport> {
+    let session_log = SessionLog::open_parent(&cfg.sessions_root, &cfg.workspace, &cfg.run_id)?;
+    session_log.record_meta(&cfg.run_id, &cfg.workspace, &cfg.llm, cfg.visual_qc, "orchestrator");
+    session_log.write_record(&json!({
+        "type": "llm_error",
+        "ts_utc_ms": utc_ms(),
+        "turn": 0,
+        "status": "llm_error",
+        "error": reason,
+    }));
+    let view = LiveView::new(cfg.view_mode);
+    view.on_run_start(&cfg.run_id, &cfg.llm, &cfg.workspace, session_log.path(), cfg.visual_qc, cfg.max_parallel.max(1));
+    let report = RunReport {
+        run_id: cfg.run_id,
+        status: "llm_error".to_string(),
+        model: cfg.llm.model,
+        base_url: cfg.llm.base_url,
+        thinking: cfg.llm.thinking.as_str().to_string(),
+        fast: cfg.fast,
+        delivery_attempt: cfg.delivery_attempt.max(1),
+        final_answer: reason.to_string(),
+        session_log: session_log.path().display().to_string(),
+        ..RunReport::default()
+    };
+    view.on_run_end(&report);
+    Ok(report)
 }
 
 /// Run the top-level Automagik-native agent loop (headless or single-turn eval).

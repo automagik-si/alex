@@ -1997,6 +1997,12 @@ impl AlexLlmClient {
         Ok(headers)
     }
 
+    /// Endpoints may echo the key in an error. Hide it where their text becomes ours and before that
+    /// text is cut, so no log, report or session file can hold any part of it.
+    fn hide_key(&self, text: &str) -> String {
+        hide_key(text, self.config.api_key.as_deref())
+    }
+
     /// Stream one completion turn with automatic Full-Think capture, dynamic `max_tokens` clamping,
     /// HTTP 400 context-overflow budget shrink, and bounded pre-first-token transient retries.
     pub async fn stream_turn(
@@ -2147,7 +2153,7 @@ impl AlexLlmClient {
                     } else {
                         let code = status.as_u16();
                         let retry_after = parse_retry_after_secs(r.headers());
-                        let err_body = r.text().await.unwrap_or_default();
+                        let err_body = self.hide_key(&r.text().await.unwrap_or_default());
                         let snippet: String = err_body.chars().take(400).collect();
 
                         // Auto-recover from HTTP 400 context-length overflows by clamping max_tokens
@@ -2320,7 +2326,7 @@ impl AlexLlmClient {
                         let v: Value = serde_json::from_slice(&raw)
                             .map_err(|e| anyhow::Error::new(LlmError::StreamIncomplete { detail: format!("parsing JSON body: {e}") }))?;
                         if let Some(err) = v.get("error") {
-                            let detail = format!("JSON error payload: {err}");
+                            let detail = self.hide_key(&format!("JSON error payload: {err}"));
                             if (transient_retries as usize) < opts.max_transient_attempts
                                 && overall_started.elapsed() < opts.outage_budget
                             {
@@ -2434,7 +2440,7 @@ impl AlexLlmClient {
                         while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                             let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
                             let line = String::from_utf8_lossy(&line_bytes);
-                            if let Err(e) = process_sse_line(line.trim(), &mut acc, &mut on_event) {
+                            if let Err(e) = process_sse_line(line.trim(), self.config.api_key.as_deref(), &mut acc, &mut on_event) {
                                 stream_err = Some(format!("{e:#}"));
                                 break;
                             }
@@ -2452,7 +2458,7 @@ impl AlexLlmClient {
             }
             if stream_err.is_none() && !raw_buf.is_empty() {
                 let line = String::from_utf8_lossy(&raw_buf);
-                if let Err(e) = process_sse_line(line.trim(), &mut acc, &mut on_event) {
+                if let Err(e) = process_sse_line(line.trim(), self.config.api_key.as_deref(), &mut acc, &mut on_event) {
                     stream_err = Some(format!("{e:#}"));
                 }
             }
@@ -2531,7 +2537,7 @@ impl AlexLlmClient {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("GET {url} failed ({status}): {}", body.chars().take(300).collect::<String>());
+            bail!("GET {url} failed ({status}): {}", self.hide_key(&body).chars().take(300).collect::<String>());
         }
         let v: Value = serde_json::from_str(&body).context("parsing /models response")?;
         let mut ids: Vec<String> = v
@@ -2574,7 +2580,26 @@ pub fn compute_retry_delay(
     Duration::from_millis(jittered).min(max).min(remaining_budget)
 }
 
-fn process_sse_line(line: &str, acc: &mut SseAccumulator, on_event: &mut impl FnMut(StreamEvent<'_>)) -> Result<()> {
+/// Replace `key` in `text`, also in its JSON-escaped forms. The marker uses square brackets because
+/// the TUI's markdown drops `<..>`. Values under 8 characters are local placeholders such as `none`,
+/// and hiding those would garble the message.
+fn hide_key(text: &str, key: Option<&str>) -> String {
+    let Some(key) = key.map(str::trim).filter(|k| k.len() >= 8) else {
+        return text.to_string();
+    };
+    let quoted = Value::from(key).to_string();
+    let escaped = &quoted[1..quoted.len() - 1];
+    text.replace(key, "[key hidden]")
+        .replace(escaped, "[key hidden]")
+        .replace(&escaped.replace('/', "\\/"), "[key hidden]")
+}
+
+fn process_sse_line(
+    line: &str,
+    key: Option<&str>,
+    acc: &mut SseAccumulator,
+    on_event: &mut impl FnMut(StreamEvent<'_>),
+) -> Result<()> {
     if line.is_empty() || line.starts_with(':') {
         return Ok(());
     }
@@ -2588,9 +2613,9 @@ fn process_sse_line(line: &str, acc: &mut SseAccumulator, on_event: &mut impl Fn
         acc.saw_done = true;
         return Ok(());
     }
-    let v: Value = serde_json::from_str(data).with_context(|| format!("malformed SSE data frame: {}", data.chars().take(200).collect::<String>()))?;
+    let v: Value = serde_json::from_str(data).with_context(|| format!("malformed SSE data frame: {}", hide_key(data, key).chars().take(200).collect::<String>()))?;
     if let Some(err) = v.get("error") {
-        bail!("LLM stream error: {err}");
+        bail!("LLM stream error: {}", hide_key(&err.to_string(), key));
     }
     acc.feed_json(&v, on_event);
     Ok(())
@@ -2919,7 +2944,7 @@ mod tests {
         let mut seen_r = String::new();
         let mut seen_c = String::new();
         for l in lines {
-            process_sse_line(l, &mut acc, &mut |ev| match ev {
+            process_sse_line(l, None, &mut acc, &mut |ev| match ev {
                 StreamEvent::ReasoningDelta(s) => seen_r.push_str(s),
                 StreamEvent::ContentDelta(s) => seen_c.push_str(s),
                 StreamEvent::RetryIncident(_) => {}
@@ -3207,7 +3232,7 @@ mod tests {
             r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
             "data: [DONE]",
         ] {
-            process_sse_line(l, &mut acc, &mut |_| {}).unwrap();
+            process_sse_line(l, None, &mut acc, &mut |_| {}).unwrap();
         }
         let res = acc.finish();
         assert_eq!(res.tool_calls[0].name, "bash");
@@ -3300,6 +3325,59 @@ mod tests {
         assert!(matches!(err.downcast_ref::<LlmError>(), Some(LlmError::StreamIncomplete { .. })));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_error_or_retry_record_contains_a_key_echoed_by_the_endpoint() {
+        const KEY: &str = "echoed/secret-key-0123456789";
+        // The long prefixes put the key across the limits where error text is cut.
+        let long = |n: usize| format!("{} {KEY}", "x".repeat(n));
+        let escaped = KEY.replace('/', "\\/");
+        for (name, status, kind, body) in [
+            ("fatal", 401, "application/json", format!("{{\"error\":\"bad {KEY}\"}}")),
+            ("escaped slash", 401, "application/json", format!("{{\"error\":\"bad {escaped}\"}}")),
+            ("cut", 401, "text/plain", long(390)),
+            ("overflow", 400, "text/plain", format!("maximum context length is 1000 tokens {KEY}")),
+            ("retryable", 500, "text/plain", KEY.to_string()),
+            ("json error", 200, "application/json", format!("{{\"error\":\"bad {KEY}\"}}")),
+            ("stream error", 200, "text/event-stream", format!("data: {{\"error\":\"bad {KEY}\"}}\n\n")),
+            ("malformed frame", 200, "text/event-stream", format!("data: {}\n\n", long(190))),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let _ = read_http_request_body(&mut s).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+            cfg.api_key = Some(KEY.into());
+            let client = AlexLlmClient::new(cfg).unwrap();
+            let opts = StreamTurnOpts {
+                max_transient_attempts: 1,
+                retry_base_delay: Duration::from_millis(1),
+                ..StreamTurnOpts::default()
+            };
+            let mut records = String::new();
+            let err = client
+                .stream_turn_with_opts(&[ChatMessage::user_text("hi")], &[], opts, |ev| {
+                    if let StreamEvent::RetryIncident(inc) = ev {
+                        records.push_str(&inc.detail);
+                    }
+                })
+                .await
+                .unwrap_err();
+            let text = format!("{err:#} {err:?} {records}");
+            assert!(!text.contains("echoed"), "{name}: {text}");
+            assert!(text.contains("[key"), "{name}: the test must reach the echoed key: {text}");
+            server.abort();
+        }
     }
 
     #[tokio::test]

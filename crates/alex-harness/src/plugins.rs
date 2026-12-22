@@ -121,6 +121,16 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
     },
 ];
 
+/// Official plugins that Alex releases do not include yet: they run only from a local build.
+const UNPUBLISHED_PLUGINS: &[&str] = &["vault"];
+
+impl OfficialPluginSpec {
+    /// True when Alex releases include this plugin, so it can be downloaded.
+    pub fn is_published(&self) -> bool {
+        !UNPUBLISHED_PLUGINS.contains(&self.name)
+    }
+}
+
 pub fn lookup_official_plugin(name_or_cmd: &str) -> Option<&'static OfficialPluginSpec> {
     let key = name_or_cmd.trim().to_ascii_lowercase();
     OFFICIAL_PLUGINS
@@ -239,6 +249,9 @@ pub struct PluginStatusEntry {
     pub summary: String,
     pub official: bool,
     pub installed: bool,
+    /// False when the plugin is neither installed nor included in Alex releases.
+    #[serde(default)]
+    pub available: bool,
     pub path: Option<String>,
     pub builtin_transition: bool,
 }
@@ -259,6 +272,7 @@ pub fn list_plugins_status_in(dir: &Path) -> Vec<PluginStatusEntry> {
             summary: spec.summary.to_string(),
             official: true,
             installed: resolved.is_some(),
+            available: resolved.is_some() || spec.is_published(),
             path: resolved.map(|p| p.display().to_string()),
             builtin_transition: spec.builtin_transition,
         });
@@ -290,6 +304,7 @@ pub fn list_plugins_status_in(dir: &Path) -> Vec<PluginStatusEntry> {
                 summary: "Installed third-party plugin".to_string(),
                 official: false,
                 installed: true,
+                available: true,
                 path: Some(p.display().to_string()),
                 builtin_transition: false,
             });
@@ -414,6 +429,9 @@ pub fn format_available_capabilities_index_with_servers(
         out.push("Unlockable official plugins (auto-unlock via `unlock_plugin`, or pair any external MCP tool by asking):".to_string());
         for p in OFFICIAL_PLUGINS {
             let installed = resolve_plugin_binary_in(plugins_root, p.name).is_some();
+            if !installed && !p.is_published() {
+                continue;
+            }
             let state = if installed {
                 "unlocked"
             } else if p.builtin_transition {
@@ -614,6 +632,9 @@ pub async fn ensure_official_plugin_unlocked(name: &str, opts: &UnlockOptions) -
     };
     if let Some(existing) = resolve_plugin_binary_in(&opts.plugins_dir, spec.name) {
         return Ok(UnlockOutcome::AlreadyInstalled(existing));
+    }
+    if !spec.is_published() {
+        bail!("`{}` is not available yet: Alex releases do not include it", spec.name);
     }
     if opts.plugins_locked {
         bail!(
@@ -869,6 +890,7 @@ mod tests {
         assert!(unlocked.contains("<available_capabilities>"));
         assert!(unlocked.contains("`mcp`"));
         assert!(unlocked.contains("`sandbox`"));
+        assert!(!unlocked.contains("`vault`"), "vault cannot be unlocked yet");
 
         fs::write(
             &cache,
