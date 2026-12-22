@@ -288,6 +288,29 @@ async fn edit_v2_supports_atomic_multi_hunk_line_hint_reindent_and_stale_guard()
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// Send `chars`, then keep polling until `done` accepts everything printed since. One `bash_input`
+/// call may return as soon as the terminal goes quiet, which can be right after the echo of the input.
+#[cfg(unix)]
+async fn bash_input_until(ctx: &ToolContext, sid: &str, chars: &str, done: impl Fn(&str) -> bool) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut seen = String::new();
+    let mut chars = chars;
+    loop {
+        let step = ctx
+            .execute("bash_input", &json!({"session_id": sid, "chars": chars, "yield_ms": 2000}).to_string())
+            .await;
+        seen.push_str(&step.output);
+        seen.push('\n');
+        assert!(step.ok, "{seen}");
+        if done(&seen) {
+            return seen;
+        }
+        assert!(step.output.contains("status=running"), "session ended early: {seen}");
+        assert!(std::time::Instant::now() < deadline, "timed out: {seen}");
+        chars = "";
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_pty_and_bash_input_drive_interactive_python_repl() {
@@ -308,15 +331,10 @@ async fn bash_pty_and_bash_input_drive_interactive_python_repl() {
         .unwrap()
         .to_string();
 
-    let step = ctx
-        .execute("bash_input", &json!({"session_id": sid, "chars": "print(19 * 23)\n", "yield_ms": 2000}).to_string())
-        .await;
-    assert!(step.ok && step.output.contains("437"), "{}", step.output);
+    bash_input_until(&ctx, &sid, "print(19 * 23)\n", |out| out.contains("437")).await;
 
-    let exit = ctx
-        .execute("bash_input", &json!({"session_id": sid, "chars": "exit(0)\n", "yield_ms": 2000}).to_string())
-        .await;
-    assert!(exit.ok && exit.output.contains("status=exited") && exit.output.contains("exit_code=0"), "{}", exit.output);
+    let exit = bash_input_until(&ctx, &sid, "exit(0)\n", |out| out.contains("status=exited")).await;
+    assert!(exit.contains("exit_code=0"), "{exit}");
 
     let _ = std::fs::remove_dir_all(&ws);
 }
