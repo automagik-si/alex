@@ -55,3 +55,6 @@ While working, test the crate you changed: `cargo test -p <crate>`. Before openi
 Merges to `dev` publish a release on their own; a newer merge replaces one that is still building. The patch number is
 counted from the commits (`scripts/version.sh`), so never edit it. To start a new minor version, set `version` in the
 root `Cargo.toml` to `X.Y.0` in a pull request.
+
+GitHub builds and publishes Linux only. A Mac then runs `scripts/release-mac.sh`, which adds the macOS build to the same
+release. Until it finishes, `alex update` on macOS reports that the release has no prebuilt archive.
