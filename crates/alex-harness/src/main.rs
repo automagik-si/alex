@@ -12,7 +12,7 @@ use alex_agentd::alex_llm::{
 };
 use alex_agentd::auth::{
     DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
-    load_credentials, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
+    env_base_url, load_config_api_base, load_credentials, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
     save_config_api_base,
     save_credentials, save_direct_api_key,
 };
@@ -759,7 +759,12 @@ async fn device_sign_in(opts: &DeviceLoginOptions) -> Result<String> {
     {
         Ok(res) => {
             // Endpoint first: a saved token without its endpoint would be sent to another host.
-            if !is_hosted_gateway(&res.base_url) {
+            // An endpoint saved by an earlier account is replaced; the hosted default needs no file.
+            let must_save = match load_config_api_base(None) {
+                Some(saved) => saved != res.base_url,
+                None => !is_hosted_gateway(&res.base_url),
+            };
+            if must_save {
                 save_config_api_base(&res.base_url, None)
                     .with_context(|| format!("not signed in: could not save your endpoint {}", res.base_url))?;
             }
@@ -775,6 +780,14 @@ async fn device_sign_in(opts: &DeviceLoginOptions) -> Result<String> {
                 mask_secret(&creds.api_key),
                 path.display()
             );
+            if let Some((var, url)) = env_base_url()
+                && !same_origin(&url, &res.base_url)
+            {
+                println!(
+                    "note: `{var}` points to another host and wins over your account's endpoint {}. Unset it to use your account.",
+                    res.base_url
+                );
+            }
             println!("Try: alex models  or  alex \"hello\"");
             Ok(res.base_url)
         }

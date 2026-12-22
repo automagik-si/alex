@@ -255,7 +255,7 @@ pub fn save_credentials(creds: &AlexCredentials, base_dir: Option<&Path>) -> Res
     Ok(path)
 }
 
-/// Preserve existing keys in `config.json` while updating `api_base` if device login returned a non-default URL.
+/// Preserve existing keys in `config.json` while updating `api_base` to the endpoint that device login returned.
 pub fn save_config_api_base(api_base: &str, base_dir: Option<&Path>) -> Result<PathBuf> {
     let dir = match base_dir {
         Some(d) => d.to_path_buf(),
@@ -325,23 +325,32 @@ pub fn load_config_api_base(base_dir: Option<&Path>) -> Option<String> {
     load_config_api_base_from(primary.as_deref(), legacy.as_deref())
 }
 
-fn resolve_base_url_with<F>(mut env_lookup: F, base_dir: Option<&Path>) -> String
+fn env_base_url_with<F>(mut env_lookup: F) -> Option<(&'static str, String)>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    for key in [
-        "ALEX_BASE_URL",
-        "AUTOMAGIK_LLM_BASE_URL",
-        "AUTOMAGIK_LLM_GATEWAY_URL",
-    ] {
-        if let Some(val) = env_lookup(key) {
+    ["ALEX_BASE_URL", "AUTOMAGIK_LLM_BASE_URL", "AUTOMAGIK_LLM_GATEWAY_URL"]
+        .into_iter()
+        .find_map(|key| {
+            let val = env_lookup(key)?;
             let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    load_config_api_base(base_dir).unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+            (!trimmed.is_empty()).then(|| (key, trimmed.to_string()))
+        })
+}
+
+/// The environment variable that sets the API base URL, if any, and its value.
+pub fn env_base_url() -> Option<(&'static str, String)> {
+    env_base_url_with(|k| std::env::var(k).ok())
+}
+
+fn resolve_base_url_with<F>(env_lookup: F, base_dir: Option<&Path>) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    env_base_url_with(env_lookup)
+        .map(|(_, url)| url)
+        .or_else(|| load_config_api_base(base_dir))
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
 }
 
 /// Resolve the OpenAI-compatible API base URL with strict precedence:

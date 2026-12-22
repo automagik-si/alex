@@ -417,3 +417,71 @@ fn login_fails_when_it_cannot_save_the_endpoint() {
         "a token without its endpoint would go to another host"
     );
 }
+
+/// A tenant endpoint left behind by an earlier account must not receive the next account's token.
+#[test]
+fn switching_to_a_hosted_account_replaces_the_saved_tenant_endpoint() {
+    for (name, dir) in [("switch", "alex"), ("switch-legacy", ".config/alex")] {
+        let f = Fixture::new(name, Some(HOSTED));
+        let old = json!({"api_base": f.url, "theme": "warm"}).to_string();
+        std::fs::create_dir_all(f.home.join(dir)).unwrap();
+        std::fs::write(f.home.join(dir).join("config.json"), old).unwrap();
+
+        let login = f.run(&["login", "--no-browser"], &[]);
+        assert!(login.ok, "{}", login.stderr);
+        assert!(!login.stdout.contains("ALEX_BASE_URL"), "{}", login.stdout);
+        f.seen();
+
+        // The old tenant is this server; the hosted gateway shows up only as a refused proxy CONNECT.
+        f.run(&["models"], &[]);
+        let seen = f.seen();
+        assert!(
+            !seen.iter().any(|r| r.contains(LOGIN_TOKEN)),
+            "{name}: new token sent to the old host: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|r| r.starts_with("CONNECT llm.automagik.si:443")),
+            "{name}: {seen:?}"
+        );
+        if dir == "alex" {
+            let config = std::fs::read_to_string(f.home.join("alex/config.json")).unwrap();
+            assert!(config.contains("warm"), "other settings are kept: {config}");
+        }
+    }
+}
+
+#[test]
+fn a_first_hosted_login_creates_no_config_file() {
+    let f = Fixture::new("no-config", Some(HOSTED));
+    assert!(f.run(&["login", "--no-browser"], &[]).ok);
+    assert!(f.home.join("alex/credentials.json").exists());
+    assert!(!f.home.join("alex/config.json").exists());
+}
+
+#[test]
+fn login_names_an_environment_endpoint_on_another_host() {
+    let f = Fixture::new("env-endpoint", Some(HOSTED));
+    let notes = |env: &[(&str, &str)]| {
+        let out = f.run(&["login", "--no-browser"], env);
+        assert!(out.ok, "{}", out.stderr);
+        out.stdout
+            .lines()
+            .filter(|l| l.starts_with("note:"))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    for var in [
+        "ALEX_BASE_URL",
+        "AUTOMAGIK_LLM_BASE_URL",
+        "AUTOMAGIK_LLM_GATEWAY_URL",
+    ] {
+        let shown = notes(&[(var, &f.url)]);
+        assert!(
+            shown.len() == 1 && shown[0].contains(&format!("`{var}`")),
+            "{var}: {shown:?}"
+        );
+    }
+    assert!(notes(&[]).is_empty());
+    assert!(notes(&[("ALEX_BASE_URL", "https://llm.automagik.si:443/v1/")]).is_empty());
+}
