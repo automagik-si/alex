@@ -174,6 +174,12 @@ install_compat_alias() {
   echo "Linked $PREFIX/alex-harness -> alex"
 }
 
+not_ready() {
+  echo "error: the macOS build of ${1} is not ready yet; nothing was installed. Try again in a few minutes," >&2
+  echo "or build it yourself with --from-source." >&2
+  exit 1
+}
+
 try_prebuilt_install() {
   local target tag base_url asset tarball sums tmp legacy_archive
   target="$(detect_target)"
@@ -222,14 +228,23 @@ try_prebuilt_install() {
       asset="alex-harness-${tag}-${target}.tar.gz"
       tarball="${CLEANUP_DIR}/${asset}"
       legacy_archive=1
-      curl -fsSL "${base_url}/${asset}" -o "$tarball" || return 1
+      if ! curl -fsSL "${base_url}/${asset}" -o "$tarball"; then
+        # macOS builds are added to a release shortly after Linux is published.
+        [ "$target" = "aarch64-apple-darwin" ] && not_ready "$tag"
+        return 1
+      fi
     fi
   fi
 
-  if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$sums"; then
-    verify_sha256 "$tarball" "$sums" || return 1
-    echo "SHA-256 verified."
+  if ! curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$sums"; then
+    echo "error: could not download SHA256SUMS.txt for ${tag}; refusing to install unverified binaries." >&2
+    exit 1
   fi
+  if ! verify_sha256 "$tarball" "$sums"; then
+    [ "$target" = "aarch64-apple-darwin" ] && not_ready "$tag"
+    exit 1
+  fi
+  echo "SHA-256 verified."
 
   tmp="${CLEANUP_DIR}/extract"
   mkdir -p "$tmp" "$PREFIX"

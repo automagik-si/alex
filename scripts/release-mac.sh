@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the macOS (Apple Silicon) assets of a published release on this Mac, upload them, and start
-# release-macos.yml to sign them. Does nothing when the release already has them.
+# release-macos.yml to sign them. Does nothing when the release is finished, and only restarts the
+# signing when the assets are already uploaded.
 #
 #   scripts/release-mac.sh            # the latest release
 #   scripts/release-mac.sh v0.6.12    # a specific one
@@ -16,12 +17,28 @@ cache="${ALEX_RELEASE_CACHE:-$HOME/Library/Caches/alex-release}"
 [ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ] || { echo "release-mac.sh: needs an Apple Silicon Mac" >&2; exit 1; }
 cd "$(git rev-parse --show-toplevel)"
 
+sign() {
+  local active
+  active="$(gh run list --repo "$repo" --workflow release-macos.yml --limit 10 --json status --jq '[.[] | select(.status != "completed")] | length')"
+  if [ "$active" -gt 0 ]; then
+    echo "release-macos.yml is already running or queued."
+    return
+  fi
+  gh workflow run release-macos.yml --repo "$repo" -f tag="$1"
+}
+
 tag="${1:-$(gh release view --repo "$repo" --json tagName --jq .tagName)}"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release-mac.sh: not a release tag: '${tag}'" >&2; exit 1; }
 archive="alex-${tag}-${target}.tar.gz"
 sums="$(gh release download "$tag" --repo "$repo" --pattern SHA256SUMS.txt --output -)"
-if [ -z "${SKIP_UPLOAD:-}" ] && [[ "$sums" == *"$archive"* ]]; then
-  exit 0
+if [ -z "${SKIP_UPLOAD:-}" ]; then
+  # release-add-macos.sh replaces SHA256SUMS.txt last, so an entry there means everything is done.
+  [[ "$sums" != *"$archive"* ]] || exit 0
+  uploaded="$(gh release view "$tag" --repo "$repo" --json assets --jq "[.assets[].name | select(endswith(\"${target}\") or . == \"${archive}\")] | length")"
+  if [ "$uploaded" -eq $((${#plugins[@]} + 1)) ]; then
+    sign "$tag"
+    exit 0
+  fi
 fi
 
 mkdir -p "$cache"
@@ -80,5 +97,5 @@ if [ -n "${SKIP_UPLOAD:-}" ]; then
   exit 0
 fi
 gh release upload "$tag" "$dist"/* --repo "$repo" --clobber
-gh workflow run release-macos.yml --repo "$repo" -f tag="$tag"
+sign "$tag"
 echo "$(date '+%F %T') uploaded ${tag}; release-macos.yml will sign it."
