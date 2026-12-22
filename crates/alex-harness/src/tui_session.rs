@@ -40,6 +40,7 @@ use crate::gate::GateConfig;
 use crate::live_view::LiveView;
 use crate::roles::RolePolicy;
 use crate::session_log::SessionLog;
+use crate::sign_in::run_failure_message;
 use crate::skills::SkillRegistry;
 use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, tool_definitions};
@@ -52,6 +53,8 @@ const INTERRUPTED_BY_USER_MARKER: &str = "[interrupted by user]";
 #[derive(Debug, Clone)]
 pub struct TuiSessionOptions {
     pub llm: AlexLlmConfig,
+    /// Where `llm.api_key` came from (label from `resolve_api_key_with_source`).
+    pub api_key_source: Option<String>,
     pub workspace: PathBuf,
     pub sessions_root: PathBuf,
     pub system_prompt: Option<String>,
@@ -133,7 +136,7 @@ pub async fn run_tui_backend(
     let mut submission_seq: u64 = 0;
 
     struct InFlight {
-        handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64, String)>)>,
+        handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64, String, String)>)>,
         rollback_messages: Vec<ChatMessage>,
         rollback_tokens: u64,
         progress: Arc<Mutex<TurnProgress>>,
@@ -324,15 +327,24 @@ pub async fn run_tui_backend(
                         g.drain(..).map(|(raw, _)| raw).collect()
                     };
                     match joined {
-                        Ok((new_msgs, new_tokens, Ok((turns, wall_ms, status)))) => {
+                        Ok((new_msgs, new_tokens, Ok((turns, wall_ms, status, final_answer)))) => {
                             messages = new_msgs;
                             known_input_tokens = new_tokens;
-                            if status != "completed" && status != "ok" {
-                                let _ = ev_tx.send(TuiEvent::SystemNotice(format!(
-                                    "Turn ended with status `{status}`."
+                            if status == "llm_error" {
+                                let _ = ev_tx.send(TuiEvent::RunError(run_failure_message(
+                                    &status,
+                                    &final_answer,
+                                    &opts.llm,
+                                    opts.api_key_source.as_deref(),
                                 )));
+                            } else {
+                                if status != "completed" && status != "ok" {
+                                    let _ = ev_tx.send(TuiEvent::SystemNotice(format!(
+                                        "Turn ended with status `{status}`."
+                                    )));
+                                }
+                                let _ = ev_tx.send(TuiEvent::RunComplete { turns, wall_ms });
                             }
-                            let _ = ev_tx.send(TuiEvent::RunComplete { turns, wall_ms });
                         }
                         Ok((_new_msgs, _new_tokens, Err(err))) => {
                             messages = flight.rollback_messages;
@@ -570,7 +582,7 @@ pub async fn run_tui_backend(
                         &mut turn_tokens,
                     )
                     .await
-                    .map(|out| (out.turns, started.elapsed().as_millis() as u64, out.status));
+                    .map(|out| (out.turns, started.elapsed().as_millis() as u64, out.status, out.final_answer));
                     (turn_messages, turn_tokens, res)
                 });
                 active = Some(InFlight {
@@ -2228,6 +2240,7 @@ mod tests {
         llm.api_key = Some("test".into());
         let opts = TuiSessionOptions {
             llm,
+            api_key_source: None,
             workspace: ws.clone(),
             sessions_root: dir.join("sessions"),
             system_prompt: Some("Be brief.".into()),
@@ -2315,6 +2328,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tui_backend_shows_the_cause_and_next_step_of_a_rejected_key() {
+        let dir = std::env::temp_dir().join(format!("alex-tui-401-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_req_json(&mut s).await;
+            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbad key";
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::Low);
+        llm.api_key = Some("test".into());
+        let opts = TuiSessionOptions {
+            llm,
+            api_key_source: Some("env:OPENAI_API_KEY".into()),
+            workspace: dir.join("ws"),
+            sessions_root: dir.join("sessions"),
+            system_prompt: Some("Be brief.".into()),
+            enable_tools: false,
+            enable_subagents: false,
+            visual_qc: false,
+            no_visual_verifier: false,
+            max_turns: 4,
+            max_parallel: 1,
+            fast: false,
+            role_policy: RolePolicy::default(),
+            compact_at_tokens: None,
+            max_media_request_bytes: None,
+        };
+        let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-401").unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let backend = tokio::spawn(run_tui_backend(opts, "tui-401".into(), log, cmd_rx, ev_tx));
+        cmd_tx.send(TuiCommand::Submit { text: "hello".into(), file_mentions: vec![] }).unwrap();
+
+        let shown = loop {
+            match ev_rx.recv().await.unwrap() {
+                TuiEvent::RunError(msg) => break msg,
+                TuiEvent::RunComplete { .. } => panic!("a rejected key must not look like a finished turn"),
+                _ => {}
+            }
+        };
+        assert!(shown.contains("HTTP 401") && shown.contains("Unset or update `OPENAI_API_KEY`"), "{shown}");
+
+        drop(cmd_tx);
+        backend.await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn tui_backend_cancel_mid_stream_preserves_user_turn_and_partial_context() {
         let dir = std::env::temp_dir().join(format!("alex-tui-cancel-stream-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2384,6 +2451,7 @@ mod tests {
         llm.api_key = Some("test".into());
         let opts = TuiSessionOptions {
             llm,
+            api_key_source: None,
             workspace: ws.clone(),
             sessions_root: dir.join("sessions"),
             system_prompt: Some("Be brief.".into()),
@@ -2523,6 +2591,7 @@ mod tests {
         llm.api_key = Some("test".into());
         let opts = TuiSessionOptions {
             llm,
+            api_key_source: None,
             workspace: ws.clone(),
             sessions_root: dir.join("sessions"),
             system_prompt: Some("Be brief.".into()),

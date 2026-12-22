@@ -18,6 +18,7 @@ pub mod pty_exec;
 pub mod roles;
 pub mod runtime_token;
 pub mod session_log;
+pub mod sign_in;
 pub mod skills;
 pub mod task_types;
 pub mod tools;
