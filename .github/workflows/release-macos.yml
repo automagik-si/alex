@@ -1,0 +1,32 @@
+name: Release macOS
+
+# Adds the macOS assets to a published release. scripts/release-mac.sh builds and uploads them on a
+# Mac, then starts this workflow, because the signing key exists only as a GitHub secret.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag whose macOS assets are already uploaded (e.g. v0.6.12)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check, sum, sign and publish the macOS assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SIGNING_KEY_PEM: ${{ secrets.ALEX_PLUGIN_SIGNING_KEY_PEM }}
+        run: scripts/release-add-macos.sh "$TAG"

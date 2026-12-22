@@ -72,6 +72,8 @@ jobs:
             echo "publish_edge=${PUBLISH_EDGE}"
           } >> "$GITHUB_OUTPUT"
 
+  # Linux only. macOS is built on a Mac by scripts/release-mac.sh and added to the published
+  # release by release-macos.yml, so a missing Mac never holds back a release.
   build:
     needs: meta
     strategy:
@@ -84,9 +86,6 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             musl: true
-          - os: macos-15
-            target: aarch64-apple-darwin
-            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -260,7 +259,7 @@ jobs:
           fi
 
           if [ "$PUBLISH_EDGE" = "true" ]; then
-            NOTES="$(printf 'Rolling prebuilt binaries built automatically from `dev` commit `%s` (%s; Linux x86_64 + macOS Apple Silicon arm64).\n\nInstall without compiling:\n```bash\ncurl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge\n```' "$COMMIT_SHA" "$TAG")"
+            NOTES="$(printf 'Rolling prebuilt binaries built automatically from `dev` commit `%s` (%s; Linux x86_64; macOS Apple Silicon arm64 follows shortly after).\n\nInstall without compiling:\n```bash\ncurl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge\n```' "$COMMIT_SHA" "$TAG")"
             # Move rolling 'edge' tag to the built commit
             git tag -f edge "$COMMIT_SHA"
             git push origin refs/tags/edge --force
