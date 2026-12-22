@@ -9895,13 +9895,7 @@ mod tests {
             h.token
         );
         sse_sock.write_all(sse_req.as_bytes()).await.unwrap();
-        let mut buf = vec![0u8; 8192];
-        let n1 = tokio::time::timeout(Duration::from_secs(3), sse_sock.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let initial_chunk = String::from_utf8_lossy(&buf[..n1]).into_owned();
-        assert!(initial_chunk.contains("event: snapshot"), "missing snapshot frame: {initial_chunk}");
+        let initial_chunk = read_sse_event(&mut sse_sock, "snapshot").await;
         assert!(initial_chunk.contains(&job_id), "snapshot missing created job: {initial_chunk}");
 
         // Malformed double-cancel path MUST be rejected (400), NOT cancel the job!
@@ -9946,12 +9940,7 @@ mod tests {
         .await;
         assert_eq!(cc, 200, "cancel failed: {bc}");
 
-        let n2 = tokio::time::timeout(Duration::from_secs(3), sse_sock.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let cancel_chunk = String::from_utf8_lossy(&buf[..n2]).into_owned();
-        assert!(cancel_chunk.contains("event: job.cancelled"), "missing live cancel SSE: {cancel_chunk}");
+        let cancel_chunk = read_sse_event(&mut sse_sock, "job.cancelled").await;
         assert!(cancel_chunk.contains(&job_id));
         assert!(cancel_chunk.contains("\"seq\":"), "missing monotonic seq in SSE: {cancel_chunk}");
 
@@ -10677,6 +10666,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Read until one whole `event` frame has arrived, returning everything read. The headers and
+    /// the first event are not guaranteed to come in one read.
+    async fn read_sse_event(stream: &mut tokio::net::TcpStream, event: &str) -> String {
+        let name = format!("event: {event}\n");
+        let mut raw = Vec::new();
+        let mut buf = vec![0u8; 8192];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if text.find(&name).is_some_and(|at| text[at..].contains("\n\n")) {
+                return text;
+            }
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for SSE `{event}`: {text}"))
+                .unwrap();
+            assert!(n > 0, "SSE closed before `{event}`: {text}");
+            raw.extend_from_slice(&buf[..n]);
+        }
+    }
+
     #[tokio::test]
     async fn flight_recorder_end_user_isolation_doctor_bundle_and_sse_auth_revocation_e2e() {
         let tmp = short_test_tmp("fr-e2e");
@@ -10752,13 +10762,8 @@ mod tests {
             "GET /_alex/flight-recorder/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\n\r\n"
         );
         sse.write_all(sse_req.as_bytes()).await.unwrap();
-        let mut first_buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut first_buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let first_chunk = String::from_utf8_lossy(&first_buf[..n]);
-        assert!(first_chunk.contains("200 OK") && first_chunk.contains("event: snapshot"), "sse init: {first_chunk}");
+        let first_chunk = read_sse_event(&mut sse, "snapshot").await;
+        assert!(first_chunk.contains("200 OK"), "sse init: {first_chunk}");
 
         // Now revoke session via POST /_alex/auth/logout -> open SSE MUST close immediately!
         let logout_raw = format!(
@@ -10917,16 +10922,8 @@ mod tests {
             "GET /_alex/jobs/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\n\r\n"
         );
         sse.write_all(sse_req.as_bytes()).await.unwrap();
-        let mut first_buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut first_buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let first_chunk = String::from_utf8_lossy(&first_buf[..n]);
-        assert!(
-            first_chunk.contains("200 OK") && first_chunk.contains("event: snapshot"),
-            "jobs sse init: {first_chunk}"
-        );
+        let first_chunk = read_sse_event(&mut sse, "snapshot").await;
+        assert!(first_chunk.contains("200 OK"), "jobs sse init: {first_chunk}");
 
         let logout_raw = format!(
             "POST /_alex/auth/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Alex-Csrf: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -11417,13 +11414,7 @@ mod tests {
         );
         let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
         sse.write_all(sse_raw.as_bytes()).await.unwrap();
-        let mut snap_buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut snap_buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let snap_text = String::from_utf8_lossy(&snap_buf[..n]);
-        assert!(snap_text.contains("event: snapshot"), "expected SSE snapshot, got: {snap_text}");
+        let snap_text = read_sse_event(&mut sse, "snapshot").await;
         assert!(snap_text.contains("conv-live-1"));
 
         let (st_out, _, _) = cookie_req(
@@ -11547,12 +11538,7 @@ mod tests {
         );
         let mut sse_exp = tokio::net::TcpStream::connect(addr).await.unwrap();
         sse_exp.write_all(sse_exp_raw.as_bytes()).await.unwrap();
-        let mut exp_snap = vec![0u8; 4096];
-        let n_exp = tokio::time::timeout(Duration::from_secs(2), sse_exp.read(&mut exp_snap))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&exp_snap[..n_exp]).contains("event: snapshot"));
+        read_sse_event(&mut sse_exp, "snapshot").await;
         let mut exp_tail = Vec::new();
         let exp_eof = tokio::time::timeout(Duration::from_secs(2), sse_exp.read_to_end(&mut exp_tail)).await;
         assert!(exp_eof.is_ok(), "conversations SSE MUST terminate deterministically on cookie expiry");
@@ -12629,16 +12615,10 @@ mod tests {
             "GET /_alex/connect/extract/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\n\r\n"
         );
         sse.write_all(sse_req.as_bytes()).await.unwrap();
-        let mut first_buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut first_buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let first_chunk = String::from_utf8_lossy(&first_buf[..n]);
+        let first_chunk = read_sse_event(&mut sse, "snapshot").await;
         assert!(
             first_chunk.contains("200 OK")
                 && first_chunk.contains("text/event-stream")
-                && first_chunk.contains("event: snapshot")
                 && first_chunk.contains("{\"jobs\":[]}"),
             "extract SSE init failed: {first_chunk}"
         );
