@@ -252,9 +252,10 @@ pub fn save_credentials(creds: &AlexCredentials, base_dir: Option<&Path>) -> Res
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".credentials.json.tmp.{}.{seq}", std::process::id()));
 
+    // The file is 0600 before the rename, and nothing after it can fail: an error means that the
+    // old key is still in place, which callers rely on to put its endpoint back.
     write_private_file(&tmp, payload.as_bytes())?;
     fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    enforce_mode_0600(&path)?;
     Ok(path)
 }
 
@@ -274,12 +275,32 @@ pub fn save_config_api_base(api_base: &str, base_dir: Option<&Path>) -> Result<P
         _ => serde_json::Map::new(),
     };
     map.insert("api_base".to_string(), json!(api_base));
+    write_config(&path, map)?;
+    Ok(path)
+}
+
+fn write_config(path: &Path, map: serde_json::Map<String, Value>) -> Result<()> {
     let payload = serde_json::to_string_pretty(&Value::Object(map))? + "\n";
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".config.json.tmp.{}.{seq}", std::process::id()));
+    let tmp = path.with_file_name(format!(".config.json.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, payload.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(path)
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+/// Forget the saved `api_base`, wherever `load_config_api_base` would find one, and keep every other
+/// setting. Returns the endpoint that was in use, if any.
+pub fn clear_config_api_base(base_dir: Option<&Path>) -> Result<Option<String>> {
+    let was = load_config_api_base(base_dir);
+    let (primary, legacy) = config_dirs(base_dir);
+    for path in [primary, legacy].into_iter().flatten().map(|d| d.join("config.json")) {
+        if read_api_base_from_file(&path).is_some()
+            && let Value::Object(mut map) = serde_json::from_str(&fs::read_to_string(&path)?)?
+        {
+            map.remove("api_base");
+            write_config(&path, map)?;
+        }
+    }
+    Ok(was)
 }
 
 fn read_api_base_from_file(path: &Path) -> Option<String> {
@@ -314,6 +335,12 @@ fn load_config_api_base_from(primary_dir: Option<&Path>, legacy_dir: Option<&Pat
 /// Read persisted `api_base` from `~/.alex/config.json` (or `base_dir/config.json`),
 /// with silent fallback to legacy `~/.config/alex/config.json` when using the default home.
 pub fn load_config_api_base(base_dir: Option<&Path>) -> Option<String> {
+    let (primary, legacy) = config_dirs(base_dir);
+    load_config_api_base_from(primary.as_deref(), legacy.as_deref())
+}
+
+/// Where `config.json` is looked for: the config directory, then the legacy one.
+fn config_dirs(base_dir: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
     let primary = match base_dir {
         Some(d) => Some(d.to_path_buf()),
         None => alex_config_dir(),
@@ -325,7 +352,7 @@ pub fn load_config_api_base(base_dir: Option<&Path>) -> Option<String> {
     } else {
         None
     };
-    load_config_api_base_from(primary.as_deref(), legacy.as_deref())
+    (primary, legacy)
 }
 
 fn env_base_url_with<F>(mut env_lookup: F) -> Option<(&'static str, String)>

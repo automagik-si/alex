@@ -562,6 +562,229 @@ fn login_names_an_environment_endpoint_on_another_host() {
     assert!(notes(&[("ALEX_BASE_URL", "https://llm.automagik.si:443/v1/")]).is_empty());
 }
 
+const OWN_KEY: &str = "key-saved-by-hand";
+
+/// Saving a key keeps the endpoint, so the command must say where the key will go.
+#[test]
+fn saving_a_key_names_the_endpoint_that_will_receive_it() {
+    let f = Fixture::new("key-endpoint", None);
+    let login = |env: &[(&str, &str)]| {
+        let out = f.run(&["login", "--api-key", OWN_KEY], env);
+        assert!(out.ok, "{}", out.stderr);
+        assert!(!out.stdout.contains(OWN_KEY), "{}", out.stdout);
+        out.stdout
+    };
+    let config = f.home.join("alex/config.json");
+
+    let fresh = login(&[]);
+    assert!(fresh.contains(HOSTED), "{fresh}");
+    assert!(!config.exists(), "the default endpoint needs no file");
+
+    let old = json!({"api_base": f.url, "theme": "warm"}).to_string();
+    std::fs::write(&config, &old).unwrap();
+    let kept = login(&[]);
+    assert!(kept.contains(&f.url) && kept.contains("--base-url"), "{kept}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), old, "replacing a key keeps the endpoint");
+    f.seen();
+    f.run(&["models"], &[]);
+    let seen = f.seen();
+    assert!(seen.iter().any(|r| r.contains(OWN_KEY)), "the key goes to the endpoint named: {seen:?}");
+
+    assert!(!kept.contains("note:"), "{kept}");
+    let other = "https://other.example/v1";
+    for var in ["ALEX_BASE_URL", "AUTOMAGIK_LLM_BASE_URL", "AUTOMAGIK_LLM_GATEWAY_URL"] {
+        let shown = login(&[(var, other)]);
+        assert!(shown.contains(&format!("receive it: {other}\n")), "{shown}");
+        let note = shown.lines().find(|l| l.starts_with("note:")).unwrap_or_default();
+        assert!(note.contains(&format!("`{var}`")) && note.contains(&f.url), "{shown}");
+        assert!(!login(&[(var, &f.url)]).contains("note:"), "{var} agrees with the saved endpoint");
+    }
+
+    // A hand-edited endpoint can carry credentials of its own.
+    let secret = f.url.replace("http://", "http://me:hunter2@") + "?token=hunter3";
+    std::fs::write(&config, json!({"api_base": secret}).to_string()).unwrap();
+    let shown = login(&[]) + &login(&[("ALEX_BASE_URL", other)]) + &f.run(&["logout"], &[]).stdout;
+    assert!(shown.matches(&f.url).count() == 3 && !shown.contains("hunter"), "{shown}");
+}
+
+/// The old key must not end up next to the new endpoint, so a failed login puts the endpoint back.
+#[test]
+fn a_login_that_cannot_save_its_key_leaves_the_old_endpoint() {
+    let old = json!({"api_base": "https://old.example/v1", "theme": "warm"}).to_string();
+    for (name, args) in [
+        ("undo-key", &["login", "--api-key", OWN_KEY, "--base-url", "https://new.example/v1"][..]),
+        ("undo-browser", &["login", "--no-browser"][..]),
+    ] {
+        for has_config in [true, false] {
+            let f = Fixture::new(&format!("{name}-{has_config}"), None);
+            // The old key comes from the legacy directory; the current file cannot be replaced.
+            let legacy = f.home.join(".config/alex");
+            std::fs::create_dir_all(&legacy).unwrap();
+            std::fs::write(legacy.join("config.json"), &old).unwrap();
+            std::fs::write(legacy.join("credentials.json"), json!({"api_key": "old-tenant-key"}).to_string()).unwrap();
+            std::fs::create_dir_all(f.home.join("alex/credentials.json/in-the-way")).unwrap();
+            let config = f.home.join("alex/config.json");
+            if has_config {
+                std::fs::write(&config, &old).unwrap();
+            }
+
+            let out = f.run(args, &[]);
+            assert!(!out.ok && !out.stderr.contains(OWN_KEY), "{} {}", out.stdout, out.stderr);
+            assert_eq!(std::fs::read_to_string(&config).ok(), has_config.then(|| old.clone()), "{name}");
+            let whoami = f.run(&["whoami"], &[]).stdout;
+            assert!(whoami.contains("https://old.example/v1"), "{name}: {whoami}");
+            let mut left: Vec<_> = std::fs::read_dir(f.home.join("alex")).unwrap().flatten().map(|e| e.file_name()).collect();
+            left.retain(|n| n.to_string_lossy().starts_with(".config.json"));
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+    }
+}
+
+#[test]
+fn saving_a_key_warns_when_it_will_travel_unencrypted() {
+    let f = Fixture::new("cleartext", None);
+    for (url, warns) in [
+        ("http://gateway.example/v1", true),
+        ("http://192.168.0.7:8000/v1", true),
+        ("https://gateway.example/v1", false),
+        ("http://localhost:8000/v1", false),
+        ("http://127.0.0.1:8000/v1", false),
+        ("http://[::1]:8000/v1", false),
+    ] {
+        let set = f.run(&["login", "--api-key", OWN_KEY, "--base-url", url], &[]);
+        let kept = f.run(&["login", "--api-key", OWN_KEY], &[]);
+        for out in [set, kept] {
+            assert!(out.ok, "{url} is allowed: {}", out.stderr);
+            assert_eq!(out.stdout.contains("unencrypted"), warns, "{url}: {}", out.stdout);
+        }
+    }
+}
+
+#[test]
+fn no_command_prints_a_secret_kept_in_the_endpoint() {
+    let f = Fixture::new("endpoint-secrets", None);
+    let config = f.home.join("alex/config.json");
+    for (url, shown) in [
+        ("https://me:hunter2@gw.example/v1?token=hunter3#hunter4", "https://gw.example/v1"),
+        ("data:text/plain;secret=hunter5", "not a valid URL"),
+        ("mailto:me:hunter6@gw.example", "not a valid URL"),
+    ] {
+        for args in [&["login", "--api-key", OWN_KEY][..], &["whoami"], &["whoami", "--json"], &["logout"], &["whoami"]] {
+            // Logged out, `whoami` reads the endpoint from the environment.
+            let gone = !f.home.join("alex/credentials.json").exists() && args[0] == "whoami";
+            if !gone {
+                std::fs::write(&config, json!({"api_base": url}).to_string()).unwrap();
+            }
+            let env = [("ALEX_BASE_URL", url)];
+            let out = f.run(args, &env[..usize::from(gone)]);
+            assert!(out.stdout.contains(shown), "{args:?}: {}", out.stdout);
+            assert!(!(out.stdout + &out.stderr).contains("hunter"), "{args:?} leaks from {url}");
+        }
+    }
+}
+
+/// Leaving a tenant and pasting a hosted key must not send that key to the tenant.
+#[test]
+fn logout_forgets_the_endpoint_so_the_next_key_does_not_go_there() {
+    for (name, dir) in [("logout", "alex"), ("logout-legacy", ".config/alex")] {
+        for by_login in [true, false] {
+            let f = Fixture::new(&format!("{name}-{by_login}"), None);
+            let config = f.home.join(dir).join("config.json");
+            std::fs::create_dir_all(f.home.join(dir)).unwrap();
+            let old = json!({"api_base": f.url, "theme": "warm"}).to_string();
+            std::fs::write(&config, &old).unwrap();
+            if by_login {
+                // Writes the same endpoint to the current config, next to any legacy one.
+                std::fs::write(f.home.join("alex/config.json"), &old).unwrap();
+                assert!(f.run(&["login", "--no-browser"], &[]).ok);
+            }
+
+            let out = f.run(&["logout"], &[]);
+            assert!(out.ok && out.stdout.contains(&f.url), "{} {}", out.stdout, out.stderr);
+            assert!(files_with(&f.home.join(dir), &f.url).is_empty(), "{name}: endpoint kept");
+            assert!(!f.home.join("alex/credentials.json").exists());
+            let kept = std::fs::read_to_string(&config).unwrap();
+            assert!(kept.contains("warm"), "other settings are kept: {kept}");
+            let again = f.run(&["logout"], &[]);
+            assert!(again.ok && !again.stdout.contains("endpoint"), "{}", again.stdout);
+            f.seen();
+
+            let login = f.run(&["login", "--api-key", OWN_KEY], &[]);
+            assert!(login.ok && login.stdout.contains(HOSTED), "{} {}", login.stdout, login.stderr);
+            f.run(&["models"], &[]);
+            let seen = f.seen();
+            assert!(!seen.iter().any(|r| r.contains(OWN_KEY)), "{name}: key sent to the old tenant: {seen:?}");
+            assert!(seen.iter().any(|r| r.starts_with("CONNECT llm.automagik.si:443")), "{name}: {seen:?}");
+        }
+    }
+}
+
+#[test]
+fn a_key_and_its_endpoint_are_saved_together() {
+    for (name, dir) in [("key-base", "alex"), ("key-base-legacy", ".config/alex")] {
+        let f = Fixture::new(name, None);
+        let old = json!({"api_base": f.url, "theme": "warm"}).to_string();
+        std::fs::create_dir_all(f.home.join(dir)).unwrap();
+        std::fs::write(f.home.join(dir).join("config.json"), old).unwrap();
+
+        // Away from the old endpoint, which is this server.
+        let login = f.run(&["login", "--api-key", OWN_KEY, "--base-url", HOSTED], &[]);
+        assert!(login.ok, "{}", login.stderr);
+        assert!(login.stdout.contains(HOSTED) && !login.stdout.contains(&f.url), "{}", login.stdout);
+        f.run(&["models"], &[]);
+        let seen = f.seen();
+        assert!(!seen.iter().any(|r| r.contains(OWN_KEY)), "{name}: new key sent to the old host: {seen:?}");
+        assert!(seen.iter().any(|r| r.starts_with("CONNECT llm.automagik.si:443")), "{name}: {seen:?}");
+
+        // And back, in either flag order.
+        let login = f.run(&["login", "--base-url", &format!("{}/", f.url), "--api-key", OWN_KEY], &[]);
+        assert!(login.ok && login.stdout.contains(&f.url), "{} {}", login.stdout, login.stderr);
+        f.run(&["models"], &[]);
+        let seen = f.seen();
+        assert!(seen.iter().any(|r| r.contains(OWN_KEY)), "{name}: {seen:?}");
+        if dir == "alex" {
+            let config = std::fs::read_to_string(f.home.join("alex/config.json")).unwrap();
+            assert!(config.contains("warm"), "other settings are kept: {config}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_key_login_changes_nothing() {
+    let f = Fixture::new("key-refused", None);
+    let config = f.home.join("alex/config.json");
+    let old = json!({"api_base": f.url}).to_string();
+    std::fs::write(&config, &old).unwrap();
+    f.save_credentials("old-key");
+    for (args, why) in [
+        (&["login", "--base-url", HOSTED][..], "--api-key"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "llm.example/v1"][..], "http"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://u:p@llm.example/v1"][..], "userinfo"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example:70000/v1"][..], "port"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example:0/v1"][..], "port"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example\\evil.example/v1"][..], "backslash"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://[::1/v1"][..], "IPv6"),
+        (&["login", "--api-key", " ", "--base-url", HOSTED][..], "empty"),
+    ] {
+        let out = f.run(args, &[]);
+        assert!(!out.ok && out.stderr.contains(why), "{args:?}: {} {}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains(OWN_KEY), "{}", out.stderr);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), old, "{args:?}");
+        let creds = std::fs::read_to_string(f.home.join("alex/credentials.json")).unwrap();
+        assert!(creds.contains("old-key"), "{args:?}: {creds}");
+    }
+    assert!(f.seen().is_empty(), "nothing may start a browser sign-in");
+}
+
+#[test]
+fn a_key_is_not_saved_when_its_endpoint_cannot_be() {
+    let f = Fixture::new("key-save-error", None);
+    std::fs::create_dir_all(f.home.join("alex/config.json/in-the-way")).unwrap();
+    let out = f.run(&["login", "--api-key", OWN_KEY, "--base-url", &f.url], &[]);
+    assert!(!out.ok && out.stderr.contains(&f.url), "{} {}", out.stdout, out.stderr);
+    assert!(!f.home.join("alex/credentials.json").exists());
+}
+
 /// The home holds stdout, stderr, the report and everything the run wrote under ALEX_HOME.
 #[test]
 fn a_key_echoed_by_an_endpoint_reaches_no_output_and_no_file() {
