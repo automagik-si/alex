@@ -89,8 +89,19 @@ fn project(path: &Path, base_rev: Option<&str>) -> WorkspaceTarget {
     }
 }
 
+/// Hooks export `GIT_DIR`, which would redirect every fixture command to the caller's repo.
+fn without_git_env(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 fn git_command(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = without_git_env("git");
     cmd.arg("-C")
         .arg(dir)
         // Detached maintenance would race with the object store a test inspects.
@@ -121,6 +132,11 @@ fn has_object(repo: &Path, oid: &str) -> bool {
         .unwrap()
         .status
         .success()
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
 }
 
 fn has_ref(repo: &Path, name: &str) -> bool {
@@ -216,6 +232,13 @@ fn task(id: &str, state: &str) -> TaskRow {
         created_at_ms: 1,
         updated_at_ms: 1,
     }
+}
+
+fn keep_refs(repo: &Path) -> Vec<String> {
+    git(repo, &["for-each-ref", "--format=%(refname)", "refs/alex/keep"])
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 /// A real probe: the binary may exist while user namespaces are forbidden.
@@ -624,7 +647,7 @@ fn keep_ref_survives_gc_and_is_removed_on_purge_and_sweep() {
     let (db, _auth) = StateDb::open_at_alex_dir(&fx.alex).unwrap();
     let mgr = fx.manager();
     let sb = fx.provision(&mgr, "task-gc");
-    let keep = format!("refs/alex/keep/{}", sb.short_id);
+    let keep = keep_refs(&fx.source).remove(0);
     assert_eq!(git(&fx.source, &["rev-parse", &keep]), base);
     // The clone holds no ref that a source prune could leave dangling.
     assert_eq!(git(&sb.work_dir, &["for-each-ref"]), "");
@@ -647,7 +670,7 @@ fn keep_ref_survives_gc_and_is_removed_on_purge_and_sweep() {
     // The boot sweep releases keep refs too, also when the directory vanished on its own.
     for remove_first in [false, true] {
         let sb = fx.provision(&mgr, "task-gc-sweep");
-        let keep = format!("refs/alex/keep/{}", sb.short_id);
+        let keep = keep_refs(&fx.source).remove(0);
         if remove_first {
             fs::remove_dir_all(&sb.sandbox_dir).unwrap();
         }
@@ -660,6 +683,37 @@ fn keep_ref_survives_gc_and_is_removed_on_purge_and_sweep() {
             .count(),
         0
     );
+}
+
+/// Several `$ALEX_DIR`s may provision the same task from one source repo at the same moment. None
+/// may fail, and none may drop another's protection from gc.
+#[test]
+fn alex_dirs_sharing_a_source_never_release_each_others_keep_ref() {
+    const MANAGERS: usize = 8;
+    let fx = Fixture::new();
+    let (db, _auth) = StateDb::open_at_alex_dir(&fx.alex).unwrap();
+    let start = std::sync::Barrier::new(MANAGERS);
+    let sandboxes: Vec<(SandboxManager, SandboxHandle)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..MANAGERS)
+            .map(|n| {
+                let (fx, start) = (&fx, &start);
+                scope.spawn(move || {
+                    let mgr = SandboxManager::new(&fx.root.join(format!("alex-{n}"))).unwrap();
+                    start.wait();
+                    let sb = fx.provision(&mgr, "task-shared");
+                    (mgr, sb)
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(keep_refs(&fx.source).len(), MANAGERS);
+
+    for (released, (mgr, sb)) in sandboxes.iter().enumerate() {
+        assert_eq!(keep_refs(&fx.source).len(), MANAGERS - released);
+        mgr.try_purge_sandbox(&db, "task-shared", &sb.short_id, false).unwrap();
+    }
+    assert!(keep_refs(&fx.source).is_empty());
 }
 
 #[test]
@@ -706,12 +760,13 @@ fn metadata_forged_inside_the_sandbox_has_no_effect() {
     let mgr = fx.manager();
     let sb = fx.provision(&mgr, "task-done");
     let (victim, victim_head, _) = fx.victim();
-    let victim_keep = format!("refs/alex/keep/{}", sb.short_id);
+    let victim_keep = format!("refs/alex/keep/{}-victim", sb.short_id);
     git(&victim, &["update-ref", &victim_keep, &victim_head]);
 
     let forged = format!(
         r#"{{"task_id":"task-live","short_id":"{}","workspace":{{"kind":"scratch"}},
-            "source_repo":"{}","base_rev":"{victim_head}","created_at_ms":1}}"#,
+            "source_repo":"{}","base_rev":"{victim_head}","keep_ref":"{victim_keep}",
+            "created_at_ms":1}}"#,
         sb.short_id,
         victim.display()
     );
@@ -725,7 +780,7 @@ fn metadata_forged_inside_the_sandbox_has_no_effect() {
     let sweep = mgr.sweep_orphan_sandboxes_on_boot(&db).unwrap();
     assert_eq!(sweep.purged, vec![sb.short_id.clone()]);
     assert!(has_ref(&victim, &victim_keep), "acted on a forged repo");
-    assert!(!has_ref(&fx.source, &victim_keep));
+    assert!(keep_refs(&fx.source).is_empty());
 }
 
 #[test]
@@ -736,7 +791,8 @@ fn sandboxes_from_the_old_layout_are_judged_by_directory_name_only() {
     db.insert_task(&task("task-old-done", "terminal")).unwrap();
     let mgr = fx.manager();
     let mut ids = Vec::new();
-    for id in ["task-old-live", "task-old-done"] {
+    // The second sandbox of a task got a random id, which cannot be traced back to the task.
+    for id in ["task-old-live", "task-old-done", "task-old-live"] {
         let sb = mgr.provision(id, &WorkspaceTarget::Scratch).unwrap();
         fs::remove_file(
             fx.alex
@@ -754,9 +810,15 @@ fn sandboxes_from_the_old_layout_are_judged_by_directory_name_only() {
     fs::create_dir_all(fx.alex.join("runtime/imports/leftover")).unwrap();
 
     let sweep = mgr.sweep_orphan_sandboxes_on_boot(&db).unwrap();
-    assert_eq!(sweep.preserved, vec![ids[0].clone()]);
+    assert_eq!(sorted(sweep.preserved), sorted(vec![ids[0].clone(), ids[2].clone()]));
     assert_eq!(sweep.purged, vec![ids[1].clone()]);
     assert!(!fx.alex.join("runtime/imports").exists());
+
+    // Once no task is active, nobody can own it.
+    db.update_task(&task("task-old-live", "terminal")).unwrap();
+    let sweep = mgr.sweep_orphan_sandboxes_on_boot(&db).unwrap();
+    assert!(sweep.preserved.is_empty());
+    assert_eq!(sorted(sweep.purged), sorted(vec![ids[0].clone(), ids[2].clone()]));
 }
 
 // ── guarded command ─────────────────────────────────────────────────────────
@@ -942,7 +1004,7 @@ fn run_guarded(mgr: &SandboxManager, sb: &SandboxHandle, home: &Path, script: &s
             },
         )
         .unwrap();
-    let out = Command::new(&argv[0])
+    let out = without_git_env(&argv[0])
         .args(&argv[1..])
         .env("HOME", home)
         .envs(SESSION_VARS.map(|key| (key, "FAKE-SESSION")))
@@ -1192,7 +1254,7 @@ fn live_seatbelt_hides_the_home_the_environment_and_foreign_sockets() {
             },
         )
         .unwrap();
-    let out = Command::new(&argv[0])
+    let out = without_git_env(&argv[0])
         .args(&argv[1..])
         .current_dir(&sb.work_dir)
         .env("FAKE_TOKEN", "FAKE-SECRET")
@@ -1206,4 +1268,29 @@ fn live_seatbelt_hides_the_home_the_environment_and_foreign_sockets() {
         String::from_utf8_lossy(&out.stderr)
     );
     mgr.fetch_result_to_host(&sb, &fx.source).unwrap();
+}
+
+/// Git hooks export `GIT_DIR` and friends, which override `-C`. Rerun tests that commit, and one
+/// that commits inside the guard, as a hook would.
+#[test]
+fn tests_run_from_a_git_hook_leave_the_callers_repo_alone() {
+    let fx = Fixture::new();
+    let (caller, head, _) = fx.victim();
+    let state = || {
+        let refs = git(&caller, &["for-each-ref"]);
+        (git(&caller, &["rev-parse", "HEAD"]), refs, files_under(&caller).len())
+    };
+    let before = state();
+    assert_eq!(before.0, head);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "loose_packed_and_incrementally_packed_commits_import"])
+        .arg("live_bwrap_hides_the_real_home_while_git_still_works")
+        .env("GIT_DIR", caller.join(".git"))
+        .env("GIT_WORK_TREE", &caller)
+        .env("GIT_INDEX_FILE", caller.join(".git/index"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(state(), before, "{text}");
+    assert!(out.status.success() && text.contains("2 passed"), "{text}");
 }

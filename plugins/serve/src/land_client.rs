@@ -40,6 +40,8 @@ pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_TOKEN_FILE: &str = "/run/arca-secrets/arca_land_token";
 const MAX_TOKEN_BYTES: u64 = 16 * 1024;
+/// Anything shorter could not be redacted without mangling ordinary text.
+const MIN_TOKEN_BYTES: usize = 8;
 const CLI_SCHEMA: &str = "alex.land.cli.v1";
 
 // ---------------------------------------------------------------------------------------------
@@ -494,6 +496,9 @@ impl LandToken {
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             bail!("token is empty or has whitespace, control or non-ASCII characters");
         }
+        if token.len() < MIN_TOKEN_BYTES {
+            bail!("token is shorter than {MIN_TOKEN_BYTES} characters");
+        }
         Ok(Self(token.into()))
     }
 
@@ -841,17 +846,51 @@ pub async fn submit_land_bundle_with_timeout(
             Err(_) => return Err(fail(format!("connection lost while reading the HTTP {code} response"), ambiguous)),
         }
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    // A server or proxy may echo the request headers back.
-    if token.0.len() >= 8 {
-        text = text.replace(&token.0, "[redacted]");
+    let text = String::from_utf8_lossy(&bytes);
+    interpret(code, &text, token).map_err(|(reason, claims_success)| fail(reason, ambiguous || claims_success))
+}
+
+/// A server or proxy may echo the request headers back, so its text can hold the token.
+fn redact(value: &mut Value, token: &LandToken) {
+    let hide = |s: &str| s.replace(&token.0, "[redacted]");
+    match value {
+        Value::String(s) => *s = hide(s),
+        Value::Number(n) if n.to_string().contains(&*token.0) => *value = hide(&n.to_string()).into(),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact(item, token)),
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    redact(&mut value, token);
+                    (hide(&key), value)
+                })
+                .collect();
+        }
+        _ => {}
     }
-    interpret(code, &text).map_err(|(reason, claims_success)| fail(reason, ambiguous || claims_success))
+}
+
+/// The start of a rejected body, without the token. JSON is decoded first, as escapes hide it.
+fn redacted_excerpt(text: &str, token: &LandToken) -> String {
+    let shown = match serde_json::from_str::<Value>(text) {
+        Ok(mut value) => {
+            redact(&mut value, token);
+            value.to_string()
+        }
+        Err(_) => {
+            let shown = text.replace(&token.0, "[redacted]");
+            if text.contains("\\u") || shown.replace('\\', "").contains(&token.0.replace('\\', "")) {
+                return "[body withheld: it may contain the token]".into();
+            }
+            shown
+        }
+    };
+    clean(&shown.chars().take(300).collect::<String>())
 }
 
 /// `Err` carries the message and whether the body claimed success despite being unacceptable.
-fn interpret(code: u16, text: &str) -> Result<LandOutcome, (String, bool)> {
-    let excerpt = || clean(&text.chars().take(300).collect::<String>());
+fn interpret(code: u16, text: &str, token: &LandToken) -> Result<LandOutcome, (String, bool)> {
+    let excerpt = || redacted_excerpt(text, token);
     if (300..400).contains(&code) {
         return Err((format!("HTTP {code}: redirects are refused; point --endpoint at the Lander itself"), false));
     }
@@ -867,7 +906,12 @@ fn interpret(code: u16, text: &str) -> Result<LandOutcome, (String, bool)> {
         Ok(outcome) if !outcome.well_formed() => {
             Err((format!("HTTP {code} response has a malformed hash or id: {}", excerpt()), claims_success))
         }
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => serde_json::to_value(outcome)
+            .and_then(|mut value| {
+                redact(&mut value, token);
+                serde_json::from_value(value)
+            })
+            .map_err(|_| (format!("HTTP {code} response could not be redacted"), claims_success)),
         Err(_) => Err((format!("HTTP {code} response is not a valid outcome: {}", excerpt()), claims_success)),
     }
 }
@@ -1276,10 +1320,11 @@ mod tests {
 
     #[test]
     fn only_a_consistent_landed_response_is_success() {
+        let token = LandToken::parse("tok-secret-value").unwrap();
         let landed = format!(r#"{{"status":"landed","commit_sha":"{SHA1}","receipt_sha256":"{SHA256}","ledger_ref":"l","x":1}}"#);
-        assert!(matches!(interpret(200, &landed), Ok(LandOutcome::Landed { .. })));
+        assert!(matches!(interpret(200, &landed, &token), Ok(LandOutcome::Landed { .. })));
         for code in [201, 202, 204, 301, 400, 409, 422, 500] {
-            assert!(interpret(code, &landed).is_err(), "{code}");
+            assert!(interpret(code, &landed, &token).is_err(), "{code}");
         }
         for body in [
             String::new(),
@@ -1294,15 +1339,15 @@ mod tests {
             landed.replace(r#""x":1"#, r#""status":"conflict""#),
             format!("{landed}{landed}"),
         ] {
-            assert!(interpret(200, &body).is_err(), "{body}");
+            assert!(interpret(200, &body, &token).is_err(), "{body}");
         }
         let kinds = r#"{"status":"conflict","conflicts":[{"path":"a","kind":"from_the_future"}]}"#;
-        let Ok(LandOutcome::Conflict { conflicts, next: None }) = interpret(409, kinds) else {
+        let Ok(LandOutcome::Conflict { conflicts, next: None }) = interpret(409, kinds, &token) else {
             panic!("conflict expected");
         };
         assert_eq!(conflicts[0].kind, ConflictKind::Other);
         let bad_oid = r#"{"status":"conflict","conflicts":[{"path":"a","kind":"content","ours":{"oid":"x","mode":"100644"}}]}"#;
-        assert!(interpret(409, bad_oid).is_err());
+        assert!(interpret(409, bad_oid, &token).is_err());
     }
 
     #[test]
@@ -1310,8 +1355,17 @@ mod tests {
         let token = LandToken::parse("tok-secret-value\n").unwrap();
         assert_eq!(token.0, "tok-secret-value");
         assert_eq!(format!("{token:?}"), "LandToken([redacted])");
-        for bad in ["", "\n", "a b", "a\n\n", "a\tb", " a", "a\u{7f}", "é"] {
+        for bad in ["", "\n", "short-1", "a b", "a\n\n", "a\tb", " a", "a\u{7f}", "é"] {
             assert!(LandToken::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_token_is_redacted_from_json_numbers() {
+        let token = LandToken::parse("1234567890").unwrap();
+        for body in [r#"{"token":1234567890}"#, r#"[[-1234567890]]"#, "1234567890", "bad 1234567890"] {
+            let shown = redacted_excerpt(body, &token);
+            assert!(shown.contains("[redacted]") && !shown.contains(&*token.0), "{shown}");
         }
     }
 

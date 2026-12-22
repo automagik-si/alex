@@ -441,6 +441,47 @@ async fn untrustworthy_answers_are_never_success() {
     assert!(run.err.contains("nothing was sent"), "{}", run.err);
 }
 
+/// The token holds characters JSON may escape, so an echo of it need not match byte for byte.
+#[tokio::test]
+async fn an_echoed_token_is_redacted_however_it_is_encoded() {
+    const SECRET: &str = "land/to\"ken-0123";
+    let (tmp, repo) = fixture();
+    let token = tmp.path("secret");
+    fs::write(&token, SECRET).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let raw = |code, body: &str| Reply::Http(code, String::new(), body.as_bytes().to_vec());
+    let gate = r#"{"status":"gate_failed","summary":"saw ECHO","checks":[{"name":"ECHO","passed":false}]}"#;
+    for echo in [r#"land\/to\"ken-0123"#, r#"land/to\"ken-0123"#, r#"\u006cand/to\u0022ken-0123"#] {
+        for (reply, code) in [
+            (raw(422, &gate.replace("ECHO", echo)), 4),
+            (raw(401, &format!(r#"{{"error":"bad {echo}","{echo}":1}}"#)), 1),
+            (raw(422, &format!(r#"{{"status":"unknown","x":["{echo}"]}}"#)), 1),
+            // Not JSON, so it cannot be decoded.
+            (raw(502, &format!("<p>bad {echo}</p>")), 1),
+        ] {
+            let server = mock(reply).await;
+            for json in [&[][..], &["--json"]] {
+                let mut args = vec!["--endpoint", &server.url, "--token-file", token.to_str().unwrap(), "--repo", "r"];
+                args.extend_from_slice(json);
+                let run = land(&repo, &args).await;
+                assert_eq!(run.code, code, "{}", run.err);
+                let shown = format!("{}{}", run.out, run.err);
+                for part in ["to\"ken", "to\\\"ken", "to\\u0022ken", "to\\\\u0022ken", "ken-0123"] {
+                    assert!(!shown.contains(part), "{echo}: {shown}");
+                }
+                assert!(shown.contains("[redacted]") || shown.contains("withheld"), "{shown}");
+            }
+        }
+    }
+
+    // Too short to redact without mangling ordinary text, so it is never sent.
+    fs::write(&token, "abc1234").unwrap();
+    let server = mock(raw(401, "bad token abc1234")).await;
+    let run = land(&repo, &["--endpoint", &server.url, "--token-file", token.to_str().unwrap()]).await;
+    assert!(run.code == 1 && run.err.contains("shorter than") && !run.err.contains("abc1234"), "{}", run.err);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn redirects_are_refused_and_plain_http_stays_on_loopback() {
     let (tmp, repo) = fixture();
