@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
                     "name": "serve",
                     "binary": "alex-serve",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "subcommands": ["serve", "daemon", "app-server"],
+                    "subcommands": ["serve", "daemon", "app-server", "land"],
                     "description": "Persistent daemon & serverless app-server (HTTP/WS/UDS /v1/*, Codex JSON-RPC 2.0, Anthropic bridge, Coworker & Fractal CX)"
                 }))?
             );
@@ -47,7 +47,8 @@ async fn main() -> Result<()> {
                 other.unwrap_or("<missing>")
             ),
         },
-        Some(other) => bail!("unknown `alex-serve` subcommand `{other}` (expected: app-server | daemon | doctor)"),
+        Some("land") => std::process::exit(alex_serve::land_client::run_land_cmd(&args[1..]).await?),
+        Some(other) => bail!("unknown `alex-serve` subcommand `{other}` (expected: app-server | daemon | doctor | land)"),
     }
 }
 
@@ -57,8 +58,9 @@ fn print_root_help() {
          USAGE:\n  \
            alex app-server [OPTIONS]          serverless-first JSON-RPC 2.0 / HTTP / UDS server\n  \
            alex daemon [OPTIONS]              persistent background server\n  \
-           alex-serve doctor tls [OPTIONS]    verify observed PQ TLS 1.3 key exchange (0x11EC)\n\n\
-         Run `alex app-server --help`, `alex daemon --help`, or `alex-serve doctor tls --help` for flags.",
+           alex-serve doctor tls [OPTIONS]    verify observed PQ TLS 1.3 key exchange (0x11EC)\n  \
+           alex-serve land [OPTIONS] [HEAD]   bundle a change and submit it to a Lander\n\n\
+         Run `alex app-server --help`, `alex daemon --help`, `alex-serve doctor tls --help`, or `alex-serve land --help` for flags.",
         env!("CARGO_PKG_VERSION")
     );
 }

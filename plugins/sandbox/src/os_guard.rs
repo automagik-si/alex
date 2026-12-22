@@ -55,6 +55,12 @@ pub struct AlexRuntimeIsolation {
     pub alex_runtime_dir: PathBuf,
     pub task_sandbox_dir: PathBuf,
     pub authorized_auth_dir: Option<PathBuf>,
+    /// Directories hidden wholesale (the real home, `$ALEX_DIR`), so that credentials nobody
+    /// listed are unreadable too. `/` and OS directories are never blanked; only their
+    /// credential masks apply.
+    pub hidden_homes: Vec<PathBuf>,
+    /// Existing paths re-exposed read-only on top of `hidden_homes` (toolchains, git objects).
+    pub home_ro_allow: Vec<PathBuf>,
 }
 
 /// Configuration for executing a command inside Tier 1 OS guardrails.
@@ -92,6 +98,8 @@ pub fn sensitive_host_masks(home: Option<&Path>) -> SensitiveMasks {
             ".config/gh",
             ".config/alex",
             ".config/gcloud",
+            ".config/op",
+            ".azure",
         ] {
             dirs.push(h.join(rel));
         }
@@ -101,6 +109,11 @@ pub fn sensitive_host_masks(home: Option<&Path>) -> SensitiveMasks {
             ".git-credentials",
             ".npmrc",
             ".pypirc",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".config/git/credentials",
+            ".pgpass",
+            ".vault-token",
         ] {
             files.push(h.join(rel));
         }
@@ -108,10 +121,69 @@ pub fn sensitive_host_masks(home: Option<&Path>) -> SensitiveMasks {
     SensitiveMasks { dirs, files }
 }
 
+/// Sockets of host daemons that run commands as root (or on the user's behalf) for whoever may
+/// connect. A read-only bind does not stop `connect`, so task sandboxes must not see them.
+const HOST_CONTROL_SOCKETS: [&str; 10] = [
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/containerd/containerd.sock",
+    "/run/libvirt/libvirt-sock",
+    "/run/arca/services.sock",
+    "/var/lib/incus/unix.socket",
+    "/var/lib/incus/unix.socket.user",
+    "/var/lib/lxd/unix.socket",
+    "/var/lib/lxd/unix.socket.user",
+    "/var/snap/lxd/common/lxd/unix.socket",
+];
+
+fn hidden_homes(cfg: &GuardConfig) -> &[PathBuf] {
+    cfg.alex_runtime_isolation
+        .as_ref()
+        .map_or(&[], |iso| iso.hidden_homes.as_slice())
+}
+
+/// Credential masks for `home_dir` plus every hidden home. With hidden homes, a symlinked
+/// credential is masked at its target too, since the target can live outside the hidden tree.
+fn guard_masks(cfg: &GuardConfig) -> SensitiveMasks {
+    let mut masks = sensitive_host_masks(cfg.home_dir.as_deref());
+    for home in hidden_homes(cfg) {
+        let extra = sensitive_host_masks(Some(home));
+        masks.dirs.extend(extra.dirs);
+        masks.files.extend(extra.files);
+    }
+    for list in [&mut masks.dirs, &mut masks.files] {
+        if !hidden_homes(cfg).is_empty() {
+            let targets: Vec<PathBuf> = list
+                .iter()
+                .filter_map(|p| std::fs::canonicalize(p).ok())
+                .filter(|p| p.parent().is_some() && !p.starts_with("/dev"))
+                .collect();
+            list.extend(targets);
+        }
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|p| seen.insert(p.clone()));
+    }
+    masks
+}
+
+/// Hidden homes that can safely be blanked, outermost first so none shadows another.
+fn hideable_homes(cfg: &GuardConfig) -> Vec<&PathBuf> {
+    let can_hide = |dir: &Path| {
+        dir.is_dir()
+            && !["/usr", "/bin", "/sbin", "/lib", "/etc", "/dev", "/proc", "/sys"]
+                .iter()
+                .any(|os| Path::new(os).starts_with(dir) || dir.starts_with(os))
+    };
+    let mut homes: Vec<&PathBuf> = hidden_homes(cfg).iter().filter(|h| can_hide(h)).collect();
+    homes.sort_by_key(|h| (h.components().count(), h.as_path()));
+    homes.dedup();
+    homes
+}
+
 /// Reject fail-closed if `cwd` or any explicit bind targets or descends into a protected
 /// credential directory/file (prevents silently disabling credential masking).
 pub fn validate_guard_paths(cfg: &GuardConfig) -> Result<()> {
-    let masks = sensitive_host_masks(cfg.home_dir.as_deref());
+    let masks = guard_masks(cfg);
     let normalize = |p: &Path| -> PathBuf {
         std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
     };
@@ -243,7 +315,8 @@ pub fn validate_alex_runtime_isolation(
 /// Order matters:
 /// 1. Validate that `cwd` and explicit binds do not target protected credential or runtime paths.
 /// 2. Read-only rootfs (`--ro-bind / /`) + fresh `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`.
-/// 3. If `alex_runtime_isolation` is configured: mount `--tmpfs <alex_runtime_dir>` to hide
+/// 3. If `alex_runtime_isolation` is configured: `--tmpfs` over each hidden home, re-bind its
+///    read-only allowlist, then mount `--tmpfs <alex_runtime_dir>` to hide
 ///    `state.db`, `hc.sock`, `cycles/`, and all unrelated `auth/` homes, then bind back ONLY
 ///    `task_sandbox_dir` and (optionally) `authorized_auth_dir`.
 /// 4. Writable `<cwd>` (`--bind <cwd> <cwd>`) and any explicit `--ro` / `--rw` paths.
@@ -284,6 +357,20 @@ fn build_bwrap_args_inner(cfg: &GuardConfig, allow_empty_command: bool) -> Resul
     // Overlay `$ALEX_DIR/runtime` with a fresh tmpfs and selectively bind back ONLY the
     // task's private sandbox directory and optional single authorized executor auth directory.
     if let Some(iso) = &cfg.alex_runtime_isolation {
+        for home in hideable_homes(cfg) {
+            args.extend(["--tmpfs".into(), path_to_utf8(home, "hidden_home")?]);
+        }
+        for path in &iso.home_ro_allow {
+            // Bind the resolved source: the symlink itself vanished with the hidden home.
+            let Ok(source) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            args.extend([
+                "--ro-bind".into(),
+                path_to_utf8(&source, "home_ro_allow")?,
+                path_to_utf8(path, "home_ro_allow")?,
+            ]);
+        }
         let rt_str = path_to_utf8(&iso.alex_runtime_dir, "alex_runtime_dir")?;
         let sb_str = path_to_utf8(&iso.task_sandbox_dir, "task_sandbox_dir")?;
         args.extend(["--tmpfs".into(), rt_str]);
@@ -312,7 +399,7 @@ fn build_bwrap_args_inner(cfg: &GuardConfig, allow_empty_command: bool) -> Resul
     }
 
     // Mask sensitive directories & files LAST so credentials never leak even if cwd == $HOME.
-    let masks = sensitive_host_masks(cfg.home_dir.as_deref());
+    let masks = guard_masks(cfg);
     for dir in &masks.dirs {
         if dir.is_dir() {
             let s = path_to_utf8(dir, "masked_dir")?;
@@ -323,6 +410,11 @@ fn build_bwrap_args_inner(cfg: &GuardConfig, allow_empty_command: bool) -> Resul
         if file.is_file() {
             let s = path_to_utf8(file, "masked_file")?;
             args.extend(["--ro-bind".into(), "/dev/null".into(), s]);
+        }
+    }
+    if cfg.alex_runtime_isolation.is_some() {
+        for socket in HOST_CONTROL_SOCKETS.iter().filter(|s| Path::new(s).exists()) {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), socket.to_string()]);
         }
     }
 
@@ -370,7 +462,7 @@ fn build_seatbelt_profile_inner(cfg: &GuardConfig, allow_empty_command: bool) ->
     }
     validate_guard_paths(cfg)?;
     let cwd_esc = escape_sbpl_string(&path_to_utf8(&cfg.cwd, "cwd")?)?;
-    let masks = sensitive_host_masks(cfg.home_dir.as_deref());
+    let masks = guard_masks(cfg);
 
     let mut lines = vec![
         "(version 1)".to_string(),
@@ -389,8 +481,38 @@ fn build_seatbelt_profile_inner(cfg: &GuardConfig, allow_empty_command: bool) ->
         let esc = escape_sbpl_string(&path_to_utf8(file, "masked_file")?)?;
         deny_clauses.push(format!("(literal \"{esc}\")"));
     }
-    if !deny_clauses.is_empty() {
-        lines.push(format!("(deny file-read* {})", deny_clauses.join(" ")));
+    // Hide whole homes, then re-allow only the read-only allowlist and explicit binds.
+    let homes = hideable_homes(cfg);
+    let mut exposed: Vec<PathBuf> = Vec::new();
+    if let (false, Some(iso)) = (homes.is_empty(), &cfg.alex_runtime_isolation) {
+        let mut deny_home = Vec::new();
+        for home in &homes {
+            let esc = escape_sbpl_string(&path_to_utf8(home, "hidden_home")?)?;
+            deny_home.push(format!("(subpath \"{esc}\")"));
+        }
+        lines.push(format!("(deny file-read* {})", deny_home.join(" ")));
+        for path in &iso.home_ro_allow {
+            exposed.push(path.clone());
+            exposed.extend(std::fs::canonicalize(path).ok().filter(|real| real != path));
+        }
+        // Never resolved: a sandbox can turn its own `cwd` into a symlink.
+        exposed.extend(
+            std::iter::once(&cfg.cwd)
+                .chain(&cfg.ro_binds)
+                .chain(&cfg.rw_binds)
+                .filter(|p| !p.starts_with(&iso.alex_runtime_dir))
+                .cloned(),
+        );
+        let mut allow_home = Vec::new();
+        for path in &exposed {
+            let esc = escape_sbpl_string(&path_to_utf8(path, "home_ro_allow")?)?;
+            allow_home.push(format!("(subpath \"{esc}\")"));
+        }
+        if !allow_home.is_empty() {
+            lines.push(format!("(allow file-read* {})", allow_home.join(" ")));
+        }
+        exposed.push(iso.task_sandbox_dir.clone());
+        exposed.extend(iso.authorized_auth_dir.clone());
     }
 
     // Isolate `$ALEX_DIR/runtime` (deny all reads inside runtime, then re-allow ONLY this task's
@@ -405,6 +527,28 @@ fn build_seatbelt_profile_inner(cfg: &GuardConfig, allow_empty_command: bool) ->
             allow_rt.push(format!("(subpath \"{auth_esc}\")"));
         }
         lines.push(format!("(allow file-read* {})", allow_rt.join(" ")));
+    }
+
+    // Path resolution needs to stat the hidden directories leading to what is exposed.
+    let mut parents: Vec<&Path> = exposed
+        .iter()
+        .flat_map(|p| p.ancestors().skip(1))
+        .filter(|a| homes.iter().any(|h| a.starts_with(h)))
+        .collect();
+    parents.sort();
+    parents.dedup();
+    if !parents.is_empty() {
+        let mut literals = Vec::new();
+        for parent in parents {
+            let esc = escape_sbpl_string(&path_to_utf8(parent, "parent")?)?;
+            literals.push(format!("(literal \"{esc}\")"));
+        }
+        lines.push(format!("(allow file-read-metadata {})", literals.join(" ")));
+    }
+
+    // Credential denies come after every allow (last matching rule wins).
+    if !deny_clauses.is_empty() {
+        lines.push(format!("(deny file-read* {})", deny_clauses.join(" ")));
     }
 
     // Allow writes strictly inside `<cwd>`, temp dirs, standard device sinks, and explicit `--rw`.
@@ -765,6 +909,8 @@ mod tests {
                 alex_runtime_dir: rt.clone(),
                 task_sandbox_dir: task_sb.clone(),
                 authorized_auth_dir: Some(auth_dir.clone()),
+                hidden_homes: vec![],
+                home_ro_allow: vec![],
             }),
             command: vec![],
         };
@@ -892,6 +1038,8 @@ mod tests {
                 alex_runtime_dir: rt.clone(),
                 task_sandbox_dir: task_sb.clone(),
                 authorized_auth_dir: Some(auth_ok.clone()),
+                hidden_homes: vec![],
+                home_ro_allow: vec![],
             }),
             command: vec!["sh".into(), "-c".into(), script],
         };
