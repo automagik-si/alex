@@ -1677,9 +1677,17 @@ mod tests {
     }
 
     async fn run_room(opts: VoiceOptions, room: &crate::devices::EchoRoom, body: impl AsyncFnOnce(&mut Agent, &mut mpsc::UnboundedReceiver<Note>)) -> Vec<Event> {
+        run_devices(opts, room.mic(), room.speaker(), body).await
+    }
+
+    async fn run_devices(
+        opts: VoiceOptions,
+        mut mic: impl Capture + 'static,
+        mut spk: impl Playout + 'static,
+        body: impl AsyncFnOnce(&mut Agent, &mut mpsc::UnboundedReceiver<Note>),
+    ) -> Vec<Event> {
         let (mut reader, mut agent, agent_reader, hw) = rig();
         let stamper = Stamper::new(Source::Host, "host-t", Box::new(MonotonicClock::start()));
-        let (mut mic, mut spk) = (room.mic(), room.speaker());
         let (ctl_tx, mut ctl_rx) = mpsc::channel(8);
         let (notes_tx, mut notes) = mpsc::unbounded_channel();
         let wire = tokio::spawn(drain_agent(agent_reader));
@@ -1691,17 +1699,93 @@ mod tests {
         wire.await.unwrap()
     }
 
+    /// `EchoRoom` without its clock: the test plays and records 20 ms at a time, and the voice
+    /// loop handles each microphone frame before the next one exists. How much was played before
+    /// a cut then depends on the audio alone, not on how busy the machine is.
+    #[derive(Clone)]
+    struct SteppedRoom {
+        delay_ms: usize,
+        gain: f32,
+        /// Echo by 16 kHz sample index, as in `EchoRoom`.
+        echo: Arc<Mutex<Vec<f32>>>,
+        frames: usize,
+        queue: Arc<Mutex<Option<Arc<PlayQueue>>>>,
+        mic: Arc<Mutex<Option<crate::devices::MicFrames>>>,
+    }
+    impl SteppedRoom {
+        fn new(delay_ms: usize, gain_db: f32) -> Self {
+            Self { delay_ms, gain: 10f32.powf(gain_db / 20.0), echo: Default::default(), frames: 0, queue: Default::default(), mic: Default::default() }
+        }
+
+        fn queued(&self) -> usize {
+            self.queue.lock().unwrap().as_ref().expect("speaker started").stats().queued
+        }
+
+        /// Play 20 ms, record 20 ms, and return once the voice loop has handled that frame. Needs
+        /// a current-thread runtime, where a frame taken from the channel is handled before
+        /// this task runs again.
+        async fn step(&mut self) {
+            let mic = self.mic.lock().unwrap().clone().expect("microphone started");
+            let mut out = vec![0i16; 960];
+            self.queue.lock().unwrap().as_ref().expect("speaker started").pull(&mut out);
+            let start = self.frames * FeedCapture::FRAME;
+            let samples = {
+                let mut echo = self.echo.lock().unwrap();
+                echo.resize(start + self.delay_ms * 16, 0.0);
+                echo.extend(out.chunks(3).map(|c| self.gain * c.iter().map(|&s| s as f32).sum::<f32>() / 3.0));
+                echo[start..start + FeedCapture::FRAME].iter().map(|v| v.round().clamp(-32768.0, 32767.0) as i16).collect()
+            };
+            self.frames += 1;
+            mic.try_send(crate::devices::MicFrame { at: Instant::now(), samples }).expect("the voice loop is listening");
+            while mic.capacity() < mic.max_capacity() {
+                assert!(!mic.is_closed(), "the voice loop ended");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    impl Capture for SteppedRoom {
+        fn start(&mut self, frames: crate::devices::MicFrames, _: Arc<std::sync::atomic::AtomicU64>) -> Result<()> {
+            *self.mic.lock().unwrap() = Some(frames);
+            Ok(())
+        }
+        fn stop(&mut self) {}
+        fn describe(&self) -> String {
+            "stepped room microphone".into()
+        }
+    }
+    impl Playout for SteppedRoom {
+        fn rate(&self) -> u32 {
+            48_000
+        }
+        fn start(&mut self, queue: Arc<PlayQueue>) -> Result<()> {
+            *self.queue.lock().unwrap() = Some(queue);
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<String> {
+            Ok("stepped room speaker".into())
+        }
+        fn describe(&self) -> String {
+            "stepped room speaker".into()
+        }
+    }
+
     /// BEFORE (the trial): a raw speakerphone, the legacy local energy barge-in. The agent's own
     /// voice comes back 150 ms later at -6 dB and cuts its reply within a few hundred ms.
     #[tokio::test]
     async fn the_echo_fixture_reproduces_the_self_barge_in_under_the_legacy_local_vad() {
-        let room = crate::devices::EchoRoom::new(150, -6.0);
+        let mut room = SteppedRoom::new(150, -6.0);
         let pcm = fixture("agent-reply", 24_000, -20.0);
-        run_room(legacy(), &room, async |agent, notes| {
+        run_devices(legacy(), room.clone(), room.clone(), async |agent, notes| {
             agent.reply("v1", &pcm, 4000, false).await;
+            audio_in(notes, 20).await; // all 4 s are queued before the room starts
+            while room.queued() > 0 {
+                room.step().await;
+            }
+            assert!(room.frames < 200, "the echo never cut the reply: all 4 s played");
             let (f, _) = fate(notes, "v1", &mut Vec::new()).await;
             let Fate::Cleared(ClearReason::LocalVad, played) = f else { panic!("{f:?}") };
             eprintln!("echo fixture, legacy local VAD: self-cut after {played} samples played at 48 kHz ({:.0} ms)", played as f64 / 48.0);
+            assert!(played > 48 * 150, "cut before any echo could come back: {played}");
             assert!(played < 48 * 700, "cut early, as in the trial (6,144-9,000 samples): {played}");
         })
         .await;

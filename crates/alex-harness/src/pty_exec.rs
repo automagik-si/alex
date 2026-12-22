@@ -708,6 +708,25 @@ mod tests {
         assert!(!detect_secret_prompt(">>> "));
     }
 
+    /// Send `chars`, then keep polling until `done` accepts the last poll and everything printed
+    /// since. One `interact` call may return as soon as the terminal goes quiet, which can be
+    /// right after the echo of the input.
+    async fn interact_until(reg: &PtySessionRegistry, id: &str, chars: &str, done: impl Fn(&PtyPollOutput, &str) -> bool) -> PtyPollOutput {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = String::new();
+        let mut chars = chars;
+        loop {
+            let poll = reg.interact(id, chars, 2_000, false).await.unwrap();
+            seen.push_str(&poll.output);
+            if done(&poll, &seen) {
+                return poll;
+            }
+            assert_eq!(poll.status, "running", "session ended early: {seen}");
+            assert!(Instant::now() < deadline, "timed out: {seen}");
+            chars = "";
+        }
+    }
+
     #[tokio::test]
     async fn interactive_python_repl_roundtrip_and_clean_exit() {
         let reg = PtySessionRegistry::new();
@@ -718,18 +737,10 @@ mod tests {
             .unwrap();
         assert_eq!(start.status, "running", "output: {}", start.output);
 
-        let eval = reg
-            .interact(&start.session_id, "print(6 * 7)\n", 2_000, false)
-            .await
-            .unwrap();
+        let eval = interact_until(&reg, &start.session_id, "print(6 * 7)\n", |_, seen| seen.contains("42")).await;
         assert_eq!(eval.status, "running", "output: {}", eval.output);
-        assert!(eval.output.contains("42"), "expected 42 from interactive python: {}", eval.output);
 
-        let done = reg
-            .interact(&start.session_id, "exit(0)\n", 2_000, false)
-            .await
-            .unwrap();
-        assert_eq!(done.status, "exited", "output: {}", done.output);
+        let done = interact_until(&reg, &start.session_id, "exit(0)\n", |poll, _| poll.status == "exited").await;
         assert_eq!(done.exit_code, Some(0));
     }
 
