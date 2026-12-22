@@ -607,6 +607,82 @@ fn saving_a_key_names_the_endpoint_that_will_receive_it() {
     assert!(shown.matches(&f.url).count() == 3 && !shown.contains("hunter"), "{shown}");
 }
 
+/// The old key must not end up next to the new endpoint, so a failed login puts the endpoint back.
+#[test]
+fn a_login_that_cannot_save_its_key_leaves_the_old_endpoint() {
+    let old = json!({"api_base": "https://old.example/v1", "theme": "warm"}).to_string();
+    for (name, args) in [
+        ("undo-key", &["login", "--api-key", OWN_KEY, "--base-url", "https://new.example/v1"][..]),
+        ("undo-browser", &["login", "--no-browser"][..]),
+    ] {
+        for has_config in [true, false] {
+            let f = Fixture::new(&format!("{name}-{has_config}"), None);
+            // The old key comes from the legacy directory; the current file cannot be replaced.
+            let legacy = f.home.join(".config/alex");
+            std::fs::create_dir_all(&legacy).unwrap();
+            std::fs::write(legacy.join("config.json"), &old).unwrap();
+            std::fs::write(legacy.join("credentials.json"), json!({"api_key": "old-tenant-key"}).to_string()).unwrap();
+            std::fs::create_dir_all(f.home.join("alex/credentials.json/in-the-way")).unwrap();
+            let config = f.home.join("alex/config.json");
+            if has_config {
+                std::fs::write(&config, &old).unwrap();
+            }
+
+            let out = f.run(args, &[]);
+            assert!(!out.ok && !out.stderr.contains(OWN_KEY), "{} {}", out.stdout, out.stderr);
+            assert_eq!(std::fs::read_to_string(&config).ok(), has_config.then(|| old.clone()), "{name}");
+            let whoami = f.run(&["whoami"], &[]).stdout;
+            assert!(whoami.contains("https://old.example/v1"), "{name}: {whoami}");
+            let mut left: Vec<_> = std::fs::read_dir(f.home.join("alex")).unwrap().flatten().map(|e| e.file_name()).collect();
+            left.retain(|n| n.to_string_lossy().starts_with(".config.json"));
+            assert!(left.is_empty(), "{name}: {left:?}");
+        }
+    }
+}
+
+#[test]
+fn saving_a_key_warns_when_it_will_travel_unencrypted() {
+    let f = Fixture::new("cleartext", None);
+    for (url, warns) in [
+        ("http://gateway.example/v1", true),
+        ("http://192.168.0.7:8000/v1", true),
+        ("https://gateway.example/v1", false),
+        ("http://localhost:8000/v1", false),
+        ("http://127.0.0.1:8000/v1", false),
+        ("http://[::1]:8000/v1", false),
+    ] {
+        let set = f.run(&["login", "--api-key", OWN_KEY, "--base-url", url], &[]);
+        let kept = f.run(&["login", "--api-key", OWN_KEY], &[]);
+        for out in [set, kept] {
+            assert!(out.ok, "{url} is allowed: {}", out.stderr);
+            assert_eq!(out.stdout.contains("unencrypted"), warns, "{url}: {}", out.stdout);
+        }
+    }
+}
+
+#[test]
+fn no_command_prints_a_secret_kept_in_the_endpoint() {
+    let f = Fixture::new("endpoint-secrets", None);
+    let config = f.home.join("alex/config.json");
+    for (url, shown) in [
+        ("https://me:hunter2@gw.example/v1?token=hunter3#hunter4", "https://gw.example/v1"),
+        ("data:text/plain;secret=hunter5", "not a valid URL"),
+        ("mailto:me:hunter6@gw.example", "not a valid URL"),
+    ] {
+        for args in [&["login", "--api-key", OWN_KEY][..], &["whoami"], &["whoami", "--json"], &["logout"], &["whoami"]] {
+            // Logged out, `whoami` reads the endpoint from the environment.
+            let gone = !f.home.join("alex/credentials.json").exists() && args[0] == "whoami";
+            if !gone {
+                std::fs::write(&config, json!({"api_base": url}).to_string()).unwrap();
+            }
+            let env = [("ALEX_BASE_URL", url)];
+            let out = f.run(args, &env[..usize::from(gone)]);
+            assert!(out.stdout.contains(shown), "{args:?}: {}", out.stdout);
+            assert!(!(out.stdout + &out.stderr).contains("hunter"), "{args:?} leaks from {url}");
+        }
+    }
+}
+
 /// Leaving a tenant and pasting a hosted key must not send that key to the tenant.
 #[test]
 fn logout_forgets_the_endpoint_so_the_next_key_does_not_go_there() {
@@ -685,6 +761,8 @@ fn a_refused_key_login_changes_nothing() {
         (&["login", "--api-key", OWN_KEY, "--base-url", "llm.example/v1"][..], "http"),
         (&["login", "--api-key", OWN_KEY, "--base-url", "https://u:p@llm.example/v1"][..], "userinfo"),
         (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example:70000/v1"][..], "port"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example:0/v1"][..], "port"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example\\evil.example/v1"][..], "backslash"),
         (&["login", "--api-key", OWN_KEY, "--base-url", "https://[::1/v1"][..], "IPv6"),
         (&["login", "--api-key", " ", "--base-url", HOSTED][..], "empty"),
     ] {

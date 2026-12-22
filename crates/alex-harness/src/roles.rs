@@ -246,6 +246,10 @@ pub fn validate_base_url(raw: &str) -> Result<String> {
     if trimmed.contains('#') || trimmed.contains('?') {
         bail!("base_url must not contain query or fragment components");
     }
+    if trimmed.contains('\\') {
+        // HTTP clients read it as `/`, so the host would depend on who parses the URL.
+        bail!("base_url must not contain a backslash");
+    }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
@@ -267,6 +271,9 @@ pub fn validate_base_url(raw: &str) -> Result<String> {
     };
     if host_only.is_empty() {
         bail!("base_url is missing host");
+    }
+    if url_origin(trimmed).is_none_or(|(_, _, port)| port == 0) {
+        bail!("base_url has an invalid port");
     }
     Ok(trimmed.trim_end_matches('/').to_string())
 }
@@ -1273,6 +1280,10 @@ mod tests {
             "http://127.0.0.1:8400/v1#frag",
             "http://127.0.0.1:8400/v1 bad",
             "http://127.0.0.1:8400/v1\nX-Inject: 1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:70000/v1",
+            "http://[::1]:0/v1",
+            "http://127.0.0.1\\user:supersecretpass/v1",
         ] {
             let err = validate_base_url(bad).unwrap_err().to_string();
             assert!(!err.contains("supersecretpass"), "rejected URL must not echo embedded credentials: {err}");

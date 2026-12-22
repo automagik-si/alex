@@ -12,7 +12,8 @@ pub const LOGIN_KEY_SOURCE: &str = "alex-login";
 
 /// A base URL as it may be printed: a hand-edited one can carry credentials.
 pub fn printable_endpoint(base_url: &str) -> String {
-    let Some(mut url) = parse_base_url(base_url) else {
+    // Other schemes, such as `data:`, can hold a secret in any part.
+    let Some(mut url) = parse_base_url(base_url).filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) else {
         return "an endpoint that is not a valid URL".to_string();
     };
     if url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none() {
@@ -23,6 +24,17 @@ pub fn printable_endpoint(base_url: &str) -> String {
     url.set_query(None);
     url.set_fragment(None);
     url.to_string()
+}
+
+/// True when a key sent to this endpoint crosses a network without TLS.
+pub fn is_cleartext(base_url: &str) -> bool {
+    parse_base_url(base_url).is_some_and(|u| {
+        let host = u.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        u.scheme() == "http" && !loopback
+    })
 }
 
 /// True for one endpoint, whatever the host case, default port, trailing slash or padding.

@@ -252,9 +252,10 @@ pub fn save_credentials(creds: &AlexCredentials, base_dir: Option<&Path>) -> Res
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".credentials.json.tmp.{}.{seq}", std::process::id()));
 
+    // The file is 0600 before the rename, and nothing after it can fail: an error means that the
+    // old key is still in place, which callers rely on to put its endpoint back.
     write_private_file(&tmp, payload.as_bytes())?;
     fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
-    enforce_mode_0600(&path)?;
     Ok(path)
 }
 
