@@ -1,4 +1,5 @@
 name: Release macOS
+run-name: Release macOS ${{ inputs.tag }}
 
 # Adds the macOS assets to a published release. scripts/release-mac.sh builds and uploads them on a
 # Mac, then starts this workflow, because the signing key exists only as a GitHub secret.

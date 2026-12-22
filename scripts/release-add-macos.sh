@@ -45,9 +45,14 @@ replace_asset() { # RELEASE FILE
   [ -z "$old" ] || gh api -X DELETE "repos/${repo}/releases/assets/${old}"
   rename_asset "$new" "$name"
 }
-# Finish a replacement that stopped between delete and rename.
+# Clean up after an interrupted run: delete assets whose upload was cut off, then finish a
+# replacement that stopped between delete and rename.
 recover() { # RELEASE
-  local name new
+  local name new broken id
+  broken="$(gh api "repos/${repo}/releases/tags/$1" --jq '.assets[] | select(.state != "uploaded") | .id')"
+  for id in $broken; do
+    gh api -X DELETE "repos/${repo}/releases/assets/${id}"
+  done
   for name in "${lists[@]}"; do
     new="$(asset_id "$1" "${name}.new")"
     if [ -n "$new" ] && [ -z "$(asset_id "$1" "$name")" ]; then
@@ -59,7 +64,7 @@ recover() { # RELEASE
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 [ -n "${DRY_RUN:-}" ] || recover "$tag"
-gh release download "$tag" --repo "$repo" --dir "$work/dist"
+gh release download "$tag" --repo "$repo" --dir "$work/dist" --pattern "alex-*" --pattern SHA256SUMS.txt
 cd "$work/dist"
 
 # Never re-sign a Linux file that changed since the release was published.
@@ -69,7 +74,7 @@ sha256sum --quiet -c "$work/linux.sums"
 for asset in "alex-${tag}-${target}.tar.gz" alex-{mcp,sandbox,serve,bridges,voice,bench,workflow,dataguard,simworld}-"$target"; do
   [ -s "$asset" ] || { echo "release-add-macos.sh: ${tag} has no ${asset}" >&2; exit 1; }
 done
-rm -f -- SHA256SUMS.* plugins-manifest.json*
+rm -f SHA256SUMS.txt
 "$root/scripts/release-sums.sh" "$work/dist" "$tag"
 
 mkdir "$work/edge"
@@ -85,8 +90,10 @@ done
 # already own `edge`; leave it alone then. If one takes it over during this step, its own macOS
 # build repairs edge, because every file that differs is replaced.
 edge_commit="$(gh api "repos/${repo}/commits/edge" --jq .sha)"
-if [ "$edge_commit" = "$(gh api "repos/${repo}/commits/${tag}" --jq .sha)" ]; then
-  gh api "repos/${repo}/releases/tags/edge" --jq '.assets[] | "\(.digest | ltrimstr("sha256:"))  \(.name)"' > "$work/edge.now"
+tag_commit="$(gh api "repos/${repo}/commits/${tag}" --jq .sha)"
+if [ "$edge_commit" = "$tag_commit" ]; then
+  [ -n "${DRY_RUN:-}" ] || recover edge
+  gh api "repos/${repo}/releases/tags/edge" --jq '.assets[] | "\(.digest // "" | ltrimstr("sha256:"))  \(.name)"' > "$work/edge.now"
   changed=()
   for f in "$work"/edge/alex-*; do
     grep -qxF "$(sha256sum "$f" | cut -d' ' -f1)  $(basename "$f")" "$work/edge.now" || changed+=("$f")
@@ -94,7 +101,6 @@ if [ "$edge_commit" = "$(gh api "repos/${repo}/commits/${tag}" --jq .sha)" ]; th
   if [ -n "${DRY_RUN:-}" ]; then
     echo "dry run: would upload ${#changed[@]} changed files and the lists to edge"
   else
-    recover edge
     [ "${#changed[@]}" -eq 0 ] || gh release upload edge "${changed[@]}" --repo "$repo" --clobber
     for name in "${lists[@]}"; do replace_asset edge "$work/edge/$name"; done
   fi
