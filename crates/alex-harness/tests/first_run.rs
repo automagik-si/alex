@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -95,6 +95,22 @@ fn files_with(dir: &Path, needle: &str) -> Vec<PathBuf> {
     found
 }
 
+/// The `alex` binary on the filesystem of `CARGO_TARGET_TMPDIR`, since a hard link cannot leave its own.
+/// A needed copy is made once, before any test starts a process: a child started while the copy is
+/// being written inherits the open file, and running the copy then fails with "Text file busy".
+fn linkable_exe() -> &'static Path {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let built = PathBuf::from(env!("CARGO_BIN_EXE_alex"));
+        let local = Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-run-alex");
+        let _ = std::fs::remove_file(&local);
+        if std::fs::hard_link(&built, &local).is_err() {
+            std::fs::copy(&built, &local).unwrap();
+        }
+        local
+    })
+}
+
 impl Fixture {
     /// `login_base` is the endpoint the device login hands out; `None` means this same server.
     fn new(name: &str, login_base: Option<&str>) -> Self {
@@ -103,11 +119,7 @@ impl Fixture {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("alex")).unwrap();
         // Run from a private directory, so plugin binaries built next to `alex` are not picked up.
-        let (exe, bin) = (env!("CARGO_BIN_EXE_alex"), home.join("bin"));
-        // A hard link cannot cross filesystems.
-        if std::fs::hard_link(exe, &bin).is_err() {
-            std::fs::copy(exe, &bin).unwrap();
-        }
+        std::fs::hard_link(linkable_exe(), home.join("bin")).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
