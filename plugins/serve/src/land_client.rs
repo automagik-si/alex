@@ -908,6 +908,9 @@ fn leading_escape(text: &str) -> Option<(char, usize)> {
         [b'\\', b'x', ..] => hex(2, 4),
         [b'\\', b'u', ..] => hex(2, 6),
         [b'\\', c @ (b'"' | b'\'' | b'/' | b'\\'), ..] => Some((char::from(*c), 2)),
+        [b'\\', b'b', ..] => Some(('\u{8}', 2)),
+        [b'\\', b'f', ..] => Some(('\u{c}', 2)),
+        [b'\\', b'r', ..] => Some(('\r', 2)),
         [b'&', ..] => {
             let end = text.bytes().take(12).position(|b| b == b';')?;
             let c = match &text[1..end] {
@@ -1436,6 +1439,20 @@ mod tests {
         assert_eq!(format!("{token:?}"), "LandToken([redacted])");
         for bad in ["", "\n", "short-1", "a b", "a\n\n", "a\tb", " a", "a\u{7f}", "é"] {
             assert!(LandToken::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn no_character_that_clean_drops_can_hide_the_token() {
+        let token = LandToken::parse("abcd-0123").unwrap();
+        let dropped: Vec<char> = ('\0'..='\u{ffff}').filter(|c| clean(&c.to_string()).is_empty()).collect();
+        assert!(dropped.len() > 60);
+        for c in dropped {
+            let text = format!("ab{c}cd-0123");
+            for body in [text.clone(), json!({ "error": text }).to_string()] {
+                let shown = redacted_excerpt(&body, &token);
+                assert!(shown.contains("withheld"), "{c:?}: {shown}");
+            }
         }
     }
 

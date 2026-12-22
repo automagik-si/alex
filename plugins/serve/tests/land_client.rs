@@ -530,13 +530,23 @@ async fn an_echoed_token_is_not_rebuilt_on_the_way_out() {
         ("abcd-0123", "ab\u{200e}cd-0123"),
         ("abcd-0123", r"ab\u200ecd-0123"),
         ("abcd-0123", r"ab\u0007cd-0123"),
+        // JSON has short escapes for these, and `clean` drops them too.
+        ("abcd-0123", "ab\u{8}cd-0123"),
+        ("abcd-0123", "ab\u{c}cd-0123"),
+        ("abcd-0123", "ab\rcd-0123"),
+        ("abcd-0123", r"ab\bcd-0123"),
+        ("abcd-0123", r"ab\fcd-0123"),
+        ("abcd-0123", r"ab\rcd-0123"),
+        ("abcd-0123", r"ab\u000dcd-0123"),
     ] {
+        // A raw control character makes the body invalid JSON.
+        let gate_failed = if echo.contains(char::is_control) { 1 } else { 4 };
         fs::write(&token, secret).unwrap();
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
         for (status, code, body) in [
             (401, 1, format!(r#"{{"error":"{echo}"}}"#)),
             (502, 1, format!("<p>{echo}</p>")),
-            (422, 4, format!(r#"{{"status":"gate_failed","summary":"{echo}","checks":[]}}"#)),
+            (422, gate_failed, format!(r#"{{"status":"gate_failed","summary":"{echo}","checks":[]}}"#)),
         ] {
             let server = mock(Reply::Http(status, String::new(), body.clone().into_bytes())).await;
             for json in [&[][..], &["--json"]] {
