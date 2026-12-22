@@ -93,6 +93,8 @@ fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
+        // Detached maintenance would race with the object store a test inspects.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -224,6 +226,10 @@ fn bwrap_available(test: &str) -> bool {
             .output()
             .is_ok_and(|o| o.status.success());
     if !works {
+        assert!(
+            !std::env::var("ALEX_REQUIRE_BWRAP").is_ok_and(|v| v == "1"),
+            "{test}: ALEX_REQUIRE_BWRAP=1 but bwrap is unavailable"
+        );
         // Written to the handle directly so the harness does not capture it.
         let _ = writeln!(std::io::stderr(), "SKIP {test}: bwrap is unavailable");
     }
@@ -532,6 +538,11 @@ fn import_byte_and_object_limits_are_enforced() {
         ..ImportLimits::default()
     });
     assert_refused(&fx, &tiny_count, &sb, "object limit");
+    let no_time = fx.manager().with_import_limits(ImportLimits {
+        max_seconds: 0,
+        ..ImportLimits::default()
+    });
+    assert_refused(&fx, &no_time, &sb, "time limit");
 
     // A pack is charged the object count in its header.
     git(&sb.work_dir, &["repack", "-adq"]);
@@ -816,7 +827,31 @@ fn seatbelt_profile_denies_home_then_allows_and_masks_in_that_order() {
     let argv = guard_argv(&mgr, &sb, Tier1Backend::Seatbelt);
     let profile = &argv[2];
     // `sandbox-exec` sets no environment itself.
-    assert_eq!(argv[3], "/usr/bin/env");
+    assert_eq!(argv[3..5], ["/usr/bin/env", "--"]);
+    assert!(argv.contains(&"DBUS_SESSION_BUS_ADDRESS=".to_string()));
+    assert!(profile.contains("\n(allow network* (local ip) (remote ip))\n"));
+    assert!(!profile.contains("(allow network*)"));
+    let clean = mgr
+        .build_guarded_command(
+            &sb,
+            GuardedCommandOpts {
+                clean_env: true,
+                command: vec!["true".into()],
+                backend: Tier1Backend::Seatbelt,
+                ..GuardedCommandOpts::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(clean[3..6], ["/usr/bin/env", "-i", "--"]);
+    assert!(clean.iter().any(|a| a.starts_with("PATH=")));
+    // Nothing but assignments of known variables may stand before the command.
+    let kept = ["PATH", "TERM", "LANG", "LC_ALL", "HOME", "USER", "TMPDIR", "GIT_CONFIG_GLOBAL"];
+    let (command, assignments) = clean[6..].split_last().unwrap();
+    assert_eq!(command, "true");
+    for assignment in assignments {
+        let key = assignment.split_once('=').unwrap().0;
+        assert!(kept.contains(&key) || SESSION_VARS.contains(&key), "{key}");
+    }
     assert!(argv.contains(&"GIT_CONFIG_GLOBAL=/dev/null".to_string()));
     assert!(argv.contains(&format!("TMPDIR={}", sb.tmp_dir.display())));
     let line = |prefix: &str, needle: &Path| -> usize {
@@ -886,6 +921,15 @@ fn unusual_home_settings_never_blank_the_root() {
     assert_eq!(targets.iter().filter(|t| **t == alex).count(), 1);
 }
 
+const SESSION_VARS: [&str; 6] = [
+    "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+];
+
 /// Run `script` under real bwrap from the sandbox work dir.
 fn run_guarded(mgr: &SandboxManager, sb: &SandboxHandle, home: &Path, script: &str) {
     let argv = mgr
@@ -901,6 +945,7 @@ fn run_guarded(mgr: &SandboxManager, sb: &SandboxHandle, home: &Path, script: &s
     let out = Command::new(&argv[0])
         .args(&argv[1..])
         .env("HOME", home)
+        .envs(SESSION_VARS.map(|key| (key, "FAKE-SESSION")))
         .output()
         .unwrap();
     assert!(
@@ -997,13 +1042,16 @@ fn live_bwrap_cannot_reach_host_daemons_that_act_for_the_user() {
            if [ -S \"$s\" ]; then echo \"LEAK $s\"; exit 1; fi\n\
          done\n\
          test -z \"$(ls -A /run/user 2>/dev/null)\"\n\
-         test -z \"$SSH_AUTH_SOCK\"\n\
+         for v in {vars}; do test -z \"$(printenv $v)\"; done\n\
+         test \"$(readlink /proc/self/ns/ipc)\" != '{ipc}'\n\
          if command -v systemd-run >/dev/null; then\n\
            if timeout 20 systemd-run --user --quiet --pipe --wait cat '{key}'; then\n\
              echo 'LEAK session bus'; exit 1\n\
            fi\n\
          fi\n",
         key = key.display(),
+        vars = SESSION_VARS.join(" "),
+        ipc = fs::read_link("/proc/self/ns/ipc").unwrap().display(),
     );
     run_guarded(&mgr, &sb, &fx.home, &script);
 }
@@ -1050,4 +1098,112 @@ fn live_bwrap_covers_alex_dir_inside_home_equal_to_home_and_symlinked_home() {
             "ok\n"
         );
     }
+}
+
+/// 96 MiB that compress to about 100 KiB, in a commit: git holds commits in memory whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_decompression_bomb_hits_the_memory_limit() {
+    let fx = Fixture::new();
+    let mgr = fx.manager();
+    let sb = fx.provision(&mgr, "task-bomb");
+    let base = sb.base_rev.clone().unwrap();
+    let tree = git(&sb.work_dir, &["rev-parse", "HEAD^{tree}"]);
+    let message = fx.root.join("bomb");
+    let mut file = fs::File::create(&message).unwrap();
+    let who = "T <t@alex.local> 1 +0000";
+    write!(file, "tree {tree}\nparent {base}\nauthor {who}\ncommitter {who}\n\n").unwrap();
+    std::io::copy(&mut std::io::Read::take(std::io::repeat(b'x'), 96 << 20), &mut file).unwrap();
+    let path = message.to_str().unwrap();
+    let bomb = git(&sb.work_dir, &["hash-object", "-t", "commit", "-w", path]);
+    fs::write(sb.work_dir.join(".git/HEAD"), format!("{bomb}\n")).unwrap();
+
+    let limited = |max_memory| {
+        fx.manager().with_import_limits(ImportLimits {
+            max_bytes: 1 << 20,
+            max_memory,
+            ..ImportLimits::default()
+        })
+    };
+    let err = limited(64 << 20).fetch_result_to_host(&sb, &fx.source).unwrap_err();
+    assert!(format!("{err:#}").contains("memory"), "{err:#}");
+    assert!(!has_object(&fx.source, &bomb));
+    fx.assert_no_leftovers();
+    // The limit is what refused it.
+    limited(4 << 30).fetch_result_to_host(&sb, &fx.source).unwrap();
+}
+
+#[test]
+fn results_only_go_back_to_the_repo_they_came_from() {
+    let fx = Fixture::new();
+    let mgr = fx.manager();
+    let sb = fx.provision(&mgr, "task-origin");
+    let copy = fx.root.join("copy");
+    git(&fx.root, &["clone", "-q", "source", "copy"]);
+    let err = mgr.fetch_result_to_host(&sb, &copy).unwrap_err();
+    assert!(format!("{err:#}").contains("was provisioned from"), "{err:#}");
+}
+
+/// Runs on CI's macOS runner; elsewhere the profile is only checked as text.
+#[cfg(target_os = "macos")]
+#[test]
+fn live_seatbelt_hides_the_home_the_environment_and_foreign_sockets() {
+    use std::os::unix::net::UnixListener;
+    let fx = Fixture::new();
+    plant_home(&fx);
+    let mgr = fx.manager();
+    let sb = fx.provision(&mgr, "task-seatbelt-live");
+
+    let foreign = fx.root.join("s");
+    let own = sb.tmp_dir.join("s");
+    for path in [&foreign, &own] {
+        let listener = UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+    }
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    std::thread::spawn(move || tcp.incoming().for_each(drop));
+
+    let script = format!(
+        "{unreadable}\
+         test -z \"$FAKE_TOKEN\" || {{ echo 'LEAK environment'; exit 1; }}\n\
+         test -z \"$DISPLAY\"\n\
+         echo inside > inside.txt\n\
+         git add inside.txt\n\
+         git commit -q -m inside\n\
+         nc -w 5 127.0.0.1 {port} </dev/null || {{ echo 'no TCP'; exit 1; }}\n\
+         nc -w 5 -U '{own}' </dev/null || {{ echo 'no own socket'; exit 1; }}\n\
+         if nc -w 5 -U '{foreign}' </dev/null; then echo 'LEAK foreign socket'; exit 1; fi\n",
+        unreadable = assert_unreadable(&[
+            fx.home.join(".ssh/id_ed25519"),
+            fx.home.join("notes/unlisted-secret.txt"),
+        ]),
+        own = own.display(),
+        foreign = foreign.display(),
+    );
+    let argv = mgr
+        .build_guarded_command(
+            &sb,
+            GuardedCommandOpts {
+                clean_env: true,
+                command: vec!["sh".into(), "-ec".into(), script],
+                backend: Tier1Backend::Seatbelt,
+                ..GuardedCommandOpts::default()
+            },
+        )
+        .unwrap();
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(&sb.work_dir)
+        .env("FAKE_TOKEN", "FAKE-SECRET")
+        .env("DISPLAY", "FAKE-SESSION")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "guarded script failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    mgr.fetch_result_to_host(&sb, &fx.source).unwrap();
 }

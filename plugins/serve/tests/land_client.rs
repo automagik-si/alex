@@ -56,6 +56,8 @@ fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+        // Detached maintenance would write to the repository while a test inspects it.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -706,9 +708,81 @@ async fn local_modes_need_no_network_or_token() {
     assert!(run.out.starts_with("Dry run OK; nothing was sent.\n2 commit(s), 5 file(s), "), "{}", run.out);
 }
 
+/// The real binary against a TLS server that only speaks post-quantum key exchange.
+#[tokio::test]
+async fn https_verifies_certificates_and_needs_no_system_roots() {
+    use base64::Engine as _;
+    let (tmp, repo) = fixture();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let der = cert.cert.der().clone();
+    let key = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    let provider = alex_agentd::alex_llm::pq_only_crypto_provider();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let backend = mock(reply(
+        200,
+        json!({"status":"landed","commit_sha":SHA1,"receipt_sha256":SHA256,"ledger_ref":"l"}),
+    ))
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let backend_port = backend.port;
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", backend_port)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
+            });
+        }
+    });
+
+    let trusted = tmp.path("ca.pem");
+    let body = base64::engine::general_purpose::STANDARD.encode(&der);
+    fs::write(&trusted, format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")).unwrap();
+    let absent = tmp.path("no-such-roots");
+    let token = token_file(&tmp);
+    for (roots, code) in [(&absent, 1), (&trusted, 0)] {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_alex-serve"))
+            .args(["land", "--json", "--change-id", "chg-1", "--repo", "r", "--timeout-secs", "20"])
+            .args(["--endpoint", &format!("https://localhost:{port}"), "--token-file", &token, "--repo-dir"])
+            .arg(&repo)
+            .env("SSL_CERT_FILE", roots)
+            .env("SSL_CERT_DIR", &absent)
+            .env("NO_PROXY", "localhost")
+            .output()
+            .await
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if code == 0 {
+            assert_eq!(value["result"], "landed");
+        } else {
+            // The client was built without any system root, then refused the unknown issuer.
+            assert!(err.contains("nothing was sent") && err.contains("UnknownIssuer"), "{err}");
+            assert_eq!(value["outcome_unknown"], false);
+            assert_eq!(backend.connections.load(Ordering::SeqCst), 0);
+        }
+    }
+    assert_eq!(backend.requests.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn usage_and_token_errors() {
     let (tmp, repo) = fixture();
+    let missing = land(&tmp.path("missing"), &["--dry-run"]).await;
+    assert_eq!(missing.code, 2);
+    assert!(missing.err.contains("--repo-dir") && !missing.err.contains("branch"), "{}", missing.err);
+    let not_git = land(&tmp.0, &["--dry-run"]).await;
+    assert!(not_git.code == 1 && not_git.err.contains("not a git repository"), "{}", not_git.err);
     for args in [
         &["--token", TOKEN][..],
         &["--nope"],

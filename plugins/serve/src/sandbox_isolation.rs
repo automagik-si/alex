@@ -25,6 +25,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use alex_protocol::utc_ms;
 use alex_sandbox::os_guard::{
@@ -58,11 +59,26 @@ const HOME_TOOLCHAIN_DIRS: [&str; 6] = [
     ".local/share/claude/versions",
 ];
 
-/// Ceilings on what one result import may copy out of a sandbox.
+/// Variables that lead to the user's desktop session or key agents. Emptied, which their clients
+/// read as "not set".
+const SESSION_IPC_VARS: [&str; 6] = [
+    "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+];
+
+/// Ceilings on what one result import may copy out of a sandbox and spend checking it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportLimits {
     pub max_bytes: u64,
     pub max_objects: u64,
+    /// Memory of each git process that reads sandbox objects (enforced on Linux only).
+    pub max_memory: u64,
+    /// CPU seconds of each such process, and the deadline for starting the last one.
+    pub max_seconds: u64,
 }
 
 impl Default for ImportLimits {
@@ -71,6 +87,8 @@ impl Default for ImportLimits {
             // `git repack -a` inside a sandbox rewrites borrowed history, so allow a large repo.
             max_bytes: 4 << 30,
             max_objects: 2_000_000,
+            max_memory: 4 << 30,
+            max_seconds: 900,
         }
     }
 }
@@ -195,6 +213,8 @@ pub struct OrphanSweepReport {
 #[derive(Debug, Clone)]
 pub struct GuardedCommandOpts {
     pub authorized_executor_auth: Option<String>,
+    /// Required on Linux to cut off abstract Unix sockets (X11's `@/tmp/.X11-unix/X0`, for one):
+    /// they belong to the network namespace, so no mount can hide them.
     pub no_net: bool,
     pub clean_env: bool,
     pub extra_env: Vec<(String, String)>,
@@ -354,9 +374,17 @@ impl SandboxManager {
         let (Some(origin), Some(base)) = (meta.source_repo, meta.base_rev) else {
             bail!("sandbox `{}` has no source repository to import into", sandbox.short_id);
         };
+        if fs::canonicalize(source_repo).ok().as_ref() != Some(&origin) {
+            bail!(
+                "sandbox `{}` was provisioned from {}, not {}",
+                sandbox.short_id,
+                origin.display(),
+                source_repo.display()
+            );
+        }
         let ref_name = format!("refs/alex/tasks/{}", encode_task_ref_component(&meta.task_id)?);
         let source_objects = object_dirs(source_repo)?.swap_remove(0);
-        let borrowed_objects = object_dirs(&origin)?.swap_remove(0);
+        let bounded = BoundedGit::new(self.import_limits);
 
         let staging = Staging::create(&self.runtime_dir().join("imports"))?;
         let repo = staging.0.join("repo.git");
@@ -380,28 +408,29 @@ impl SandboxManager {
         let packs = copy_sandbox_objects(
             &sandbox_dir,
             &repo.join("objects"),
-            &borrowed_objects,
+            &source_objects,
             self.import_limits,
             base.len(),
         )?;
         // Not `--strict` here: packs may reference each other, and history repacked from the
         // source may predate today's fsck rules. The imported set is checked strictly below.
         for pack in &packs {
-            run_git(host_git(Some(&repo)).arg("index-pack").arg(pack))
+            run_git(bounded.git(&repo)?.arg("index-pack").arg(pack))
                 .context("sandbox packfile is invalid")?;
         }
 
         let head = read_sandbox_head(&sandbox_dir, base.len())?;
-        require_descendant(&repo, &base, &head)?;
+        require_descendant(&bounded, &repo, &base, &head)?;
 
         // Keeps the imported objects reachable until the task ref holds them.
         let mut imported: Option<TempRef> = None;
         if head != base {
             run_git(host_git(Some(&repo)).args(["update-ref", "refs/alex/head", &head]))?;
-            fsck_range(&staging.0, &repo, &base, &head)?;
+            fsck_range(&bounded, &staging.0, &repo, &base, &head)?;
             let bundle = staging.0.join("result.bundle");
             run_git(
-                host_git(Some(&repo))
+                bounded
+                    .git(&repo)?
                     .args(["bundle", "create", "--quiet"])
                     .arg(&bundle)
                     .arg("refs/alex/head")
@@ -412,7 +441,8 @@ impl SandboxManager {
                 name: format!("refs/alex/imports/{}", Uuid::new_v4().simple()),
             });
             run_git(
-                host_git(Some(source_repo))
+                bounded
+                    .git(source_repo)?
                     .args(["-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true"])
                     .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
                     .args(["--no-recurse-submodules", "--"])
@@ -424,7 +454,7 @@ impl SandboxManager {
                 bail!("imported ref does not match sandbox HEAD {head}");
             }
             // Again against trusted objects only: staging also held sandbox-supplied ones.
-            require_descendant(source_repo, &base, &head)?;
+            require_descendant(&bounded, source_repo, &base, &head)?;
         }
 
         advance_task_ref(source_repo, &ref_name, &head)?;
@@ -484,25 +514,13 @@ impl SandboxManager {
             home_ro_allow.extend(object_dirs(source)?);
         }
 
-        let mut env_overrides = vec![
-            ("TMPDIR".to_string(), tmp_dir.display().to_string()),
-            // Empty means "no agent" to ssh.
-            ("SSH_AUTH_SOCK".to_string(), String::new()),
-        ];
-        env_overrides.extend(opts.extra_env);
-
-        let mut command = opts.command;
+        let mut env_overrides = vec![("TMPDIR".to_string(), tmp_dir.display().to_string())];
+        env_overrides.extend(SESSION_IPC_VARS.map(|key| (key.to_string(), String::new())));
         if opts.backend.resolve_for_host() == Tier1Backend::Seatbelt {
-            // `sandbox-exec` sets no environment. A denied `~/.gitconfig` fails with EPERM,
-            // which git treats as fatal, so point it elsewhere.
-            let assignments = std::iter::once(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()))
-                .chain(env_overrides.iter().cloned())
-                .map(|(key, value): (String, String)| format!("{key}={value}"));
-            command = std::iter::once("/usr/bin/env".to_string())
-                .chain(assignments)
-                .chain(command)
-                .collect();
+            // A denied `~/.gitconfig` fails with EPERM, which git treats as fatal.
+            env_overrides.push(("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()));
         }
+        env_overrides.extend(opts.extra_env);
 
         let cfg = GuardConfig {
             cwd: work_dir,
@@ -519,7 +537,7 @@ impl SandboxManager {
                 hidden_homes,
                 home_ro_allow,
             }),
-            command,
+            command: opts.command,
         };
         build_sandbox_argv_prefix(&cfg, opts.backend)
     }
@@ -815,17 +833,78 @@ fn resolve_ref(repo: &Path, name: &str) -> Result<Option<String>> {
     }
 }
 
-fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    git_test(host_git(Some(repo)).args(["merge-base", "--is-ancestor", ancestor, descendant]))
+/// Git processes that read objects a sandbox supplied, which may inflate to far more than the
+/// bytes that were copied.
+struct BoundedGit {
+    limits: ImportLimits,
+    started: Instant,
 }
 
-fn require_descendant(repo: &Path, base: &str, head: &str) -> Result<()> {
-    let kind = run_git(host_git(Some(repo)).args(["cat-file", "-t", head]))
+impl BoundedGit {
+    fn new(limits: ImportLimits) -> Self {
+        Self { limits, started: Instant::now() }
+    }
+
+    fn git(&self, repo: &Path) -> Result<Command> {
+        let left = self
+            .limits
+            .max_seconds
+            .checked_sub(self.started.elapsed().as_secs())
+            .filter(|left| *left > 0)
+            .context("sandbox import exceeded its time limit")?;
+        let mut cmd = host_git(Some(repo));
+        // Large blobs are streamed rather than held in memory.
+        for setting in ["core.bigFileThreshold=64m", "pack.windowMemory=256m", "pack.threads=4"] {
+            cmd.args(["-c", setting]);
+        }
+        #[cfg(unix)]
+        limit_resources(&mut cmd, self.limits, left);
+        #[cfg(not(unix))]
+        let _ = left;
+        Ok(cmd)
+    }
+}
+
+/// Inherited by the helpers git starts, each of which gets its own allowance.
+#[cfg(unix)]
+fn limit_resources(cmd: &mut Command, limits: ImportLimits, seconds: u64) {
+    use std::os::unix::process::CommandExt;
+    let caps = [
+        (libc::RLIMIT_CPU, seconds),
+        (libc::RLIMIT_FSIZE, limits.max_bytes),
+        #[cfg(target_os = "linux")]
+        (libc::RLIMIT_DATA, limits.max_memory),
+    ];
+    // SAFETY: only async-signal-safe calls run between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            for (resource, cap) in caps {
+                let mut limit: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(resource, &mut limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_max = limit.rlim_max.min(cap);
+                limit.rlim_cur = limit.rlim_max;
+                if libc::setrlimit(resource, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+fn is_ancestor(mut git: Command, ancestor: &str, descendant: &str) -> Result<bool> {
+    git_test(git.args(["merge-base", "--is-ancestor", ancestor, descendant]))
+}
+
+fn require_descendant(bounded: &BoundedGit, repo: &Path, base: &str, head: &str) -> Result<()> {
+    let kind = run_git(bounded.git(repo)?.args(["cat-file", "-t", head]))
         .with_context(|| format!("sandbox HEAD {head} is missing"))?;
     if kind != "commit" {
         bail!("sandbox HEAD {head} is a {kind}, not a commit");
     }
-    if !is_ancestor(repo, base, head)? {
+    if !is_ancestor(bounded.git(repo)?, base, head)? {
         bail!("sandbox HEAD {head} does not descend from the provisioned base {base}; refusing");
     }
     Ok(())
@@ -838,7 +917,7 @@ fn advance_task_ref(repo: &Path, ref_name: &str, head: &str) -> Result<()> {
         if old == head {
             return Ok(());
         }
-        if !is_ancestor(repo, old, head)? {
+        if !is_ancestor(host_git(Some(repo)), old, head)? {
             bail!("`{ref_name}` holds {old} and {head} is not a fast-forward of it; refusing");
         }
     }
@@ -849,18 +928,20 @@ fn advance_task_ref(repo: &Path, ref_name: &str, head: &str) -> Result<()> {
 
 /// `fsck --strict` semantics for exactly the objects about to be imported, independent of
 /// whether the installed git applies `fetch.fsckObjects` to bundles.
-fn fsck_range(staging: &Path, repo: &Path, base: &str, head: &str) -> Result<()> {
+fn fsck_range(bounded: &BoundedGit, staging: &Path, repo: &Path, base: &str, head: &str) -> Result<()> {
     let revs = staging.join("revs");
     let pack = staging.join("check.pack");
     fs::write(&revs, format!("{head}\n^{base}\n"))?;
     run_git(
-        host_git(Some(repo))
+        bounded
+            .git(repo)?
             .args(["pack-objects", "--quiet", "--revs", "--stdout"])
             .stdin(fs::File::open(&revs)?)
             .stdout(fs::File::create(&pack)?),
     )?;
     run_git(
-        host_git(Some(repo))
+        bounded
+            .git(repo)?
             .args(["index-pack", "--strict", "-o"])
             .arg(staging.join("check.idx"))
             .arg(&pack),

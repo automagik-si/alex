@@ -15,8 +15,8 @@
 //! of that identity because a rebuilt pack may differ byte for byte. A new attempt after a final
 //! `conflict` or `gate_failed` takes a new id.
 //!
-//! `patch_sha256` is a claim the server must recompute, in a repository with no configuration and no
-//! attributes, as the SHA-256 of `git diff-tree -r -p --full-index --no-ext-diff
+//! `patch_sha256` is a claim the server must recompute, in a **bare** repository with no configuration and
+//! no attributes (a work tree's `.gitattributes` would change the result), as the SHA-256 of `git diff-tree -r -p --full-index --no-ext-diff
 //! --no-textconv --no-renames --no-color --unified=3 --diff-algorithm=myers --src-prefix=a/
 //! --dst-prefix=b/ <base_commit> <head_commit>`. `--binary` is left out on purpose: its hunks are
 //! zlib output, which differs between builds, and `--full-index` already names both blobs.
@@ -778,7 +778,16 @@ pub async fn submit_land_bundle_with_timeout(
     let (content_type, body) = multipart(metadata, bundle)?;
 
     alex_agentd::alex_llm::install_pq_provider();
+    // Bundled WebPKI roots plus the system's, so an image without `ca-certificates` works too.
+    let provider = rustls::crypto::CryptoProvider::get_default().context("no TLS provider is installed")?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .context("configuring TLS")?
+        .with_root_certificates(alex_agentd::alex_llm::build_root_cert_store())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
         .user_agent(concat!("alex-land/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -1086,6 +1095,10 @@ async fn land(
     let args = parse_args(raw).map_err(Failure::Usage)?;
     if args.help {
         return Ok(Report { code: 0, human: HELP.into(), json: json!({"result": "help", "help": HELP}) });
+    }
+    if !args.repo_dir.is_dir() {
+        let shown = clean(&args.repo_dir.display().to_string());
+        return Err(Failure::Usage(anyhow!("--repo-dir `{shown}` is not a directory")));
     }
     let id = args.change_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     *change_id = Some(id.clone());
