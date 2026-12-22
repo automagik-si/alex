@@ -684,6 +684,8 @@ fn a_refused_key_login_changes_nothing() {
         (&["login", "--base-url", HOSTED][..], "--api-key"),
         (&["login", "--api-key", OWN_KEY, "--base-url", "llm.example/v1"][..], "http"),
         (&["login", "--api-key", OWN_KEY, "--base-url", "https://u:p@llm.example/v1"][..], "userinfo"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://llm.example:70000/v1"][..], "port"),
+        (&["login", "--api-key", OWN_KEY, "--base-url", "https://[::1/v1"][..], "IPv6"),
         (&["login", "--api-key", " ", "--base-url", HOSTED][..], "empty"),
     ] {
         let out = f.run(args, &[]);

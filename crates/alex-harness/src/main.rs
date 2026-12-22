@@ -755,7 +755,10 @@ async fn run_login(raw: &[String]) -> Result<()> {
             bail!("--api-key must not be empty");
         }
         if let Some(url) = &direct_base_url {
-            save_endpoint(&validate_base_url(url).context("invalid --base-url")?).context("key not saved")?;
+            let url = validate_base_url(url).context("invalid --base-url")?;
+            // The check above lets through what no request can use, such as port 70000.
+            alex_agentd::reqwest::Url::parse(&url).context("invalid --base-url")?;
+            save_endpoint(&url).context("key not saved")?;
         }
         let (path, creds) = save_direct_api_key(&key, None)?;
         println!(
