@@ -3982,12 +3982,12 @@ where
             .escape_velocity
             .tsx_host()
             .handle_request(&req.method, &req.path)
-        {
-            let wire = resp.to_http1_bytes();
-            let _ = stream.write_all(&wire).await;
-            let _ = stream.shutdown().await;
-            return;
-        }
+    {
+        let wire = resp.to_http1_bytes();
+        let _ = stream.write_all(&wire).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
 
     // Escape Velocity plugin HTTP ingress (`ALL /_alex/p/<plugin>/*`):
     // enforces manifest route matching and visibility (`owner` | `link` | `public`) before QuickJS.

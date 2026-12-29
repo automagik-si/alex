@@ -32,6 +32,7 @@ These three gates apply to every pull request:
 cargo check --workspace --all-targets
 cargo test --workspace
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
+cargo clippy -p alex-serve --features mounts,live-tsx --all-targets --no-deps -- -D warnings
 ```
 
 For scoped plugin PRs, run the affected package tests and clippy locally, and verify full workspace CI passes on GitHub before requesting merge.
