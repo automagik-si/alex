@@ -1,6 +1,6 @@
 # RFC 0004: `plugins/simworld` (`WorldProvider` Gym) & Living Box Evolution v1 Contracts
 
-- **Status:** Draft (Implementation Ready)
+- **Status:** Implemented: `plugins/simworld` merged 8 Dec 2026 (`#38`), extended since, and ships as an official plugin.
 - **License:** Apache-2.0
 - **Core Binary Impact:** `0 B` extra crate bloat in `alex` Core (stays `<= 11.0 MiB`)
 - **Depends On:** RFC 0001 (Core & Optional Plugins), RFC 0002 (Workflows), RFC 0003 (DataGuard & System-1 Pipeline)

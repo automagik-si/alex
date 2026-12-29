@@ -1,6 +1,6 @@
 # RFC 0006: External Organ Attachment & Real-Time Stimulus Bus (Cordis Soul Primitives)
 
-- **Status:** Accepted / In Implementation (`PR-C1` + `PR-C2`)
+- **Status:** Partly implemented: organ attachment (`PR-C1`) merged 14 Dec 2026 (`#111`). Of the stimulus bus (`PR-C2`), mounted plugins can receive events from NATS when `ALEX_NATS_URL` is set (`#128`, `#133`, build feature `mounts`). The `StimulusRouter` does not exist yet.
 - **Date:** 2026-12-11
 - **Core Bloat Budget:** **`0 B` added to `crates/`** (100% plugin-hosted in `plugins/organ` + `plugins/serve`; zero edits to `OFFICIAL_PLUGINS` for third-party organs)
 - **Related:** RFC 0001 (Core & Plugins), RFC 0002 (Dynamic Workflows), RFC 0003 (DataGuard), RFC 0004 (SimWorld), RFC 0005 (Governed PII Store), `plugins/expert` (`alex-expert.v1.release`), `plugins/voice` (`alex.voice.audio_gate.v1`), `plugins/router` (`alex.router.fractal_decision.v1`)

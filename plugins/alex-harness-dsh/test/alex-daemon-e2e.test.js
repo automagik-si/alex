@@ -211,7 +211,7 @@ test('full cross-language E2E against real Rust alex app-server', async () => {
       new Promise((_, rej) => setTimeout(() => rej(new Error(`observer never attached; states=${JSON.stringify(states)}`)), 5000)),
     ])
 
-    // 3. Control & native OpenAI endpoints: /health, /v1/models (all 12 models), /v1/chat/completions, /v1/responses.
+    // 3. Control & native OpenAI endpoints: /health, /v1/models (the model list), /v1/chat/completions, /v1/responses.
     host = new HostClient()
     const health = await host.health()
     assert.equal(health.ok, true)

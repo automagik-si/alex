@@ -1,6 +1,6 @@
 # RFC 0003 — `plugins/dataguard`: Zero-Ceremony DataGuard & Composable System-1 Lego Pipeline
 
-- **Status:** Draft / Reference Implementation
+- **Status:** Implemented: `plugins/dataguard` merged 8 Dec 2026 (`#37`), extended since, and ships as an official plugin.
 - **Target Repo:** `automagik-si/alex` (Apache-2.0)
 - **Depends On:** RFC 0001 (Alex Core & Monorepo Plugins), RFC 0002 (`plugins/workflow`)
 - **Core Binary Bloat Budget:** **`0 B`** heavy dependencies added to `alex-harness` (`<= 11.0 MiB` static musl invariant preserved)

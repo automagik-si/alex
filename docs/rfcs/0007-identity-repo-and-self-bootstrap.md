@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Status** | Approved — Slice 1 Execution Live |
+| **Status** | Slice 1 partly implemented. PR 1 (`#120`), 2A (`#135`), 2D (`#122`) and 3B (`#123`) merged in this repository on 14 Dec 2026. The parts in other repositories and the final gate (PR 4) are not tracked here. |
 | **Repository** | `automagik-si/alex` (`docs/rfcs/0007-identity-repo-and-self-bootstrap.md`) |
 | **Principles** | **Corpo Leve** — thin core (`0 B` bloat in `alex-harness`/`alex-agentd`), flat over nested, Git as sole identity source of truth, zero wheel reinvention |
 | **Supersedes Terminology** | Retires the biological "organ" metaphor in user-facing surfaces in favor of plain **Git-versioned Alex Identity Repos** |
