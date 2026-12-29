@@ -986,7 +986,7 @@ pub(crate) fn tls_connector(ca_file: Option<&str>) -> Result<Connector> {
             roots.add(cert.with_context(|| format!("parsing {path}"))?).with_context(|| format!("adding {path}"))?;
         }
     }
-    let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let config = crate::alex_llm::tls_client_builder()?.with_root_certificates(roots).with_no_client_auth();
     Ok(Connector::Rustls(Arc::new(config)))
 }
 

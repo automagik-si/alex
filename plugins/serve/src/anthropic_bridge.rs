@@ -51,6 +51,7 @@ pub fn resolve_alex_model(requested: Option<&str>, default_model: &str) -> Strin
 }
 
 /// Parse an Anthropic `/v1/messages` request body into Alex `ChatMessage`s and `ToolDef`s.
+#[allow(clippy::type_complexity)]
 pub fn parse_anthropic_request(
     body: &Value,
     default_thinking: ThinkingLevel,
@@ -390,9 +391,11 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
     };
 
     let est_in = estimate_messages_tokens(&messages, &tools);
-    let mut opts = StreamTurnOpts::default();
-    opts.known_input_tokens = Some(est_in);
-    opts.context_window_override = Some(ctx_window);
+    let opts = StreamTurnOpts {
+        known_input_tokens: Some(est_in),
+        context_window_override: Some(ctx_window),
+        ..Default::default()
+    };
 
     let msg_id = format!("msg_alex_{}", utc_ms());
 

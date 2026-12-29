@@ -237,7 +237,7 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
     let mut updates = Vec::new();
     let mut last_nonblank_columns = vec![0usize; height];
 
-    for y in 0..height {
+    for (y, last_column) in last_nonblank_columns.iter_mut().enumerate() {
         let row_start = y * width;
         let row_end = row_start + width;
         let prev_row = &a.content[row_start..row_end];
@@ -268,7 +268,7 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
                 updates.push(DrawCommand::ClearToEnd { x, y: row_y });
             }
         }
-        last_nonblank_columns[y] = last_nonblank;
+        *last_column = last_nonblank;
     }
 
     for (x, y, cell) in a.diff_iter(b) {

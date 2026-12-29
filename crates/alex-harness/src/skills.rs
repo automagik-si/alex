@@ -448,7 +448,7 @@ mod tests {
         )
         .unwrap();
 
-        let reg = SkillRegistry::discover_from_dirs(&[global.clone()], Some(&project));
+        let reg = SkillRegistry::discover_from_dirs(std::slice::from_ref(&global), Some(&project));
         assert_eq!(reg.list().len(), 3);
 
         let cls = reg.list().into_iter().find(|s| s.name == "cls-audit").unwrap();
@@ -485,7 +485,7 @@ mod tests {
         )
         .unwrap();
 
-        let reg = SkillRegistry::discover_from_dirs(&[dir.clone()], None);
+        let reg = SkillRegistry::discover_from_dirs(std::slice::from_ref(&dir), None);
         assert_eq!(reg.list().len(), 1);
         assert_eq!(reg.list()[0].name, "web-perf");
         assert_eq!(reg.list()[0].path, dir.join("SKILL.md"));

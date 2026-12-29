@@ -763,7 +763,7 @@ pub fn sanitize_alarm_reason(raw: &str) -> String {
     if !hits.is_empty() {
         // Replace detected secret byte ranges right-to-left with [REDACTED_SECRET].
         let mut sorted = hits;
-        sorted.sort_by(|a, b| b.start.cmp(&a.start));
+        sorted.sort_by_key(|h| std::cmp::Reverse(h.start));
         for h in sorted {
             if h.start <= h.end && h.end <= clean.len() {
                 clean.replace_range(h.start..h.end, "[REDACTED_SECRET]");
@@ -787,7 +787,7 @@ pub fn sanitize_alarm_reason(raw: &str) -> String {
     if !pii_hits.is_empty() {
         let mut chars: Vec<char> = clean.chars().collect();
         let mut sorted_pii = pii_hits;
-        sorted_pii.sort_by(|a, b| b.start.cmp(&a.start));
+        sorted_pii.sort_by_key(|h| std::cmp::Reverse(h.start));
         for d in sorted_pii {
             if d.start <= d.end && d.end <= chars.len() {
                 let tag: Vec<char> = "[REDACTED_PII]".chars().collect();

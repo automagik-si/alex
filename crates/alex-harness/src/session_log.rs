@@ -448,11 +448,11 @@ impl SessionLog {
     }
 
     pub fn write_record(&self, val: &Value) {
-        if let Ok(mut f) = self.file.lock() {
-            if let Ok(line) = serde_json::to_string(val) {
-                let _ = writeln!(f, "{line}");
-                let _ = f.flush();
-            }
+        if let Ok(mut f) = self.file.lock()
+            && let Ok(line) = serde_json::to_string(val)
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
         }
     }
 
@@ -841,8 +841,10 @@ mod tests {
         let cfg = AlexLlmConfig::new("https://llm.automagik.si/v1", "alex", alex_agentd::alex_llm::ThinkingLevel::High);
         log.record_meta("gen-run", &ws, &cfg, false, "orchestrator");
 
-        let mut gh = GatewayHeaders::default();
-        gh.x_alex_checkpoint_gen = Some("alex-qwen4-gen04-sha256:cafe".into());
+        let gh = GatewayHeaders {
+            x_alex_checkpoint_gen: Some("alex-qwen4-gen04-sha256:cafe".into()),
+            ..Default::default()
+        };
         log.record_summary(
             "completed",
             None,

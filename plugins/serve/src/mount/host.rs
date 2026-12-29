@@ -219,6 +219,7 @@ impl MountRpcClient {
         let task = tokio::spawn(async move {
             let mut r = reader;
             let mut buf = Vec::new();
+            #[allow(clippy::while_let_loop)]
             loop {
                 match read_rpc_frame(&mut r, &mut buf).await {
                     Ok(Some(env)) => {
@@ -1232,6 +1233,7 @@ pub struct MountOrganHost {
     events: StdMutex<Vec<String>>,
     expert_slices: StdMutex<BTreeMap<String, String>>,
     workflows: StdMutex<BTreeMap<String, PathBuf>>,
+    #[allow(clippy::type_complexity)]
     prompts_and_tools: StdMutex<BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>>,
     routes: StdMutex<BTreeMap<String, Vec<OrganSubscription>>>,
     subscriptions: StdMutex<BTreeMap<String, Vec<String>>>,

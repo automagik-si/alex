@@ -477,7 +477,7 @@ fn read_existing_signing_key_at_fd(auth_fd: RawFd) -> Result<Option<[u8; WEB_SES
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("fstat {WEB_SESSION_KEY_FILE_NAME}"));
     }
-    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         bail!("refusing non-regular {WEB_SESSION_KEY_FILE_NAME}");
     }
     if st.st_size != WEB_SESSION_KEY_BYTES as libc::off_t {
@@ -1153,11 +1153,11 @@ fn read_confined_regular_file(web_dir: &Path, segments: &[&str]) -> ConfinedRead
         if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
             return ConfinedRead::Forbidden;
         }
-        let kind = st.st_mode as u32 & libc::S_IFMT as u32;
-        if kind == libc::S_IFDIR as u32 {
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFDIR {
             return ConfinedRead::NotFound;
         }
-        if kind != libc::S_IFREG as u32 {
+        if kind != libc::S_IFREG {
             return ConfinedRead::Forbidden;
         }
         if st.st_size < 0 || (st.st_size as u64) > MAX_STATIC_ASSET_BYTES {

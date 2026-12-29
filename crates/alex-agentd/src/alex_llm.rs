@@ -84,11 +84,19 @@ pub fn build_root_cert_store() -> rustls::RootCertStore {
     roots
 }
 
+/// TLS client settings on the installed post-quantum provider, with the library's default protocol versions.
+pub(crate) fn tls_client_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>> {
+    install_pq_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default().cloned().expect("installed above");
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("choosing TLS protocol versions")
+}
+
 /// Build an HTTPS-ready `reqwest::Client` backed by `aws-lc-rs` PQ TLS 1.3 (`X25519MLKEM768`
 /// preferred) + bundled WebPKI & native roots.
 pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration) -> Result<reqwest::Client> {
-    install_pq_provider();
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = tls_client_builder()?
         .with_root_certificates(build_root_cert_store())
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -103,8 +111,7 @@ pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration)
 /// Build a redirect-disabled HTTPS-ready `reqwest::Client` with a bounded total request timeout
 /// (used by best-effort opt-in telemetry exporters so redirects can never forward auth headers).
 pub fn build_alex_http_client_no_redirect(timeout: Duration) -> Result<reqwest::Client> {
-    install_pq_provider();
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = tls_client_builder()?
         .with_root_certificates(build_root_cert_store())
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -1871,9 +1878,7 @@ impl SseAccumulator {
                         saw_tool_delta = true;
                         // Append streaming name fragments ("ba"+"sh" -> "bash"),
                         // but do NOT duplicate a repeated full name ("bash"+"bash" -> "bash").
-                        if entry.name.is_empty() {
-                            entry.name.push_str(name);
-                        } else if entry.name != name {
+                        if entry.name != name {
                             entry.name.push_str(name);
                         }
                     }
@@ -3120,7 +3125,7 @@ mod tests {
             let (mut s2, _) = listener.accept().await.unwrap();
             let req2: Value = serde_json::from_str(&read_http_request_body(&mut s2).await).unwrap();
             let mt2 = req2["max_tokens"].as_u64().unwrap();
-            assert!(mt2 <= 48_240 && mt2 >= 40_000, "unexpected clamped max_tokens: {mt2}");
+            assert!((40_000..=48_240).contains(&mt2), "unexpected clamped max_tokens: {mt2}");
             assert_eq!(req2["messages"], req1["messages"]);
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             let resp2 = format!(

@@ -696,7 +696,7 @@ mod tests {
                 ]
             })
             .to_string();
-            let routes = vec![
+            let routes = [
                 ("/repos/automagik-si/alex/releases/latest".to_string(), 200u16, "application/json".to_string(), release_json.into_bytes()),
                 (format!("/dl/{asset_name}"), 200, "application/octet-stream".to_string(), tarball),
                 ("/dl/SHA256SUMS.txt".to_string(), 200, "text/plain".to_string(), sums_txt.into_bytes()),
@@ -802,7 +802,7 @@ mod tests {
             ]
         })
         .to_string();
-        let routes = vec![
+        let routes = [
             ("/repos/automagik-si/alex/releases/tags/edge".to_string(), 200u16, "application/json".to_string(), release_json.into_bytes()),
             (format!("/dl/{asset_name}"), 200, "application/octet-stream".to_string(), tarball),
             ("/dl/SHA256SUMS.txt".to_string(), 200, "text/plain".to_string(), bad_sums.into_bytes()),

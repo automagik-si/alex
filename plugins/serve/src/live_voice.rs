@@ -1125,10 +1125,7 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
     }
     // Markdown tables or multi-line structured dumps should stay on screen, never read aloud.
     let pipe_lines = trimmed.lines().filter(|l| l.contains(" | ")).count();
-    if pipe_lines >= 2 {
-        return true;
-    }
-    false
+    pipe_lines >= 2
 }
 
 /// Strips residual inline HTML/XML tags (`<div>`, `</p>`, `<br/>`, `<tool_call>`) while
@@ -1760,8 +1757,7 @@ fn strip_url_from_segment(seg: &str) -> (String, Option<char>, bool) {
             .rsplit(['(', '[', '{', '<', '"', '\'', ':', '='])
             .next()
             .unwrap_or("");
-        let has_host_char = lower[p + 4..]
-            .as_bytes()
+        let has_host_char = lower.as_bytes()[p + 4..]
             .first()
             .is_some_and(u8::is_ascii_alphanumeric);
         (prev_ok && !before_host.contains('@') && has_host_char).then_some(p)
@@ -1790,8 +1786,7 @@ fn strip_url_from_segment(seg: &str) -> (String, Option<char>, bool) {
             let inner_is_url = inner_lower.starts_with("https://")
                 || inner_lower.starts_with("http://")
                 || (inner_lower.starts_with("www.")
-                    && inner_lower[4..]
-                        .as_bytes()
+                    && inner_lower.as_bytes()[4..]
                         .first()
                         .is_some_and(u8::is_ascii_alphanumeric))
                 || is_bare_domain_candidate(inner);
@@ -2044,11 +2039,11 @@ pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
     }
     // Explicit trailing comma / ellipsis / dash strongly signals continuation.
     if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('…') || trimmed.ends_with('-') {
-        let stem = trimmed.trim_end_matches(|c: char| matches!(c, ',' | '.' | '…' | '-' | ' '));
+        let stem = trimmed.trim_end_matches([',', '.', '…', '-', ' ']);
         return !stem.is_empty();
     }
     let clean_lower = trimmed
-        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
+        .trim_end_matches(['.', ',', ';', ':'])
         .trim()
         .to_lowercase();
     if clean_lower.is_empty() {
@@ -2136,10 +2131,7 @@ pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
             | "aí" | "ai" | "meu" | "minha" | "meus" | "minhas" | "um" | "uma" | "uns" | "umas"
             | "and" | "or" | "but" | "with" | "for" | "of" | "in" | "because" | "my" | "our"
     );
-    if trailing_connector && words.len() <= 14 {
-        return true;
-    }
-    false
+    trailing_connector && words.len() <= 14
 }
 
 /// Server-owned call-modality register prepended to the delegated High Brain when invoked
@@ -3343,10 +3335,10 @@ fn spawn_voice_brain_turn(
                 })
                 .await;
         }
-        if !*cancel_rx.borrow() {
-            if let Some(ev) = deferred_turn_done {
-                let _ = out_tx.send(ev);
-            }
+        if !*cancel_rx.borrow()
+            && let Some(ev) = deferred_turn_done
+        {
+            let _ = out_tx.send(ev);
         }
     });
 

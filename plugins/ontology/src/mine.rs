@@ -7,7 +7,7 @@
 
 use crate::continuity::BackwardBridge;
 use crate::project::{DeterministicProjector, MIN_PAIRED_FOR_STATS, Projector, sanitize_ui_label};
-use crate::schema::{OntologyError, OntologySchema, TaxonomySpec, TaxonomyVariant, extract_embedding_text};
+use crate::schema::{OntologyError, OntologySchema, TaxonomyVariant, extract_embedding_text};
 use crate::spine::{IngestOptions, RawEventSpine, ingest_scrubbed_jsonl_line, read_verbatim_zst};
 use crate::steward::{DEFAULT_MIN_SHADOW_KAPPA, StewardState, verify_or_slot_tool_grounded_turn};
 use serde::{Deserialize, Serialize};
@@ -1014,9 +1014,9 @@ pub fn discover_candidates(
             }
         }
         let mut groups: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for i in 0..m {
+        for (i, &residual) in residual_indices.iter().enumerate() {
             let root = uf.find(i);
-            groups.entry(root).or_default().insert(residual_indices[i]);
+            groups.entry(root).or_default().insert(residual);
         }
 
         for (cluster_idx, (_, members)) in groups.into_iter().enumerate() {
@@ -1248,7 +1248,7 @@ pub fn discover_candidates(
         let tax_entry = shadow_schema
             .taxonomies
             .entry(cand.target_taxonomy.clone())
-            .or_insert_with(TaxonomySpec::default);
+            .or_default();
         if !tax_entry.variants.iter().any(|v| v.id == cand.parent_variant) {
             tax_entry.variants.push(TaxonomyVariant {
                 id: cand.parent_variant.clone(),
@@ -1401,6 +1401,7 @@ pub fn discover_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::TaxonomySpec;
     use crate::spine::BusinessGroundTruth;
     use tempfile::TempDir;
 
@@ -1433,7 +1434,7 @@ mod tests {
 
         // Direct sacred path
         assert!(matches!(
-            HoldoutGuard::assert_paths_clean(&[holdout_dir.clone()], &[]),
+            HoldoutGuard::assert_paths_clean(std::slice::from_ref(&holdout_dir), &[]),
             Err(OntologyError::HoldoutAccessViolation(_))
         ));
 

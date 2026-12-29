@@ -272,12 +272,7 @@ pub(crate) fn resolve_daemon_mcp_dir(data_dir: &Path, alex_dir: &Path) -> Option
         alex_dir.join("mcp"),
         PathBuf::from("/alex/runtime/daemon/mcp"),
     ];
-    for dir in candidates {
-        if dir.join("servers.json").is_file() {
-            return Some(dir);
-        }
-    }
-    None
+    candidates.into_iter().find(|dir| dir.join("servers.json").is_file())
 }
 
 fn resolve_mcp_binary() -> Option<PathBuf> {
@@ -636,35 +631,35 @@ fn extract_images_from_value(
                     "screenshot_png_b64" => Some("image/png"),
                     _ => None,
                 };
-                if let Some(expected_mime) = screenshot_mime {
-                    if let Some(raw_b64) = child.as_str().map(str::to_string) {
-                        match validate_and_decode_image_b64(&raw_b64, Some(expected_mime)) {
-                            Ok((mime, clean_b64, decoded_bytes)) => {
-                                *child = Value::String(format!(
-                                    "<image attached for vision: {mime}, {decoded_bytes} bytes>"
+                if let Some(expected_mime) = screenshot_mime
+                    && let Some(raw_b64) = child.as_str().map(str::to_string)
+                {
+                    match validate_and_decode_image_b64(&raw_b64, Some(expected_mime)) {
+                        Ok((mime, clean_b64, decoded_bytes)) => {
+                            *child = Value::String(format!(
+                                "<image attached for vision: {mime}, {decoded_bytes} bytes>"
+                            ));
+                            *modified = true;
+                            if out.len() < MAX_MCP_IMAGES_PER_CALL
+                                && seen.insert((mime, clean_b64.clone()))
+                            {
+                                out.push((
+                                    format!("{tool_label}:{key}"),
+                                    ContentPart::ImageUrl {
+                                        url: format!("data:{mime};base64,{clean_b64}"),
+                                        detail: None,
+                                    },
                                 ));
-                                *modified = true;
-                                if out.len() < MAX_MCP_IMAGES_PER_CALL
-                                    && seen.insert((mime, clean_b64.clone()))
-                                {
-                                    out.push((
-                                        format!("{tool_label}:{key}"),
-                                        ContentPart::ImageUrl {
-                                            url: format!("data:{mime};base64,{clean_b64}"),
-                                            detail: None,
-                                        },
-                                    ));
-                                }
-                            }
-                            Err(reason) => {
-                                if raw_b64.trim().len() > MAX_MCP_IMAGE_B64_BYTES {
-                                    *child = Value::String(format!("<image omitted: {reason}>"));
-                                    *modified = true;
-                                }
                             }
                         }
-                        continue;
+                        Err(reason) => {
+                            if raw_b64.trim().len() > MAX_MCP_IMAGE_B64_BYTES {
+                                *child = Value::String(format!("<image omitted: {reason}>"));
+                                *modified = true;
+                            }
+                        }
                     }
+                    continue;
                 }
                 extract_images_from_value(child, tool_label, out, seen, modified, depth + 1);
             }
@@ -683,23 +678,22 @@ fn extract_images_from_value(
                     || trimmed.contains("screenshot_png_b64")
                     || trimmed.contains("mimeType")
                     || trimmed.contains("mime_type"))
+                && let Ok(mut nested) = serde_json::from_str::<Value>(trimmed)
             {
-                if let Ok(mut nested) = serde_json::from_str::<Value>(trimmed) {
-                    let mut nested_modified = false;
-                    extract_images_from_value(
-                        &mut nested,
-                        tool_label,
-                        out,
-                        seen,
-                        &mut nested_modified,
-                        depth + 1,
-                    );
-                    if nested_modified {
-                        if let Ok(serialized) = serde_json::to_string(&nested) {
-                            *text = serialized;
-                            *modified = true;
-                        }
-                    }
+                let mut nested_modified = false;
+                extract_images_from_value(
+                    &mut nested,
+                    tool_label,
+                    out,
+                    seen,
+                    &mut nested_modified,
+                    depth + 1,
+                );
+                if nested_modified
+                    && let Ok(serialized) = serde_json::to_string(&nested)
+                {
+                    *text = serialized;
+                    *modified = true;
                 }
             }
         }
@@ -732,10 +726,10 @@ pub(crate) fn extract_mcp_multimodal_images(
         &mut modified,
         0,
     );
-    if modified {
-        if let Ok(serialized) = serde_json::to_string(&parsed) {
-            outcome.output = serialized;
-        }
+    if modified
+        && let Ok(serialized) = serde_json::to_string(&parsed)
+    {
+        outcome.output = serialized;
     }
     if !extracted.is_empty() {
         outcome.attached_media.extend(extracted);
@@ -1089,14 +1083,14 @@ async fn run_single_subagent_worker(
                     if let Some(tx) = &runtime.live_tx {
                         if !emitted_sep {
                             emitted_sep = true;
-                            if needs_paragraph_sep {
-                                if let Some(sep) = compute_post_tool_separator(prior_content, delta) {
-                                    let _ = tx.send(LiveTurnEvent::ChildDelta {
-                                        child_id: child_id.clone(),
-                                        text_delta: Some(sep.to_string()),
-                                        reasoning_delta: None,
-                                    });
-                                }
+                            if needs_paragraph_sep
+                                && let Some(sep) = compute_post_tool_separator(prior_content, delta)
+                            {
+                                let _ = tx.send(LiveTurnEvent::ChildDelta {
+                                    child_id: child_id.clone(),
+                                    text_delta: Some(sep.to_string()),
+                                    reasoning_delta: None,
+                                });
                             }
                         }
                         let _ = tx.send(LiveTurnEvent::ChildDelta {

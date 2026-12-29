@@ -696,112 +696,206 @@ async fn stream_cue_incremental(
     }
     if profile.stream_tts
         && let Some(payload) = profile.streaming_pcm_payload(text)
+        && let Ok(mut resp) = profile.tts.post(http).json(&payload).send().await
+        && resp.status().is_success()
     {
-        if let Ok(mut resp) = profile.tts.post(http).json(&payload).send().await
-            && resp.status().is_success()
-        {
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let mut is_wav = content_type.contains("wav");
-            let mut probed = is_wav;
-            let mut wav_buf = Vec::new();
-            let mut raw_carry = Vec::new();
-            let mut pcm_carry = Vec::new();
-            let mut resampler = if profile.stream_pcm_rate != RATE {
-                Some(Resampler::new(profile.stream_pcm_rate, RATE))
-            } else {
-                None
-            };
-            let mut seq = 0usize;
-            let mut total_samples = 0usize;
-            let mut total_bytes = 0usize;
-            let mut dispatch_guard: Option<TtsDispatchGuard> = None;
-            let mut failed = false;
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut is_wav = content_type.contains("wav");
+        let mut probed = is_wav;
+        let mut wav_buf = Vec::new();
+        let mut raw_carry = Vec::new();
+        let mut pcm_carry = Vec::new();
+        let mut resampler = if profile.stream_pcm_rate != RATE {
+            Some(Resampler::new(profile.stream_pcm_rate, RATE))
+        } else {
+            None
+        };
+        let mut seq = 0usize;
+        let mut total_samples = 0usize;
+        let mut total_bytes = 0usize;
+        let mut dispatch_guard: Option<TtsDispatchGuard> = None;
+        let mut failed = false;
 
-            loop {
-                let chunk = match resp.chunk().await {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(_) => {
-                        // Fail closed on stream read errors — NEVER treat truncated audio as EOF!
-                        failed = true;
-                        break;
-                    }
-                };
-                if *cancel_rx.borrow() {
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    // Fail closed on stream read errors — NEVER treat truncated audio as EOF!
+                    failed = true;
+                    break;
+                }
+            };
+            if *cancel_rx.borrow() {
+                if let Some(g) = dispatch_guard.take() {
+                    g.finish(true);
+                }
+                return false;
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+            total_bytes += chunk.len();
+            if total_bytes > MAX_STREAM_PCM_BYTES.max(8_000_000) {
+                failed = true;
+                break;
+            }
+            if !probed {
+                raw_carry.extend_from_slice(&chunk);
+                if raw_carry.len() < 4 {
+                    continue;
+                }
+                probed = true;
+                if &raw_carry[..4] == b"RIFF" {
+                    is_wav = true;
+                    wav_buf.extend_from_slice(&raw_carry);
+                    raw_carry.clear();
+                    continue;
+                }
+            } else if is_wav {
+                wav_buf.extend_from_slice(&chunk);
+                continue;
+            } else {
+                raw_carry.extend_from_slice(&chunk);
+            }
+
+            // Convert raw incoming bytes (i16-aligned) into 24 kHz output PCM bytes.
+            let usable_in = raw_carry.len() & !1;
+            if usable_in > 0 {
+                let drained: Vec<u8> = raw_carry.drain(..usable_in).collect();
+                if let Some(rs) = resampler.as_mut() {
+                    let in_samples = samples_from_le(&drained);
+                    let mut out_samples = Vec::new();
+                    rs.process_i16(&in_samples, &mut out_samples);
+                    pcm_carry.extend_from_slice(&le_from_samples(&out_samples));
+                } else {
+                    pcm_carry.extend_from_slice(&drained);
+                }
+            }
+
+            // Keep a 5ms (120-sample = 240-byte @ 24 kHz) lookback buffer so the final
+            // EOF flush can apply a smooth cosine fade-out ramp and eliminate abrupt
+            // mid-word/end-of-stream PCM steps on any streaming TTS backend.
+            const EOF_FADE_BYTES: usize = 240;
+            while pcm_carry.len() >= FRAME_BYTES + EOF_FADE_BYTES {
+                let frame: Vec<u8> = pcm_carry.drain(..FRAME_BYTES).collect();
+                if dispatch_guard.is_none() {
+                    let Some(g) = out.begin_first_pcm_frame(
+                        epoch,
+                        cue,
+                        text,
+                        true,
+                        ttfa_claim,
+                        is_first_sentence,
+                        &frame,
+                    ) else {
+                        return false;
+                    };
+                    dispatch_guard = Some(g);
+                    seq = 1;
+                    total_samples += FRAME_BYTES / 2;
+                    continue;
+                }
+                if !out.send_if_epoch(
+                    epoch,
+                    json!({
+                        "type": "output_audio.delta",
+                        "epoch": epoch,
+                        "turn_id": cue,
+                        "seq": seq,
+                        "audio": B64.encode(&frame),
+                        "sample_rate": RATE,
+                    }),
+                ) {
                     if let Some(g) = dispatch_guard.take() {
                         g.finish(true);
                     }
                     return false;
                 }
-                if chunk.is_empty() {
-                    continue;
+                seq += 1;
+                let n = FRAME_BYTES / 2;
+                total_samples += n;
+                if let Some(g) = dispatch_guard.as_mut() {
+                    g.record_samples(n);
                 }
-                total_bytes += chunk.len();
-                if total_bytes > MAX_STREAM_PCM_BYTES.max(8_000_000) {
-                    failed = true;
-                    break;
+            }
+        }
+
+        if *cancel_rx.borrow() {
+            if let Some(g) = dispatch_guard.take() {
+                g.finish(true);
+            }
+            return false;
+        }
+        if failed {
+            if let Some(g) = dispatch_guard.take() {
+                g.finish(true);
+            }
+            let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+            return false;
+        }
+        if is_wav {
+            if let Ok(decoded) = wav::parse(&wav_buf)
+                && (8000..=96000).contains(&decoded.sample_rate)
+                && decoded.channels == 1
+                && decoded.mono.len() <= decoded.sample_rate as usize * 45
+            {
+                let pcm = decoded.to_i16_at(RATE);
+                if !pcm.is_empty()
+                    && pcm.len() <= RATE as usize * 45
+                    && !pcm.iter().all(|s| *s == 0)
+                {
+                    return emit_pcm_buffer(
+                        &le_from_samples(&pcm),
+                        epoch,
+                        cue,
+                        text,
+                        ttfa_claim,
+                        is_first_sentence,
+                        out,
+                        cancel_rx,
+                    );
                 }
-                if !probed {
-                    raw_carry.extend_from_slice(&chunk);
-                    if raw_carry.len() < 4 {
-                        continue;
-                    }
-                    probed = true;
-                    if &raw_carry[..4] == b"RIFF" {
-                        is_wav = true;
-                        wav_buf.extend_from_slice(&raw_carry);
-                        raw_carry.clear();
-                        continue;
-                    }
-                } else if is_wav {
-                    wav_buf.extend_from_slice(&chunk);
-                    continue;
+            }
+            let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+            return false;
+        }
+        let tail_usable = pcm_carry.len() & !1;
+        if tail_usable > 0 {
+            // Apply a smooth 5ms (up to 120 samples @ 24 kHz) raised-cosine fade-out ramp
+            // on the final flushed PCM samples so streaming cues never terminate abruptly.
+            let mut tail_samples = samples_from_le(&pcm_carry[..tail_usable]);
+            let fade_n = tail_samples.len().min(120);
+            let start_fade = tail_samples.len() - fade_n;
+            for k in 0..fade_n {
+                let denom = (fade_n.saturating_sub(1)).max(1) as f32;
+                let gain = 0.5 * (1.0 + (std::f32::consts::PI * (k as f32) / denom).cos());
+                tail_samples[start_fade + k] =
+                    ((tail_samples[start_fade + k] as f32) * gain).round() as i16;
+            }
+            let tail_bytes = le_from_samples(&tail_samples);
+            for chunk_slice in tail_bytes.chunks(FRAME_BYTES) {
+                if dispatch_guard.is_none() {
+                    let Some(g) = out.begin_first_pcm_frame(
+                        epoch,
+                        cue,
+                        text,
+                        true,
+                        ttfa_claim,
+                        is_first_sentence,
+                        chunk_slice,
+                    ) else {
+                        return false;
+                    };
+                    dispatch_guard = Some(g);
+                    seq = 1;
+                    total_samples += chunk_slice.len() / 2;
                 } else {
-                    raw_carry.extend_from_slice(&chunk);
-                }
-
-                // Convert raw incoming bytes (i16-aligned) into 24 kHz output PCM bytes.
-                let usable_in = raw_carry.len() & !1;
-                if usable_in > 0 {
-                    let drained: Vec<u8> = raw_carry.drain(..usable_in).collect();
-                    if let Some(rs) = resampler.as_mut() {
-                        let in_samples = samples_from_le(&drained);
-                        let mut out_samples = Vec::new();
-                        rs.process_i16(&in_samples, &mut out_samples);
-                        pcm_carry.extend_from_slice(&le_from_samples(&out_samples));
-                    } else {
-                        pcm_carry.extend_from_slice(&drained);
-                    }
-                }
-
-                // Keep a 5ms (120-sample = 240-byte @ 24 kHz) lookback buffer so the final
-                // EOF flush can apply a smooth cosine fade-out ramp and eliminate abrupt
-                // mid-word/end-of-stream PCM steps on any streaming TTS backend.
-                const EOF_FADE_BYTES: usize = 240;
-                while pcm_carry.len() >= FRAME_BYTES + EOF_FADE_BYTES {
-                    let frame: Vec<u8> = pcm_carry.drain(..FRAME_BYTES).collect();
-                    if dispatch_guard.is_none() {
-                        let Some(g) = out.begin_first_pcm_frame(
-                            epoch,
-                            cue,
-                            text,
-                            true,
-                            ttfa_claim,
-                            is_first_sentence,
-                            &frame,
-                        ) else {
-                            return false;
-                        };
-                        dispatch_guard = Some(g);
-                        seq = 1;
-                        total_samples += FRAME_BYTES / 2;
-                        continue;
-                    }
                     if !out.send_if_epoch(
                         epoch,
                         json!({
@@ -809,7 +903,7 @@ async fn stream_cue_incremental(
                             "epoch": epoch,
                             "turn_id": cue,
                             "seq": seq,
-                            "audio": B64.encode(&frame),
+                            "audio": B64.encode(chunk_slice),
                             "sample_rate": RATE,
                         }),
                     ) {
@@ -819,126 +913,30 @@ async fn stream_cue_incremental(
                         return false;
                     }
                     seq += 1;
-                    let n = FRAME_BYTES / 2;
+                    let n = chunk_slice.len() / 2;
                     total_samples += n;
                     if let Some(g) = dispatch_guard.as_mut() {
                         g.record_samples(n);
                     }
                 }
             }
-
-            if *cancel_rx.borrow() {
-                if let Some(g) = dispatch_guard.take() {
-                    g.finish(true);
-                }
-                return false;
+        }
+        if let Some(g) = dispatch_guard.take() {
+            if total_samples > 0 {
+                g.finish(false);
+                return out.send_if_epoch(
+                    epoch,
+                    json!({
+                        "type": "turn.done",
+                        "epoch": epoch,
+                        "turn_id": cue,
+                        "samples": total_samples,
+                    }),
+                );
             }
-            if failed {
-                if let Some(g) = dispatch_guard.take() {
-                    g.finish(true);
-                }
-                let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
-                return false;
-            }
-            if is_wav {
-                if let Ok(decoded) = wav::parse(&wav_buf)
-                    && (8000..=96000).contains(&decoded.sample_rate)
-                    && decoded.channels == 1
-                    && decoded.mono.len() <= decoded.sample_rate as usize * 45
-                {
-                    let pcm = decoded.to_i16_at(RATE);
-                    if !pcm.is_empty()
-                        && pcm.len() <= RATE as usize * 45
-                        && !pcm.iter().all(|s| *s == 0)
-                    {
-                        return emit_pcm_buffer(
-                            &le_from_samples(&pcm),
-                            epoch,
-                            cue,
-                            text,
-                            ttfa_claim,
-                            is_first_sentence,
-                            out,
-                            cancel_rx,
-                        );
-                    }
-                }
-                let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
-                return false;
-            }
-            let tail_usable = pcm_carry.len() & !1;
-            if tail_usable > 0 {
-                // Apply a smooth 5ms (up to 120 samples @ 24 kHz) raised-cosine fade-out ramp
-                // on the final flushed PCM samples so streaming cues never terminate abruptly.
-                let mut tail_samples = samples_from_le(&pcm_carry[..tail_usable]);
-                let fade_n = tail_samples.len().min(120);
-                let start_fade = tail_samples.len() - fade_n;
-                for k in 0..fade_n {
-                    let denom = (fade_n.saturating_sub(1)).max(1) as f32;
-                    let gain = 0.5 * (1.0 + (std::f32::consts::PI * (k as f32) / denom).cos());
-                    tail_samples[start_fade + k] =
-                        ((tail_samples[start_fade + k] as f32) * gain).round() as i16;
-                }
-                let tail_bytes = le_from_samples(&tail_samples);
-                for chunk_slice in tail_bytes.chunks(FRAME_BYTES) {
-                    if dispatch_guard.is_none() {
-                        let Some(g) = out.begin_first_pcm_frame(
-                            epoch,
-                            cue,
-                            text,
-                            true,
-                            ttfa_claim,
-                            is_first_sentence,
-                            chunk_slice,
-                        ) else {
-                            return false;
-                        };
-                        dispatch_guard = Some(g);
-                        seq = 1;
-                        total_samples += chunk_slice.len() / 2;
-                    } else {
-                        if !out.send_if_epoch(
-                            epoch,
-                            json!({
-                                "type": "output_audio.delta",
-                                "epoch": epoch,
-                                "turn_id": cue,
-                                "seq": seq,
-                                "audio": B64.encode(chunk_slice),
-                                "sample_rate": RATE,
-                            }),
-                        ) {
-                            if let Some(g) = dispatch_guard.take() {
-                                g.finish(true);
-                            }
-                            return false;
-                        }
-                        seq += 1;
-                        let n = chunk_slice.len() / 2;
-                        total_samples += n;
-                        if let Some(g) = dispatch_guard.as_mut() {
-                            g.record_samples(n);
-                        }
-                    }
-                }
-            }
-            if let Some(g) = dispatch_guard.take() {
-                if total_samples > 0 {
-                    g.finish(false);
-                    return out.send_if_epoch(
-                        epoch,
-                        json!({
-                            "type": "turn.done",
-                            "epoch": epoch,
-                            "turn_id": cue,
-                            "samples": total_samples,
-                        }),
-                    );
-                }
-                g.finish(true);
-                let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
-                return false;
-            }
+            g.finish(true);
+            let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+            return false;
         }
     }
 
@@ -4371,10 +4369,10 @@ mod gateway_tests {
         let mut ack_stop_seen = false;
         let dl6 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < dl6 && !ack_stop_seen {
-            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
-                if ev["type"] == "voice.mouth.ack" {
-                    ack_stop_seen = true;
-                }
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+                && ev["type"] == "voice.mouth.ack"
+            {
+                ack_stop_seen = true;
             }
         }
         assert!(ack_stop_seen);
@@ -4384,10 +4382,10 @@ mod gateway_tests {
         let mut saw_stopped = false;
         let dl7 = Instant::now() + Duration::from_secs(1);
         while Instant::now() < dl7 && !saw_stopped {
-            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
-                if ev["type"] == "studio.stopped" {
-                    saw_stopped = true;
-                }
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+                && ev["type"] == "studio.stopped"
+            {
+                saw_stopped = true;
             }
         }
         assert!(saw_stopped, "studio.stop must emit studio.stopped");

@@ -1003,6 +1003,7 @@ pub struct SupervisionStore {
     delivery_bridge: Mutex<Option<Arc<dyn SupervisionDeliveryBridge>>>,
     /// In-flight AI turn cancellation handles keyed by `conversation_id`.
     /// Lock ordering invariant: ALWAYS acquire `self.state` BEFORE `self.active_turns` when taking both.
+    #[allow(clippy::type_complexity)]
     active_turns: Mutex<HashMap<String, Vec<(u64, watch::Sender<bool>)>>>,
     turn_reg_seq: AtomicU64,
     events: broadcast::Sender<SupervisionEvent>,
@@ -2159,16 +2160,16 @@ impl SupervisionStore {
         // Rotate oldest immutable active records into `curation/archive/` to bound active dir size
         // while preserving every immutable file untouched!
         while idx.active_files.len() > idx.max_active_disk {
-            if let Some(oldest_path) = idx.active_files.pop_front() {
-                if let Some(fname) = oldest_path.file_name() {
-                    let archive_target = self.curation_archive_dir.join(fname);
-                    if fs::rename(&oldest_path, &archive_target).is_ok() {
-                        idx.archived_disk_count += 1;
-                    } else {
-                        // Preserve path in active queue if archive rename failed.
-                        idx.active_files.push_front(oldest_path);
-                        break;
-                    }
+            if let Some(oldest_path) = idx.active_files.pop_front()
+                && let Some(fname) = oldest_path.file_name()
+            {
+                let archive_target = self.curation_archive_dir.join(fname);
+                if fs::rename(&oldest_path, &archive_target).is_ok() {
+                    idx.archived_disk_count += 1;
+                } else {
+                    // Preserve path in active queue if archive rename failed.
+                    idx.active_files.push_front(oldest_path);
+                    break;
                 }
             }
         }

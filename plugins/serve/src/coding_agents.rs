@@ -490,14 +490,10 @@ impl CodingAgentManager {
             String::from_utf8_lossy(&out.stderr)
         )
         .to_ascii_lowercase();
-        if combined.contains("not logged in")
+        !(combined.contains("not logged in")
             || combined.contains("\"loggedin\":false")
             || combined.contains("\"loggedin\": false")
-            || combined.contains("unauthenticated")
-        {
-            return false;
-        }
-        true
+            || combined.contains("unauthenticated"))
     }
 
     /// Build a strictly allowlisted isolated environment for a coding agent CLI (0700 auth home,
@@ -1418,6 +1414,7 @@ async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str)
                     mgr.unregister_terminal(terminal_id).await;
                     return true;
                 }
+                #[allow(clippy::collapsible_match)]
                 Ok(TerminalExitStatus::Finished { .. }) => {
                     if mgr.hc.remove_terminal(terminal_id).await.is_ok() {
                         mgr.unregister_terminal(terminal_id).await;

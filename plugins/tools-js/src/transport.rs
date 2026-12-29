@@ -628,7 +628,12 @@ impl LiveHttpTransport {
         shadow_policy: ShadowNetworkPolicy,
     ) -> Result<Self> {
         install_pq_provider();
-        let tls = rustls::ClientConfig::builder()
+        let tls = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed above"),
+        )
+            .with_safe_default_protocol_versions()?
             .with_platform_verifier()
             .context("initializing rustls platform verifier")?
             .with_no_client_auth();

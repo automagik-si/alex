@@ -469,12 +469,12 @@ impl DiagnoseReportV1 {
         for step in &mut parsed.repro_steps {
             *step = clean_single_line(step, 320);
         }
-        if let Some(ref diff) = parsed.proposed_diff {
-            if diff.len() > MAX_PROPOSED_DIFF_BYTES {
-                return Err(format!(
-                    "diagnose report proposed_diff exceeds {MAX_PROPOSED_DIFF_BYTES} byte limit"
-                ));
-            }
+        if let Some(ref diff) = parsed.proposed_diff
+            && diff.len() > MAX_PROPOSED_DIFF_BYTES
+        {
+            return Err(format!(
+                "diagnose report proposed_diff exceeds {MAX_PROPOSED_DIFF_BYTES} byte limit"
+            ));
         }
         Ok(parsed)
     }
@@ -1234,7 +1234,7 @@ impl DiagnoseWorkerRunner for HcDiagnoseWorkerRunner {
                 .await;
 
             let deadline = tokio::time::Instant::now() + Duration::from_secs(invocation.max_wall_s);
-            let outcome = loop {
+            loop {
                 if *cancel_rx.borrow_and_update() {
                     let _ = self.coding_agents.hc().kill_terminal(&terminal_id).await;
                     let _ = self.coding_agents.hc().remove_terminal(&terminal_id).await;
@@ -1342,8 +1342,7 @@ impl DiagnoseWorkerRunner for HcDiagnoseWorkerRunner {
                     _ = tokio::time::sleep(step) => {}
                     _ = cancel_rx.changed() => {}
                 }
-            };
-            outcome
+            }
         })
     }
 }
@@ -1684,7 +1683,7 @@ fn contains_jwt_like(text: &str) -> bool {
         let boundary_ok =
             pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_';
         if boundary_ok {
-            let tok: &str = &text[pos..]
+            let tok: &str = text[pos..]
                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.' | '='))
                 .next()
                 .unwrap_or("");
@@ -1983,10 +1982,7 @@ impl IncidentsLedger {
         let mut changed = false;
         let before_approvals = self.pending_approvals.len();
         self.pending_approvals.retain(|_, rec| {
-            if rec.consumed && (prune_all_consumed || now_ms > rec.expires_at_ms) {
-                return false;
-            }
-            true
+            !(rec.consumed && (prune_all_consumed || now_ms > rec.expires_at_ms))
         });
         if self.pending_approvals.len() != before_approvals {
             changed = true;
@@ -2811,7 +2807,6 @@ impl DiagnoseManager {
                         )
                         .await;
                 }
-                return;
             }
             DiagnoseMode::Confirm => {
                 // Local repo routing + local sanitization ONLY (ZERO GitHub API calls!).
@@ -3036,7 +3031,6 @@ impl DiagnoseManager {
                         )
                         .await;
                 }
-                return;
             }
             DiagnoseMode::Auto => {
                 // Owner opted into `auto`: proceed directly to Gate 2 -> Gate 3, ensuring any
@@ -3324,11 +3318,11 @@ impl DiagnoseManager {
                 j.metadata
                     .get("engine")
                     .and_then(Value::as_str)
-                    .and_then(|s| match s {
-                        "claude" => Some(DiagnoseEngine::Claude),
-                        "codex" => Some(DiagnoseEngine::Codex),
-                        "agy" => Some(DiagnoseEngine::Agy),
-                        _ => Some(DiagnoseEngine::AlexCode),
+                    .map(|s| match s {
+                        "claude" => DiagnoseEngine::Claude,
+                        "codex" => DiagnoseEngine::Codex,
+                        "agy" => DiagnoseEngine::Agy,
+                        _ => DiagnoseEngine::AlexCode,
                     })
             })
             .unwrap_or(DiagnoseEngine::AlexCode);
@@ -4902,12 +4896,11 @@ mod tests {
 
     async fn wait_for_job_stage_or_terminal(jobs: &JobStore, job_id: &str, want_outcome: &str) -> AlexJob {
         for _ in 0..200 {
-            if let Some(j) = jobs.get(job_id).await {
-                if j.metadata.get("outcome").and_then(Value::as_str) == Some(want_outcome)
-                    || j.status.is_terminal()
-                {
-                    return j;
-                }
+            if let Some(j) = jobs.get(job_id).await
+                && (j.metadata.get("outcome").and_then(Value::as_str) == Some(want_outcome)
+                    || j.status.is_terminal())
+            {
+                return j;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

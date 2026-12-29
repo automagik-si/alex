@@ -197,24 +197,24 @@ pub fn overlay_fact_fields(target: &mut Value, fact_fields: &BTreeMap<String, Va
 fn set_at_segments(node: &mut Value, segs: &[String], val: Value) {
     let head = &segs[0];
     let tail = &segs[1..];
-    if let Ok(idx) = head.parse::<usize>() {
-        if let Some(arr) = node.as_array_mut() {
-            if idx > 64 {
-                return;
-            }
-            while arr.len() <= idx {
-                arr.push(Value::Null);
-            }
-            if tail.is_empty() {
-                arr[idx] = val;
-            } else {
-                if !arr[idx].is_object() && !arr[idx].is_array() {
-                    arr[idx] = Value::Object(Map::new());
-                }
-                set_at_segments(&mut arr[idx], tail, val);
-            }
+    if let Ok(idx) = head.parse::<usize>()
+        && let Some(arr) = node.as_array_mut()
+    {
+        if idx > 64 {
             return;
         }
+        while arr.len() <= idx {
+            arr.push(Value::Null);
+        }
+        if tail.is_empty() {
+            arr[idx] = val;
+        } else {
+            if !arr[idx].is_object() && !arr[idx].is_array() {
+                arr[idx] = Value::Object(Map::new());
+            }
+            set_at_segments(&mut arr[idx], tail, val);
+        }
+        return;
     }
     if !node.is_object() {
         *node = Value::Object(Map::new());

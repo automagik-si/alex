@@ -237,12 +237,11 @@ pub fn score(fx: &Fixture, task: &TaskDef, recs: &[Rec]) -> CaseResult {
     // Inputs in fixture order, resolved against what was actually sent.
     let mut inputs = Vec::new();
     for step in &fx.steps {
-        if let Op::UserText { label, text } = &step.op {
-            if let Some((conn, t_ns, Some(env))) = tl::sent_label(recs, label) {
-                if let Event::UserText { request_id, .. } = &env.event {
-                    inputs.push(Input { label, text, conn, t_ns, env, request_id });
-                }
-            }
+        if let Op::UserText { label, text } = &step.op
+            && let Some((conn, t_ns, Some(env))) = tl::sent_label(recs, label)
+            && let Event::UserText { request_id, .. } = &env.event
+        {
+            inputs.push(Input { label, text, conn, t_ns, env, request_id });
         }
     }
     let input = |label: &str| inputs.iter().find(|i| i.label == label);
@@ -305,6 +304,7 @@ pub fn score(fx: &Fixture, task: &TaskDef, recs: &[Rec]) -> CaseResult {
                 Event::AgentDelta { response_id, .. } if done.contains(response_id.as_str()) => {
                     checks.fail("no_output_after_terminal", format!("{c}: delta for {response_id} after its terminal"), &[&env.id]);
                 }
+                #[allow(clippy::collapsible_match)]
                 Event::AgentDone { response_id, status } => {
                     if !done.insert(response_id) {
                         checks.fail("single_terminal", format!("{c}: second terminal ({status:?}) for {response_id}"), &[&env.id]);
@@ -319,22 +319,21 @@ pub fn score(fx: &Fixture, task: &TaskDef, recs: &[Rec]) -> CaseResult {
     // ── no_foreign_output ──
     let mut started_ids: HashSet<&str> = HashSet::new();
     for r in recs {
-        if let Some((conn, env, _)) = r.recv() {
-            if let Event::ResponseStarted { response_id, request_id, .. } = &env.event {
-                started_ids.insert(response_id);
-                if !sent_requests.contains(request_id.as_str()) {
-                    checks.fail("no_foreign_output", format!("{conn}: response {response_id} for a request this case never sent ({request_id})"), &[&env.id]);
-                }
+        if let Some((conn, env, _)) = r.recv()
+            && let Event::ResponseStarted { response_id, request_id, .. } = &env.event
+        {
+            started_ids.insert(response_id);
+            if !sent_requests.contains(request_id.as_str()) {
+                checks.fail("no_foreign_output", format!("{conn}: response {response_id} for a request this case never sent ({request_id})"), &[&env.id]);
             }
         }
     }
     for r in recs {
-        if let Some((conn, env, _)) = r.recv() {
-            if let Event::AgentDelta { response_id, .. } | Event::AgentDone { response_id, .. } = &env.event {
-                if !started_ids.contains(response_id.as_str()) {
-                    checks.fail("no_foreign_output", format!("{conn}: output for {response_id}, which never started in this case"), &[&env.id]);
-                }
-            }
+        if let Some((conn, env, _)) = r.recv()
+            && let Event::AgentDelta { response_id, .. } | Event::AgentDone { response_id, .. } = &env.event
+            && !started_ids.contains(response_id.as_str())
+        {
+            checks.fail("no_foreign_output", format!("{conn}: output for {response_id}, which never started in this case"), &[&env.id]);
         }
     }
 
@@ -434,12 +433,11 @@ pub fn score(fx: &Fixture, task: &TaskDef, recs: &[Rec]) -> CaseResult {
         }
         let mut seen: Vec<&str> = Vec::new();
         for r in recs {
-            if let Some((env, _)) = r.recv_on(c) {
-                if let Event::ResponseStarted { response_id, .. } | Event::AgentDelta { response_id, .. } = &env.event {
-                    if !seen.contains(&response_id.as_str()) {
-                        seen.push(response_id);
-                    }
-                }
+            if let Some((env, _)) = r.recv_on(c)
+                && let Event::ResponseStarted { response_id, .. } | Event::AgentDelta { response_id, .. } = &env.event
+                && !seen.contains(&response_id.as_str())
+            {
+                seen.push(response_id);
             }
         }
         for rid in seen {

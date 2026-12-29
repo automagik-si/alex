@@ -1046,6 +1046,7 @@ pub(crate) struct LoopOpts {
     pub max_media_request_bytes: Option<usize>,
     /// Optional interactive user steering queue `(raw_user_text, assembled_prompt)` populated
     /// during automatic mid-turn compaction (`codex-rs` #66531) and drained right before the next LLM call.
+    #[allow(clippy::type_complexity)]
     pub steering_queue: Option<Arc<std::sync::Mutex<VecDeque<(String, String)>>>>,
 }
 
@@ -3711,6 +3712,7 @@ fn run_loop_on_messages_inner<'a>(
             && tool_calls.len() > 1
             && hooks.cancel_rx.is_none()
             && hooks.tool_executor.is_none();
+        #[allow(clippy::type_complexity)]
         let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = if use_parallel_tools {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
@@ -3893,6 +3895,7 @@ fn run_loop_on_messages_inner<'a>(
         } else {
             // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
+            #[allow(clippy::type_complexity)]
             let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 if hooks.is_cancelled() {

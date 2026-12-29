@@ -619,7 +619,7 @@ fn value_grounded_in_tool_calls(candidate: &str, same_turn_calls: &[&RawToolCall
         collect_payload_strings(&tc.payload, &mut strings);
         if strings.iter().any(|s| {
             let leaf = s.trim();
-            leaf == trimmed || leaf == bare || leaf == &alt_dot || leaf == &alt_comma
+            leaf == trimmed || leaf == bare || leaf == alt_dot || leaf == alt_comma
         }) {
             return true;
         }
@@ -1574,7 +1574,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = StewardStore::new(tmp.path());
         let card = sample_card("card-001", 35, 0.91);
-        store.register_discovered_cards(&[card.clone()]).unwrap();
+        store.register_discovered_cards(std::slice::from_ref(&card)).unwrap();
 
         let after_1 = store
             .apply_card_action(

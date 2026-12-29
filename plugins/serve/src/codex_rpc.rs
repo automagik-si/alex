@@ -280,9 +280,7 @@ impl CodexRpcServer {
     /// Returns `Some(response_json)` for requests (with `id`), or `None` for notifications.
     pub async fn handle_message(self: &Arc<Self>, msg: Value) -> Option<Value> {
         let id = msg.get("id").cloned();
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            return None;
-        };
+        let method = msg.get("method").and_then(Value::as_str)?;
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
         // Client notifications carry no `id`.
@@ -1803,10 +1801,12 @@ impl CodexRpcServer {
                 let mut msg_buf = String::new();
                 let mut step_items: Vec<Value> = Vec::new();
 
-                let mut opts = StreamTurnOpts::default();
-                opts.known_input_tokens = Some(known_input_tokens);
-                opts.context_window_override = Some(effective_ctx_window);
-                opts.session_id = Some(tid.clone());
+                let mut opts = StreamTurnOpts {
+                    known_input_tokens: Some(known_input_tokens),
+                    context_window_override: Some(effective_ctx_window),
+                    session_id: Some(tid.clone()),
+                    ..Default::default()
+                };
                 opts.overrides.thinking_override = next_thinking_override;
                 opts.overrides.max_tokens_override = next_max_tokens_override;
 
@@ -2462,7 +2462,7 @@ impl CodexRpcServer {
                     "root": root_str,
                     "path": h.path,
                     "file_name": file_name,
-                    "score": h.score.max(0) as u32,
+                    "score": h.score,
                     "indices": Value::Null,
                     "match_type": "file",
                 })

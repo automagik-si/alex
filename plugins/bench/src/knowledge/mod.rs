@@ -881,7 +881,7 @@ mod tests {
         let excluded_names: Vec<&str> = EXCLUDED_BRAIN_CRATES.iter().map(|c| c.name).collect();
         assert!(excluded_names.contains(&"brain-core"));
         assert!(excluded_names.contains(&"omni-rs-pg"));
-        assert!(!BRAINY_LOAD396_FIXTURE.measured);
+        const { assert!(!BRAINY_LOAD396_FIXTURE.measured) };
         assert_eq!(BRAINY_LOAD396_FIXTURE.question_count, 72);
     }
 

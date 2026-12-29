@@ -82,6 +82,7 @@ pub enum TuiCommand {
 
 /// Live events pushed from the Alex harness runner into the TUI.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum TuiEvent {
     PersonalHistory { user: bool, text: String },
     TurnStart {

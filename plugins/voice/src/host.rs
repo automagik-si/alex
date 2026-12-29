@@ -367,6 +367,7 @@ pub struct LinkState {
 
 /// What a waiting submission learns.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Admitted(Outgoing, bool),
     Rejected(String),

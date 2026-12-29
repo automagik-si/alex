@@ -2404,14 +2404,14 @@ pub fn audit_verify_with_expected_anchors(
 
     report.head_hash = expected_prev;
 
-    if !ancestor_matched {
-        if let Some((anc_seq, _)) = expected_ancestor {
-            report.error = Some(format!(
-                "ledger has only {} entries; expected ancestor seq {anc_seq} not found",
-                report.entries
-            ));
-            return report;
-        }
+    if !ancestor_matched
+        && let Some((anc_seq, _)) = expected_ancestor
+    {
+        report.error = Some(format!(
+            "ledger has only {} entries; expected ancestor seq {anc_seq} not found",
+            report.entries
+        ));
+        return report;
     }
 
     // 6. Completeness check against signed `ledger.head.json` (or an interrupted
@@ -3017,6 +3017,8 @@ fn resolve_path_for_containment(
     Ok(resolved)
 }
 
+// Clippy on Linux does not see the macOS and Windows part and would delete it.
+#[allow(clippy::needless_bool)]
 fn path_is_within(candidate: &Path, dir: &Path) -> bool {
     if candidate == dir || candidate.starts_with(dir) {
         return true;
@@ -9083,6 +9085,16 @@ mod tests {
         assert!(store.audit_verify().valid);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The file system settles case only for paths that exist; for others this comparison has to.
+    #[test]
+    fn path_containment_ignores_case_only_where_the_system_does() {
+        let ignores_case = cfg!(any(target_os = "macos", target_os = "windows"));
+        let dir = Path::new("/not-there/pii-store");
+        assert!(path_is_within(Path::new("/not-there/pii-store/k.key"), dir));
+        assert_eq!(path_is_within(Path::new("/not-there/PII-STORE/k.key"), dir), ignores_case);
+        assert!(!path_is_within(Path::new("/not-there/PII-STORE-2/k.key"), dir));
     }
 
     #[test]

@@ -88,7 +88,12 @@ const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn build_http_client_with_idle(pool_max_idle_per_host: Option<usize>) -> Result<Client> {
     install_pq_provider();
-    let tls = rustls::ClientConfig::builder()
+    let tls = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .expect("installed above"),
+    )
+        .with_safe_default_protocol_versions()?
         .with_platform_verifier()
         .context("failed initializing rustls platform verifier")?
         .with_no_client_auth();
@@ -377,7 +382,7 @@ pub fn split_extract_windows(
             if min_snap < byte_end {
                 let tail = &text[min_snap..byte_end];
                 if let Some(rel) = tail
-                    .rfind(|c: char| matches!(c, '\n' | ',' | ' ' | '\t'))
+                    .rfind(['\n', ',', ' ', '\t'])
                     .map(|pos| min_snap + pos + 1)
                     .filter(|&cand| cand > byte_start.saturating_add(effective_overlap) && cand < byte_end)
                 {

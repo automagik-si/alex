@@ -572,14 +572,11 @@ async fn restored_turns_are_sent_first_as_history_only() {
             {"role": "model", "parts": [{"text": "OK, I'll remember that."}]}
         ], "turnComplete": false}})
     );
-    loop {
-        match next_any(&mut s.outputs).await {
-            Output::ContextInjected { turns, omitted, truncated, .. } => {
-                assert_eq!((turns, omitted, truncated), (2, 2, 0));
-                break;
-            }
-            other => panic!("{other:?}"),
+    match next_any(&mut s.outputs).await {
+        Output::ContextInjected { turns, omitted, truncated, .. } => {
+            assert_eq!((turns, omitted, truncated), (2, 2, 0));
         }
+        other => panic!("{other:?}"),
     }
 }
 

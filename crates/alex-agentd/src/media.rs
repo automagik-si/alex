@@ -195,6 +195,7 @@ pub enum ChunkPcm {
 pub fn resolve(records: &[Envelope], state_dir: &Path) -> Vec<((String, u64), ChunkPcm)> {
     use base64::Engine;
     // (media, stream) -> [(chunk_first, chunk_last, sample_start, sha, bytes, path)]
+    #[allow(clippy::type_complexity)]
     let mut refs: HashMap<String, Vec<(u64, u64, u64, String, u64, String)>> = HashMap::new();
     for env in records {
         if let Event::MediaStored { media, response_id, stream_id, chunk_first, chunk_last, sample_start, sha256, bytes, path, .. } = &env.event {

@@ -361,11 +361,14 @@ fn sanitize_session(raw: &Value) -> Option<Value> {
         .and_then(Value::as_u64)
         .unwrap_or(1);
 
+    // Clippy overlooks the lists of allowed values here; its suggestion would let any text through.
+    #[allow(clippy::manual_unwrap_or)]
     let step_two = match obj.get("stepTwo").and_then(Value::as_str) {
         Some(v @ ("open" | "done" | "later")) => v,
         _ => "none",
     };
 
+    #[allow(clippy::manual_unwrap_or)]
     let room = match obj.get("room").and_then(Value::as_str) {
         Some(v @ ("guardiao" | "datasets" | "simworld" | "scorecard")) => v,
         _ => "conversation",
@@ -530,6 +533,17 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn unknown_room_and_step_fall_back_to_their_defaults() {
+        let session = |step_two: &str, room: &str| {
+            let raw = json!({ "schema": "alex.ui.session.v1", "sessionId": "s-1", "stepTwo": step_two, "room": room });
+            let clean = sanitize_session(&raw).unwrap();
+            (clean["stepTwo"].clone(), clean["room"].clone())
+        };
+        assert_eq!(session("later", "datasets"), (json!("later"), json!("datasets")));
+        assert_eq!(session("x", "x"), (json!("none"), json!("conversation")));
     }
 
     #[test]

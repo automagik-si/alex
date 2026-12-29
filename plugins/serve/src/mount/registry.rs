@@ -332,6 +332,7 @@ pub struct ActiveMountSnapshot {
     pub egress_guard_mount_id: Option<String>,
     /// Live `AttachedOrgan` teardown handles owned by this snapshot (`organ_id -> handle`).
     /// Published atomically with the snapshot and detached strictly during LIFO teardown.
+    #[allow(clippy::type_complexity)]
     pub(crate) attached_organs:
         BTreeMap<String, Arc<StdMutex<Option<(AttachedOrgan, MountOrganHost)>>>>,
 }
@@ -1775,6 +1776,7 @@ impl MountRegistry {
     /// Generation-pinned variant used by [`crate::mount::spawn_stimulus_supervisor`]:
     /// re-verifies `(expected_mount_id, expected_generation)` under `effect_gate.read()` so work
     /// pulled for a superseded generation can NEVER hit a replacement mount or ACK after reload!
+    #[allow(clippy::too_many_arguments)]
     pub async fn deliver_stimulus_for_generation(
         &self,
         expected_mount_id: &str,

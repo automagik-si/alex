@@ -590,7 +590,7 @@ fn test_3_five_target_compilation_scorecards_and_tool_grounding() {
         latency_ms: None,
     };
     let slotted =
-        verify_or_slot_tool_grounded_turn(&hallucinated_turn, &[tool_call], &[rule.clone()]);
+        verify_or_slot_tool_grounded_turn(&hallucinated_turn, &[tool_call], std::slice::from_ref(&rule));
     assert!(!slotted.text.contains("199,00"));
     assert!(slotted.text.contains("[SLOT_MENSALIDADE]"));
     assert_eq!(slotted.slotted_values, vec!["R$ 199,00".to_string()]);

@@ -207,7 +207,7 @@ pub fn rms_dbfs(pcm: &[u8]) -> f64 {
     if n == 0 {
         return f64::NEG_INFINITY;
     }
-    let sum: f64 = pcm.chunks_exact(2).map(|b| (i16::from_le_bytes([b[0], b[1]]) as f64).powi(2)).sum();
+    let sum: f64 = pcm.as_chunks::<2>().0.iter().map(|b| (i16::from_le_bytes([b[0], b[1]]) as f64).powi(2)).sum();
     20.0 * ((sum / n as f64).sqrt() / 32768.0).log10()
 }
 
