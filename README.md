@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | 
 | `--edge` | the newest commit on `dev`, already built |
 | `--version v0.6.9` | one exact version |
 | `--from-source --ref dev` | compiled on your computer (needs Rust) |
-| `--with-audio-devices` | compiled on your computer, with microphone support on Linux |
+| `--with-audio-devices` | compiled on your computer, with microphone support on Linux (needs Rust and the ALSA headers, `libasound2-dev` on Debian and Ubuntu) |
 
 Update later with `alex update`; `alex update --check` only looks.
 

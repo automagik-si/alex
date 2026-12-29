@@ -4,7 +4,7 @@
 //! Combines:
 //! 1. Native OpenAI-compatible HTTP/JSON/SSE endpoints over BOTH an authenticated 0600 UDS
 //!    (`--socket`) AND an optional loopback TCP listener (`--listen 127.0.0.1:<port>`):
-//!    - `GET  /v1/models`           — all 12 canonical Alex models (standard OpenAI list)
+//!    - `GET  /v1/models`           — the three Alex tiers plus the live models (standard OpenAI list)
 //!    - `POST /v1/chat/completions` — standard OpenAI Chat Completions (SSE streaming + JSON)
 //!    - `POST /v1/responses`        — standard OpenAI Responses API (SSE streaming + JSON)
 //!    - `GET  /v1/status`           — effective runtime, masked auth, TTFT/tok_s/KV-cache telemetry
