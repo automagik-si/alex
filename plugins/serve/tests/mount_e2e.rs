@@ -1300,7 +1300,7 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
     );
     assert_eq!(alex_mount_abi::canonical_json_value(&json!(1e-7)), "1e-7");
     assert_eq!(
-        alex_mount_abi::canonical_json_value(&json!(333333333.33333329_f64)),
+        alex_mount_abi::canonical_json_value(&json!(333_333_333.333_333_3_f64)),
         "333333333.3333333"
     );
     assert_eq!(alex_mount_abi::canonical_json_value(&json!(1e30)), "1e+30");

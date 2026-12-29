@@ -886,7 +886,12 @@ impl SimulatedApiRuntime {
 
         // Ensure aws-lc-rs PQ TLS provider is installed for library callers and tests.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tls_cfg = rustls::ClientConfig::builder()
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .expect("installed above"),
+        )
+            .with_safe_default_protocol_versions()?
             .with_platform_verifier()?
             .with_no_client_auth();
         let http = reqwest::Client::builder()
@@ -1099,6 +1104,7 @@ impl SimulatedApiRuntime {
             .insert(session_id.to_string(), cp.state);
     }
 
+    #[allow(clippy::type_complexity)]
     fn rollback_session_state(
         &self,
         session_id: &str,
@@ -3371,7 +3377,7 @@ fn is_sensitive_atom(seg: &str) -> bool {
 fn is_sensitive_path(path: &str) -> bool {
     is_sensitive_atom(path)
         || path
-            .split(|c| c == '/' || c == '.')
+            .split(['/', '.'])
             .filter(|seg| !seg.is_empty())
             .any(is_sensitive_atom)
 }
@@ -4630,7 +4636,7 @@ mod tests {
         assert_eq!(outcome.receipt.retries_used, 1);
 
         // Attempt 2 retry prompt must carry only the closed category with ZERO raw secret/PII.
-        let prompts = seen_prompts.lock().unwrap();
+        let prompts = seen_prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 2);
         let retry_user_str = prompts[1]["messages"]
             .as_array()

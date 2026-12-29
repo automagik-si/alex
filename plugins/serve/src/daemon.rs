@@ -509,6 +509,10 @@ struct SessionState {
     telemetry: TelemetryState,
 }
 
+/// A test holds a turn at a fixed point: it is told when the turn arrives and says when to go on.
+#[cfg(test)]
+type TestBarrier = Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>;
+
 struct Daemon {
     cfg: DaemonConfig,
     token: String,
@@ -554,9 +558,9 @@ struct Daemon {
     shutdown_rx: watch::Receiver<bool>,
     escape_velocity: Arc<EscapeVelocityRuntime>,
     #[cfg(test)]
-    pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    pre_nonstream_finish_barrier: Arc<TestBarrier>,
     #[cfg(test)]
-    pre_stream_header_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    pre_stream_header_barrier: Arc<TestBarrier>,
 }
 
 /// Commit turn messages and clear active-turn ownership ONLY when `persist_messages` is true
@@ -2529,11 +2533,9 @@ pub struct DaemonHandle {
     #[cfg(test)]
     pub supervision: Arc<SupervisionStore>,
     #[cfg(test)]
-    pub pre_nonstream_finish_barrier:
-        Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    pub pre_nonstream_finish_barrier: Arc<TestBarrier>,
     #[cfg(test)]
-    pub pre_stream_header_barrier:
-        Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    pub pre_stream_header_barrier: Arc<TestBarrier>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -3975,8 +3977,8 @@ where
     // Escape Velocity live-tsx module & sandbox iframe endpoints (`/_alex/mod/*`, `/_alex/sandbox/*`):
     // credential-free so `<iframe sandbox="allow-scripts">` (opaque origin) can load compiled ESM & CSS.
     #[cfg(feature = "live-tsx")]
-    if path.starts_with("/_alex/mod/") || path.starts_with("/_alex/sandbox/") {
-        if let Some(resp) = daemon
+    if (path.starts_with("/_alex/mod/") || path.starts_with("/_alex/sandbox/"))
+        && let Some(resp) = daemon
             .escape_velocity
             .tsx_host()
             .handle_request(&req.method, &req.path)
@@ -3986,7 +3988,6 @@ where
             let _ = stream.shutdown().await;
             return;
         }
-    }
 
     // Escape Velocity plugin HTTP ingress (`ALL /_alex/p/<plugin>/*`):
     // enforces manifest route matching and visibility (`owner` | `link` | `public`) before QuickJS.
@@ -9677,9 +9678,7 @@ mod tests {
                     };
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                     let _ = sock.write_all(head.as_bytes()).await;
-                    let chunk1 = format!(
-                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hello \"}},\"finish_reason\":null}}]}}\n\n"
-                    );
+                    let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n".to_string();
                     let _ = sock.write_all(chunk1.as_bytes()).await;
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     let chunk2 = format!(

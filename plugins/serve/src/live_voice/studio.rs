@@ -696,8 +696,7 @@ async fn stream_cue_incremental(
     }
     if profile.stream_tts
         && let Some(payload) = profile.streaming_pcm_payload(text)
-    {
-        if let Ok(mut resp) = profile.tts.post(http).json(&payload).send().await
+        && let Ok(mut resp) = profile.tts.post(http).json(&payload).send().await
             && resp.status().is_success()
         {
             let content_type = resp
@@ -940,7 +939,6 @@ async fn stream_cue_incremental(
                 return false;
             }
         }
-    }
 
     // Fallback / default WAV mode (reached ONLY when zero streaming PCM frames were emitted):
     let Some(pcm) = speak(http, profile, text).await else {
@@ -4371,10 +4369,10 @@ mod gateway_tests {
         let mut ack_stop_seen = false;
         let dl6 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < dl6 && !ack_stop_seen {
-            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
-                if ev["type"] == "voice.mouth.ack" {
-                    ack_stop_seen = true;
-                }
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+                && ev["type"] == "voice.mouth.ack"
+            {
+                ack_stop_seen = true;
             }
         }
         assert!(ack_stop_seen);
@@ -4384,10 +4382,10 @@ mod gateway_tests {
         let mut saw_stopped = false;
         let dl7 = Instant::now() + Duration::from_secs(1);
         while Instant::now() < dl7 && !saw_stopped {
-            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
-                if ev["type"] == "studio.stopped" {
-                    saw_stopped = true;
-                }
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+                && ev["type"] == "studio.stopped"
+            {
+                saw_stopped = true;
             }
         }
         assert!(saw_stopped, "studio.stop must emit studio.stopped");

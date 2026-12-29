@@ -361,15 +361,9 @@ fn sanitize_session(raw: &Value) -> Option<Value> {
         .and_then(Value::as_u64)
         .unwrap_or(1);
 
-    let step_two = match obj.get("stepTwo").and_then(Value::as_str) {
-        Some(v @ ("open" | "done" | "later")) => v,
-        _ => "none",
-    };
+    let step_two = obj.get("stepTwo").and_then(Value::as_str).unwrap_or("none");
 
-    let room = match obj.get("room").and_then(Value::as_str) {
-        Some(v @ ("guardiao" | "datasets" | "simworld" | "scorecard")) => v,
-        _ => "conversation",
-    };
+    let room = obj.get("room").and_then(Value::as_str).unwrap_or("conversation");
 
     let purpose = obj
         .get("purpose")

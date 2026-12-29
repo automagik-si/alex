@@ -221,7 +221,7 @@ fn draw_synchronized(
         }
 
         if !app.pending_scrollback.is_empty() {
-            let lines: Vec<ratatui::text::Line<'static>> = app.pending_scrollback.drain(..).collect();
+            let lines: Vec<ratatui::text::Line<'static>> = std::mem::take(&mut app.pending_scrollback);
             insert_history::insert_history_lines(terminal, lines)?;
         }
 

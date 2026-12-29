@@ -234,6 +234,7 @@ pub fn derive_peer_ip_key(ip: IpAddr) -> String {
 /// - When mTLS is active: SHA-256 hex digest of the verified leaf client certificate DER bytes.
 /// - Otherwise: canonical TCP peer IP/prefix via [`derive_peer_ip_key`] (`127.0.0.0/8` collapsed
 ///   to `peer:127.0.0.0/8`, non-loopback IPv6 masked to `/64`).
+///
 /// HTTP headers (`X-Forwarded-For`, `X-Real-IP`, etc.) are NEVER consulted.
 pub fn derive_client_key(
     peer_addr: SocketAddr,

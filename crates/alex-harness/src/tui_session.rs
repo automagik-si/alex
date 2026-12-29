@@ -136,6 +136,7 @@ pub async fn run_tui_backend(
     let mut submission_seq: u64 = 0;
 
     struct InFlight {
+        #[allow(clippy::type_complexity)]
         handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64, String, String)>)>,
         rollback_messages: Vec<ChatMessage>,
         rollback_tokens: u64,

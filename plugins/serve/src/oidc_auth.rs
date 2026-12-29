@@ -1386,7 +1386,7 @@ fn read_existing_owner_at_fd(auth_fd: RawFd) -> std::result::Result<ExistingOwne
         eprintln!("warning: OIDC owner claim failed fstat on {OIDC_OWNER_FILE_NAME}: {err}");
         return Err(OidcError::Internal);
     }
-    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         eprintln!("warning: OIDC owner claim refusing non-regular {OIDC_OWNER_FILE_NAME}");
         return Err(OidcError::Internal);
     }
@@ -1956,7 +1956,7 @@ fn read_pending_at_fd(
         eprintln!("warning: OIDC pending store failed fstat on {OIDC_PENDING_FILE_NAME}: {err}");
         return Err(OidcError::Internal);
     }
-    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         eprintln!("warning: OIDC pending store refusing non-regular {OIDC_PENDING_FILE_NAME}");
         return Err(OidcError::Internal);
     }
@@ -2789,8 +2789,7 @@ mod tests {
         assert!(err.contains("ALEX_OIDC_ENABLED=1"), "err={err}");
 
         // Claim mode without alex_dir fails in OidcClient::new / new_with_alex_dir.
-        let mut claim_cfg = OidcConfig::default();
-        claim_cfg.owner_claim_enabled = true;
+        let claim_cfg = OidcConfig { owner_claim_enabled: true, ..Default::default() };
         assert!(OidcClient::new(claim_cfg.clone()).is_err());
         assert!(OidcClient::new_with_alex_dir(claim_cfg, None).is_err());
 
@@ -2805,8 +2804,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("alex-claim-probe-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let mut cfg = OidcConfig::default();
-        cfg.owner_claim_enabled = true;
+        let cfg = OidcConfig { owner_claim_enabled: true, ..Default::default() };
         let client = OidcClient::new_with_alex_dir(cfg, Some(dir.clone())).unwrap();
 
         // Missing runtime/auth -> claim_pending = true, and runtime/ MUST NOT be created.

@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn an_utterance_split_by_an_unrelated_reply_stays_one_turn() {
         let mut g = Stamper::new(Source::Guest, "guest-t", Box::new(MonotonicClock::start()));
-        let envs = vec![
+        let envs = [
             speech(&mut g, "b-u1", 0, "remember the code ", false),
             g.stamp(Event::AgentDelta { response_id: "rA".into(), text: "unrelated".into() }, None),
             g.stamp(Event::AgentDone { response_id: "rA".into(), status: ResponseStatus::Completed }, None),

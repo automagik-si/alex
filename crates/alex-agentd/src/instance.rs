@@ -130,8 +130,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Verify the managed launch and read (or, when managed, create or migrate) the instance
 /// state. `Err` means: do not start, and do not touch the journal.
 pub fn check(launch: &Launch, journal_bytes: u64) -> Result<Boot, String> {
-    let mut boot = Boot::default();
-    boot.deployment = verify_deployment(launch)?;
+    let mut boot = Boot { deployment: verify_deployment(launch)?, ..Default::default() };
     let written_by = boot.deployment.as_ref().map(|d| d.artifact_id.clone()).unwrap_or_else(|| "unmanaged".into());
 
     let state = match std::fs::read(&launch.state) {

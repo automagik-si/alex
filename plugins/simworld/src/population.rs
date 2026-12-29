@@ -497,10 +497,9 @@ pub fn generate_population_to_dir(
     let mut sealed_holdout_ids = BTreeMap::new();
     let mut jsonl_buf = String::new();
 
-    for idx in 0..size {
+    for (idx, &split) in split_by_idx.iter().enumerate() {
         let mut rng = seeded_citizen_rng(seed, idx as u64);
         let citizen_id = format!("cit-{:05}", idx + 1);
-        let split = split_by_idx[idx];
         *split_counts.entry(split.as_str().into()).or_default() += 1;
 
         let first = first_names[rng.next_usize(first_names.len())];

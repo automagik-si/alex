@@ -274,8 +274,7 @@ async fn static_mcp_dispatcher_preserves_block0_on_hot_reload_and_rejects_tamper
     let p1 = parse_tool_source("tools/lookup_postal_code.js", &tool1_src).unwrap();
     fs::write(tools_dir.join("lookup_postal_code.js"), &tool1_src).unwrap();
 
-    let mut lock = AlexLockfile::default();
-    lock.generation = 1;
+    let mut lock = AlexLockfile { generation: 1, ..Default::default() };
     lock.tools.insert(
         p1.meta.name.clone(),
         LockedToolEntry {
@@ -457,8 +456,7 @@ export default async function run(args, ctx) {
     );
 
     // 3. JSON unicode-escaped (`\u0066ixture...`) reflected secret MUST be scrubbed in `response.json`!
-    let mut resolver = SecretResolver::default();
-    resolver.allow_env_fallback = false;
+    let mut resolver = SecretResolver { allow_env_fallback: false, ..Default::default() };
     resolver.overrides.insert("API_KEY".into(), "fixture-secret-7777".into());
     let esc_src = r#"
 export const meta = {

@@ -1079,7 +1079,7 @@ fn cmd_reproject(args: &[String]) -> Result<(), OntologyError> {
             } else {
                 None
             };
-            let spines = load_episodes_guarded(&[entry.clone()], &[], &ingest_opts)?;
+            let spines = load_episodes_guarded(std::slice::from_ref(&entry), &[], &ingest_opts)?;
             let dir_name = entry
                 .file_name()
                 .and_then(|s| s.to_str())

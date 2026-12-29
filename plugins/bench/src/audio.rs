@@ -298,6 +298,7 @@ pub fn score(fx: &Fixture, _task: &TaskDef, recs: &[Rec]) -> CaseResult {
         .filter_map(|r| Some((r["response_id"].as_str()?.to_string(), r)))
         .collect();
     // Every stream with PCM in this case: (key, what the runner holds for it, ended).
+    #[allow(clippy::type_complexity)]
     let mut streams: Vec<(String, Vec<(u64, Vec<u8>)>, bool)> = Vec::new();
     let mut accounted = HashSet::new();
     for c in &conns {

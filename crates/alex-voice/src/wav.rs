@@ -53,10 +53,10 @@ pub fn parse(b: &[u8]) -> Result<WavData, String> {
             let data = &b[body..end];
             let ch = channels.max(1) as usize;
             let frames: Vec<f32> = match (tag, bits) {
-                (1, 16) => data.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect(),
-                (1, 24) => data.chunks_exact(3).map(|s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0).collect(),
-                (1, 32) => data.chunks_exact(4).map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0).collect(),
-                (3, 32) => data.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect(),
+                (1, 16) => data.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect(),
+                (1, 24) => data.as_chunks::<3>().0.iter().map(|s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0).collect(),
+                (1, 32) => data.as_chunks::<4>().0.iter().map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0).collect(),
+                (3, 32) => data.as_chunks::<4>().0.iter().map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect(),
                 _ => return Err(format!("unsupported WAV format tag {tag} with {bits} bits")),
             };
             let mono = frames.chunks_exact(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();

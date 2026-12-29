@@ -37,7 +37,8 @@ Pull request rules are in `CONTRIBUTING.md`; read them before opening or updatin
 While working, test the crate you changed: `cargo test -p <crate>`. Before opening a pull request, run the commands in
 `CONTRIBUTING.md`. Some checks are easy to miss:
 
-- CI does not run clippy, so a clippy failure shows up only if you run it.
+- CI runs clippy with `-D warnings`, but only on Linux. Read every change `cargo clippy --fix` makes: it cannot see code for
+  other systems, and has removed a macOS-only check and casts that macOS needs.
 - CI does not build or test `apps/web`. After changing it, run `bun install --frozen-lockfile` in
   `apps/web`, then `scripts/local-gate.sh --skip-rust` from the root. The gate does not install packages.
 - CI runs only on Linux, but releases also ship a macOS build. Guard platform-specific code, and test macOS-only changes on

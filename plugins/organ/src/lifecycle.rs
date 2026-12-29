@@ -61,6 +61,7 @@ pub struct CoeffectSnapshot {
 }
 
 impl CoeffectSnapshot {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_iter<I, S>(caps: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -389,6 +390,7 @@ pub trait OrganLifecycle {
     /// Transactionally attach a verified organ. On failure, returns [`AttachError`] preserving
     /// `pending_cleanup: Some(AttachedOrgan)` in [`OrganState::TeardownPending`] whenever any LIFO
     /// rollback inverse failed.
+    #[allow(clippy::result_large_err)]
     fn attach(
         &self,
         verified: VerifiedOrgan,

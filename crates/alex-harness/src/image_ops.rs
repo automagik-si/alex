@@ -76,8 +76,8 @@ pub fn crop_and_zoom_png(
     let (crop_x, crop_w) = align_span_to_stride(px1, req_w, src_w, stride_in_src, MAX_ZOOM_DIM_PX / scale);
     let (crop_y, crop_h) = align_span_to_stride(py1, req_h, src_h, stride_in_src, MAX_ZOOM_DIM_PX / scale);
 
-    let out_w = (crop_w * scale).min(MAX_ZOOM_DIM_PX).max(1);
-    let out_h = (crop_h * scale).min(MAX_ZOOM_DIM_PX).max(1);
+    let out_w = (crop_w * scale).clamp(1, MAX_ZOOM_DIM_PX);
+    let out_h = (crop_h * scale).clamp(1, MAX_ZOOM_DIM_PX);
 
     let mut out_rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
     for oy in 0..out_h {
@@ -125,7 +125,7 @@ fn align_span_to_stride(start: u32, len: u32, limit: u32, stride: u32, max_len: 
 
 fn rgba8_to_rgb8_over_white(rgba: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
         if a == 255 {
             rgb.extend_from_slice(&[px[0], px[1], px[2]]);
@@ -280,7 +280,7 @@ fn to_rgba8(bytes: &[u8], color_type: png::ColorType, w: u32, h: u32) -> Result<
                 bail!("truncated RGB PNG buffer");
             }
             let mut out = Vec::with_capacity(pixels * 4);
-            for chunk in bytes[..pixels * 3].chunks_exact(3) {
+            for chunk in bytes[..pixels * 3].as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             Ok(out)
@@ -290,7 +290,7 @@ fn to_rgba8(bytes: &[u8], color_type: png::ColorType, w: u32, h: u32) -> Result<
                 bail!("truncated GrayscaleAlpha PNG buffer");
             }
             let mut out = Vec::with_capacity(pixels * 4);
-            for chunk in bytes[..pixels * 2].chunks_exact(2) {
+            for chunk in bytes[..pixels * 2].as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             Ok(out)
@@ -369,7 +369,7 @@ mod tests {
             let mut enc = png::Encoder::new(&mut gray_png, 4, 4);
             enc.set_color(png::ColorType::Grayscale);
             enc.set_depth(png::BitDepth::Eight);
-            enc.write_header().unwrap().write_image_data(&vec![128u8; 16]).unwrap();
+            enc.write_header().unwrap().write_image_data(&[128u8; 16]).unwrap();
         }
         assert_eq!(gray_png[25], 0);
         let norm = normalize_png_to_rgb8(&gray_png).expect("grayscale PNG must normalize to RGB8");

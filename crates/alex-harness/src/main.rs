@@ -297,8 +297,7 @@ fn render_help(topics: &[&str]) -> String {
                ALEX_POLICY_LOCKED=1        block untrusted <cwd>/.alex/SYSTEM.md & AGENTS.md\n  \
                ALEX_PLUGINS_LOCKED=1       disable runtime plugin downloads / MCP pairing"
         ),
-        ["tui"] => format!(
-            "alex tui — Interactive inline Ratatui terminal shell (default on TTY)\n\n\
+        ["tui"] => "alex tui — Interactive inline Ratatui terminal shell (default on TTY)\n\n\
              USAGE:\n  \
                alex [tui] [OPTIONS]\n\n\
              FEATURES:\n  \
@@ -314,8 +313,7 @@ fn render_help(topics: &[&str]) -> String {
                --thinking, --effort <L>    off | low | medium | high (default) | xhigh\n  \
                --cwd <DIR>                 workspace directory\n  \
                --system <TEXT> | --system-file <PATH>\n  \
-               See `alex help run limits` for turn/token/worker flags."
-        ),
+               See `alex help run limits` for turn/token/worker flags.".to_string(),
         ["auth"] | ["login"] | ["whoami"] | ["logout"] => "\
             alex auth — Automagik ID authentication & credential storage\n\n\
             COMMANDS:\n  \
@@ -970,7 +968,7 @@ fn run_whoami(raw: &[String]) -> Result<()> {
 }
 
 fn run_logout(raw: &[String]) -> Result<()> {
-    for arg in raw {
+    if let Some(arg) = raw.first() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{}", render_help(&["auth"]));
@@ -1102,7 +1100,7 @@ async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
     match raw.first().map(String::as_str) {
         Some("-h") | Some("--help") | Some("help") => {
             println!("{}", render_help(&["plugins"]));
-            return Ok(());
+            Ok(())
         }
         None | Some("list") | Some("--json") => {
             let as_json = raw.iter().any(|a| a == "--json");
@@ -1125,7 +1123,7 @@ async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
                 }
                 println!("\nTip: just run `alex <plugin>` or ask Alex in TUI to unlock & pair tools automatically.");
             }
-            return Ok(());
+            Ok(())
         }
         Some("unlock") | Some("install") | Some("add") => {
             let name = raw
@@ -1145,7 +1143,7 @@ async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
                     );
                 }
             }
-            return Ok(());
+            Ok(())
         }
         Some("remove") | Some("rm") | Some("uninstall") => {
             let name = raw
@@ -1158,7 +1156,7 @@ async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
             } else {
                 println!("Plugin `{name}` is not installed in {}.", path.display());
             }
-            return Ok(());
+            Ok(())
         }
         Some(other) => bail!("unknown `alex plugins` subcommand `{other}` (run `alex help plugins`)"),
     }

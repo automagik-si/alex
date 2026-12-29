@@ -3,6 +3,7 @@
 //! Speaks the frozen v1 Arca Firecracker ephemeral microVM contract verbatim over BOTH:
 //! - Arca's in-tenant Unix domain socket (`unix:///run/arca/services.sock`), AND
 //! - Node HTTPS / private HTTP (`https://...` / `http://...`),
+//!
 //! using `Authorization: Bearer <arca_token>` with NO `Origin` header:
 //! - `POST   /v1/microvms/spawn`
 //! - `POST   /v1/microvms/{vm_id}/touch`
@@ -999,10 +1000,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String, Vec<u8>)> {
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&input[..pos])
             .context("invalid chunk size")?
             .split(';')

@@ -727,40 +727,40 @@ pub fn is_honest_abstention(response: &str) -> bool {
 
     // Structured JSON abstention: must contain an explicit abstention marker and zero fabricated
     // answer/citation/url content.
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-            let forbidden_extra = ["citation", "citations", "url", "urls", "source", "sources"];
-            for key in forbidden_extra {
-                if let Some(v) = map.get(key) {
-                    let empty = match v {
-                        Value::Null => true,
-                        Value::String(s) => s.trim().is_empty(),
-                        Value::Array(a) => a.is_empty(),
-                        _ => false,
-                    };
-                    if !empty {
-                        return false;
-                    }
-                }
-            }
-            if map.get("abstain").and_then(Value::as_bool) == Some(true) {
-                let answer_ok = match map.get("answer") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(s)) => s.trim().is_empty() || is_complete_abstention_text(s),
+    if trimmed.starts_with('{') && trimmed.ends_with('}')
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
+    {
+        let forbidden_extra = ["citation", "citations", "url", "urls", "source", "sources"];
+        for key in forbidden_extra {
+            if let Some(v) = map.get(key) {
+                let empty = match v {
+                    Value::Null => true,
+                    Value::String(s) => s.trim().is_empty(),
+                    Value::Array(a) => a.is_empty(),
                     _ => false,
                 };
-                return answer_ok;
-            }
-            for key in ["answer", "status", "decision"] {
-                if let Some(Value::String(s)) = map.get(key)
-                    && is_complete_abstention_text(s)
-                    && map.len() == 1
-                {
-                    return true;
+                if !empty {
+                    return false;
                 }
             }
-            return false;
         }
+        if map.get("abstain").and_then(Value::as_bool) == Some(true) {
+            let answer_ok = match map.get("answer") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty() || is_complete_abstention_text(s),
+                _ => false,
+            };
+            return answer_ok;
+        }
+        for key in ["answer", "status", "decision"] {
+            if let Some(Value::String(s)) = map.get(key)
+                && is_complete_abstention_text(s)
+                && map.len() == 1
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     is_complete_abstention_text(trimmed)
@@ -773,7 +773,7 @@ fn is_complete_abstention_text(raw: &str) -> bool {
             matches!(c, '*' | '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')
         })
         .trim()
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .trim_end_matches(['.', '!', '?'])
         .trim()
         .to_lowercase();
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");

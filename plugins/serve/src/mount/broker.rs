@@ -571,6 +571,7 @@ impl HostEgressBroker {
     }
 
     /// Execute a verified outbound request strictly with `redirects = off` and blind secret injection.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_verified(
         &self,
         caller_tool: &str,

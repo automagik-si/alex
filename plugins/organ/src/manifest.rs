@@ -1405,6 +1405,7 @@ impl AnchoredDir {
     /// (`fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW | O_NONBLOCK)`),
     /// eliminating any pathname re-resolution TOCTOU across the entire tree.
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     fn walk_anchored_dir_fd(
         &self,
         dir_fd: std::os::fd::OwnedFd,
@@ -1927,7 +1928,7 @@ fn hex_decode_vec(hex: &str) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);

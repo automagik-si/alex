@@ -105,6 +105,7 @@ pub fn is_mutating_or_side_effect_tool(name: &str) -> bool {
 /// - `XHigh` (`"xhigh"`) -> `High` (`"high"`)
 /// - `High` (`"high"`) / `Medium` (`"high"` on Qwen4) -> `Low` (`"low"`)
 /// - `Low` (`"low"`) / `Off` -> `Off`
+///
 /// Guarantees the serialized `reasoning_effort` actually decreases on attempt 1 so workers never
 /// burn a second full output budget at the exact effective effort that just exhausted `max_tokens`.
 pub fn step_down_one_tier(current: ThinkingLevel) -> ThinkingLevel {

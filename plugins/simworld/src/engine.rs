@@ -345,7 +345,7 @@ impl SimWorldEngine {
         let session_id = format!("sw-{}", self.next_session_seq);
         self.next_session_seq += 1;
 
-        let host_session_id = resolve_host_session_id(&scenario, &config, &session_id);
+        let host_session_id = resolve_host_session_id(&scenario, config, &session_id);
         let host_seed = resolve_host_seed(&scenario);
 
         let mut obs_meta = BTreeMap::from([
@@ -1722,8 +1722,10 @@ mod tests {
 
     #[tokio::test]
     async fn tool_arg_defaults_satisfy_required_arg_keys_opt_in_is_fail_closed() {
-        let mut config = SimWorldConfig::default();
-        config.tool_arg_defaults_satisfy_required_arg_keys = true;
+        let mut config = SimWorldConfig {
+            tool_arg_defaults_satisfy_required_arg_keys: true,
+            ..Default::default()
+        };
         config.tool_arg_defaults.insert(
             "quote.lookup".into(),
             BTreeMap::from([
@@ -2345,8 +2347,7 @@ mod tests {
                 raw_sha256: "sha256:test".into(),
             },
         );
-        let mut cfg = SimWorldConfig::default();
-        cfg.simulated_apis = SimulatedApiConfig {
+        let simulated_apis = SimulatedApiConfig {
             enabled: true,
             mode: SimulatedApiMode::Fallback,
             bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
@@ -2362,6 +2363,7 @@ mod tests {
             },
             ..Default::default()
         };
+        let cfg = SimWorldConfig { simulated_apis, ..Default::default() };
 
         let mut engine = SimWorldEngine::new(ResolvedSimWorld {
             project_root: dir.clone(),

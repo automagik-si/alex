@@ -283,10 +283,9 @@ fn url_origin(base_url: &str) -> Option<(String, String, u16)> {
     let trimmed = base_url.trim();
     let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r, 443u16)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r, 80u16)
     } else {
-        return None;
+        let r = trimmed.strip_prefix("http://")?;
+        ("http", r, 80u16)
     };
     let authority = rest.split('/').next()?;
     if authority.is_empty() || authority.contains('@') {
@@ -365,11 +364,10 @@ fn canonical_alex_tier(model: &str) -> Option<&str> {
 /// Enforce that restricted orchestrator tiers (`alex-free`, `alex-eco`) cannot escalate to
 /// higher/paid `alex*` tiers (including `alex`, `alex-fast`, `alex-swarm`, `alex-swift`, etc.).
 fn exceeds_tier_ceiling(orch_model: &str, target_model: &str) -> bool {
-    match (canonical_alex_tier(orch_model), canonical_alex_tier(target_model)) {
-        (Some("alex-free"), Some("alex-eco" | "alex-paid")) => true,
-        (Some("alex-eco"), Some("alex-paid")) => true,
-        _ => false,
-    }
+    matches!(
+        (canonical_alex_tier(orch_model), canonical_alex_tier(target_model)),
+        (Some("alex-free"), Some("alex-eco" | "alex-paid")) | (Some("alex-eco"), Some("alex-paid"))
+    )
 }
 
 fn validate_budget_bounds(
@@ -398,6 +396,7 @@ fn validate_budget_bounds(
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 fn resolve_route_fields(
     role_name: &str,
     assignment: Option<&RoleAssignment>,

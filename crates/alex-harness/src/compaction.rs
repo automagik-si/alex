@@ -297,6 +297,7 @@ fn normalize_read_path(raw: &str) -> PathBuf {
 /// Parse a `tool_read` text header line: `File: <raw_path> (lines <start>-<end> of <total>)`.
 /// Returns `(raw_path, optional_1based_range, is_full_file)`.
 /// Returns `None` for non-text outputs (PNG JSON, errors, or already-deduplicated stubs).
+#[allow(clippy::type_complexity)]
 fn parse_read_header(content: &str) -> Option<(&str, Option<(usize, usize)>, bool)> {
     let first_line = content.lines().next()?;
     let rest = first_line.strip_prefix("File: ")?;
@@ -592,15 +593,13 @@ pub fn safe_tail_start_by_tokens(
     let min_tail_msgs = if force_fold { 2 } else { 4 };
 
     let mut acc_tokens = 0u64;
-    let mut kept_msgs = 0usize;
     let mut start = messages.len();
-    for i in (min_start + 1..messages.len()).rev() {
+    for (kept_msgs, i) in (min_start + 1..messages.len()).rev().enumerate() {
         let msg_tokens = estimate_messages_tokens(std::slice::from_ref(&messages[i]), &[]);
         if kept_msgs >= min_tail_msgs && acc_tokens.saturating_add(msg_tokens) > effective_budget {
             break;
         }
         acc_tokens = acc_tokens.saturating_add(msg_tokens);
-        kept_msgs += 1;
         start = i;
     }
 

@@ -178,6 +178,7 @@ impl LiveView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_reasoning_delta(
         &self,
         agent: &str,

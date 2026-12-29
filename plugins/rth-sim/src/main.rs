@@ -762,10 +762,8 @@ fn run_i3_seed_check(seeds: &[u64]) -> (bool, u64) {
                         all_ok = false;
                     }
                 }
-                TransitionEffect::RejectedStaleEpoch { .. } => {
-                    if ticket != prev_ticket {
-                        all_ok = false;
-                    }
+                TransitionEffect::RejectedStaleEpoch { .. } if ticket != prev_ticket => {
+                    all_ok = false;
                 }
                 _ => {}
             }

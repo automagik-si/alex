@@ -564,10 +564,9 @@ pub fn spawn_worker_supervisor(
                                         if let Err(err) = reg_c
                                             .tick_worker_for_generation(&mid, expected_gen, &wid)
                                             .await
+                                            && format!("{err:#}").contains("STALE_GENERATION")
                                         {
-                                            if format!("{err:#}").contains("STALE_GENERATION") {
-                                                break;
-                                            }
+                                            break;
                                         }
                                     }
                                 }

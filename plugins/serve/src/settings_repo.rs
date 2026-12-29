@@ -480,12 +480,12 @@ fn validate_range_spec(min: f64, max: f64, step: Option<f64>) -> Result<(), Sett
             "range requires finite min < max".into(),
         ));
     }
-    if let Some(s) = step {
-        if !s.is_finite() || s <= 0.0 {
-            return Err(SettingsError::InvalidInput(
-                "range step must be finite and > 0".into(),
-            ));
-        }
+    if let Some(s) = step
+        && (!s.is_finite() || s <= 0.0)
+    {
+        return Err(SettingsError::InvalidInput(
+            "range step must be finite and > 0".into(),
+        ));
     }
     Ok(())
 }
@@ -539,17 +539,17 @@ pub fn validate_definition(def: &SettingDefinition) -> Result<(), SettingsError>
             if let Some(hex) = contrast_against_hex {
                 parse_hex_rgb(hex).map_err(|e| SettingsError::InvalidInput(format!("contrast_against_hex: {e}")))?;
             }
-            if let Some(r) = min_ratio {
-                if !r.is_finite() || *r < 1.0 || *r > 21.0 {
-                    return Err(SettingsError::InvalidInput("min_ratio must be in 1.0..=21.0".into()));
-                }
+            if let Some(r) = min_ratio
+                && (!r.is_finite() || *r < 1.0 || *r > 21.0)
+            {
+                return Err(SettingsError::InvalidInput("min_ratio must be in 1.0..=21.0".into()));
             }
         }
         SettingControl::Text { max_len, placeholder } => {
-            if let Some(n) = max_len {
-                if *n == 0 || *n > 1024 {
-                    return Err(SettingsError::InvalidInput("text max_len must be 1..=1024".into()));
-                }
+            if let Some(n) = max_len
+                && (*n == 0 || *n > 1024)
+            {
+                return Err(SettingsError::InvalidInput("text max_len must be 1..=1024".into()));
             }
             if let Some(p) = placeholder {
                 check_no_forbidden_patterns("text.placeholder", p)?;
@@ -617,10 +617,10 @@ pub fn validate_definition(def: &SettingDefinition) -> Result<(), SettingsError>
                         if let Some(other) = contrast_against {
                             validate_key_ident("contrast_against", other)?;
                         }
-                        if let Some(r) = min_ratio {
-                            if !r.is_finite() || *r < 1.0 || *r > 21.0 {
-                                return Err(SettingsError::InvalidInput("min_ratio must be in 1.0..=21.0".into()));
-                            }
+                        if let Some(r) = min_ratio
+                            && (!r.is_finite() || *r < 1.0 || *r > 21.0)
+                        {
+                            return Err(SettingsError::InvalidInput("min_ratio must be in 1.0..=21.0".into()));
                         }
                         if let Some(h) = hint {
                             check_no_forbidden_patterns("field.hint", h)?;
@@ -634,10 +634,10 @@ pub fn validate_definition(def: &SettingDefinition) -> Result<(), SettingsError>
                         ..
                     } => {
                         check_no_forbidden_patterns("field.label", label)?;
-                        if let Some(n) = max_len {
-                            if *n == 0 || *n > 1024 {
-                                return Err(SettingsError::InvalidInput("text max_len must be 1..=1024".into()));
-                            }
+                        if let Some(n) = max_len
+                            && (*n == 0 || *n > 1024)
+                        {
+                            return Err(SettingsError::InvalidInput("text max_len must be 1..=1024".into()));
                         }
                         if let Some(p) = placeholder {
                             check_no_forbidden_patterns("field.placeholder", p)?;
@@ -881,17 +881,17 @@ fn validate_compound_field(
             };
             let rgb = parse_hex_rgb(hex)
                 .map_err(|e| SettingsError::InvalidInput(format!("{setting_id}.{key} invalid color: {e}")))?;
-            if let Some(bg_key) = contrast_against {
-                if let Some(bg_hex) = obj.get(bg_key).and_then(Value::as_str) {
-                    let bg_rgb = parse_hex_rgb(bg_hex)
-                        .map_err(|e| SettingsError::InvalidInput(format!("{setting_id}.{bg_key} invalid color: {e}")))?;
-                    let ratio = contrast_ratio(rgb, bg_rgb);
-                    let required = min_ratio.unwrap_or(WCAG_AA_TEXT_RATIO);
-                    if ratio < required {
-                        return Err(SettingsError::InvalidInput(format!(
-                            "{setting_id}.{key} vs {bg_key} fails WCAG 2.2 AA contrast ({ratio:.2}:1 < {required:.1}:1)"
-                        )));
-                    }
+            if let Some(bg_key) = contrast_against
+                && let Some(bg_hex) = obj.get(bg_key).and_then(Value::as_str)
+            {
+                let bg_rgb = parse_hex_rgb(bg_hex)
+                    .map_err(|e| SettingsError::InvalidInput(format!("{setting_id}.{bg_key} invalid color: {e}")))?;
+                let ratio = contrast_ratio(rgb, bg_rgb);
+                let required = min_ratio.unwrap_or(WCAG_AA_TEXT_RATIO);
+                if ratio < required {
+                    return Err(SettingsError::InvalidInput(format!(
+                        "{setting_id}.{key} vs {bg_key} fails WCAG 2.2 AA contrast ({ratio:.2}:1 < {required:.1}:1)"
+                    )));
                 }
             }
         }
@@ -1623,10 +1623,10 @@ impl SettingsRepo {
                     continue;
                 }
                 let bytes = read_confined_file_in_dir(&dir_fd, Path::new(name_str), MAX_SETTING_BYTES)?;
-                if let Ok(def) = serde_json::from_slice::<SettingDefinition>(&bytes) {
-                    if def.id == stem && validate_definition(&def).is_ok() {
-                        out.insert(stem.to_string(), def);
-                    }
+                if let Ok(def) = serde_json::from_slice::<SettingDefinition>(&bytes)
+                    && def.id == stem && validate_definition(&def).is_ok()
+                {
+                    out.insert(stem.to_string(), def);
                 }
             }
         }

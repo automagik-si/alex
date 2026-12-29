@@ -3066,7 +3066,7 @@ fn mask_raw_secrets_inline(input: &str) -> (String, usize) {
     if hits.is_empty() {
         return (input.to_string(), 0);
     }
-    hits.sort_by(|a, b| b.start.cmp(&a.start));
+    hits.sort_by_key(|h| std::cmp::Reverse(h.start));
     let mut out = input.to_string();
     let mut count = 0usize;
     for h in hits {

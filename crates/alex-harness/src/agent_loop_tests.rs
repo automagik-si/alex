@@ -324,7 +324,7 @@ async fn recovers_from_hard_http_400_context_overflow_via_compaction_and_dynamic
         let (mut s, _) = listener.accept().await.unwrap();
         let req2 = read_body(&mut s).await;
         let mt2 = req2["max_tokens"].as_u64().unwrap();
-        assert!(mt2 < 49_152 && mt2 >= 30_000, "expected dynamically clamped max_tokens < 49152, got {mt2}");
+        assert!((30_000..49_152).contains(&mt2), "expected dynamically clamped max_tokens < 49152, got {mt2}");
         // Simulate a second tool call that pushes history further.
         send_sse(
             &mut s,
