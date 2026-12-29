@@ -351,16 +351,19 @@ fn render_help(topics: &[&str]) -> String {
               alex plugins unlock <NAME>     download & verify an official plugin (Ed25519 + SHA-256)\n  \
               alex plugins remove <NAME>     remove an installed plugin binary\n  \
               alex mcp <pair|search|call|list|unpair>  zero-config Ask-to-Pair MCP v2 plugin\n\n\
-            BUILT-IN TRANSITIONAL COMMANDS:\n  \
-              Host/IDE server:     alex daemon | alex app-server   (see `alex help serve`)\n  \
-              External CLI proxy:  alex codex  | alex claude       (see `alex help bridges`)\n\n\
+            COMMANDS THAT USE A PLUGIN:\n  \
+              serve:    alex daemon | alex app-server   (see `alex help serve`)\n  \
+              bridges:  alex codex  | alex claude       (see `alex help bridges`)\n\n\
             OFFICIAL MONOREPO PLUGINS (plugins/):\n  \
               mcp       zero-config Ask-to-Pair external tools via rmcp 3.x (partial disclosure)\n  \
               sandbox   0ms OS guardrails + Arca-compatible portable microVM Living Boxes\n  \
               serve     daemon / app-server / Coworker & Fractal CX hosting\n  \
               bridges   Codex & Claude Code proxies\n  \
               voice     live mic/speaker audio, AEC, Realtime + async `task` delegation\n  \
-              bench     unified Alex-Bench scientific runner"
+              bench     unified Alex-Bench scientific runner\n  \
+              workflow  repeatable multi-step workflows\n  \
+              dataguard keeps personal data and secrets out of prompts\n  \
+              simworld  practice worlds with simulated people"
             .to_string(),
         ["serve"] | ["daemon"] | ["app-server"] => "\
             alex serve — Persistent host / IDE server modes\n\n\
