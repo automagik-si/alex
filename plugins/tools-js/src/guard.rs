@@ -825,6 +825,83 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn lock_from_before_direct_loading_still_loads_and_keeps_its_attestation_digest() {
+        use crate::contract::AlexLockfile;
+
+        let dir = temp_test_dir("old-lock");
+        let source = "export const meta = { name: \"old_tool\", description: \"Old\", httpWrite: true };\n\
+            export default async function run() { return {}; }";
+        write_tool(&dir, "old_tool", source);
+        let sha = crate::contract::parse_tool_source("tools/old_tool.js", source).unwrap().sha256_prefixed;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let lock_path = dir.join(".alex/alex.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let write_lock = |attestation: &str| {
+            let body = format!(
+                "prompt_abi = 1\ngeneration = 7\n\n[tools.old_tool]\npath = \"tools/old_tool.js\"\n\
+                 sha256 = \"{sha}\"\nhttp_write = true\nattestation_digest = \"{attestation}\"\n"
+            );
+            fs::write(&lock_path, body).unwrap();
+        };
+
+        // No record exists under `.alex/attestations`: the runtime compares the source hash only.
+        write_lock(&digest);
+        assert!(ToolRegistry::load(&dir, true).unwrap().get("old_tool").is_some());
+        let lock = AlexLockfile::load(&lock_path).unwrap();
+        lock.save_atomic(&lock_path).unwrap();
+        let saved = AlexLockfile::load(&lock_path).unwrap();
+        assert_eq!(saved.tools["old_tool"].attestation_digest.as_deref(), Some(digest.as_str()));
+
+        write_lock("not-a-digest");
+        let err = ToolRegistry::load(&dir, true).err().unwrap();
+        assert!(err.to_string().contains("invalid attestation_digest"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn locked_mode_refuses_tools_that_are_not_pinned() {
+        use crate::contract::{AlexLockfile, LockedToolEntry};
+
+        let source = |name: &str| {
+            format!(
+                "export const meta = {{ name: \"{name}\", description: \"Test\" }};\n\
+                 export default async function run() {{ return {{}}; }}"
+            )
+        };
+        let dir = temp_test_dir("unpinned");
+        write_tool(&dir, "pinned", &source("pinned"));
+        let err = ToolRegistry::load(&dir, true).err().unwrap();
+        assert!(err.to_string().contains("locked mode requires"), "{err}");
+
+        let open = ToolRegistry::load(&dir, false).unwrap();
+        let mut lock = AlexLockfile::default();
+        lock.tools.insert(
+            "pinned".into(),
+            LockedToolEntry {
+                path: "tools/pinned.js".into(),
+                sha256: open.get("pinned").unwrap().sha256_prefixed.clone(),
+                http_write: false,
+                allow_pii_unscrub: false,
+                egress_hosts: vec![],
+                secrets: vec![],
+                attestation_digest: None,
+            },
+        );
+        lock.save_atomic(&dir.join(".alex/alex.lock")).unwrap();
+        let mut locked = ToolRegistry::load(&dir, true).unwrap();
+
+        write_tool(&dir, "stray", &source("stray"));
+        for err in [locked.reload().err().unwrap(), ToolRegistry::load(&dir, true).err().unwrap()] {
+            assert!(err.to_string().contains("tool `stray` is not pinned"), "{err}");
+        }
+        // The refused reload leaves the running catalog as it was.
+        assert!(locked.get("pinned").is_some() && locked.get("stray").is_none());
+        // Without `--locked` a tool that has no entry loads.
+        assert_eq!(ToolRegistry::load(&dir, false).unwrap().list().len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn temp_test_dir(label: &str) -> PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);

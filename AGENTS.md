@@ -38,8 +38,8 @@ While working, test the crate you changed: `cargo test -p <crate>`. Before openi
 `CONTRIBUTING.md`. Some checks are easy to miss:
 
 - CI does not run clippy, so a clippy failure shows up only if you run it.
-- CI does not build or test `apps/web`. After changing it, run `bun install --frozen-lockfile` in
-  `apps/web`, then `scripts/local-gate.sh --skip-rust` from the root. The gate does not install packages.
+- After changing `apps/web`, run `bun install --frozen-lockfile` there, then `scripts/local-gate.sh --skip-rust` from the
+  root. The gate does not install packages. CI runs the same.
 - CI runs only on Linux, but releases also ship a macOS build. Guard platform-specific code, and test macOS-only changes on
   a Mac.
 - The default test run skips the feature-gated tests in `plugins/serve`. Run them with
