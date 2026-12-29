@@ -1,6 +1,6 @@
 # RFC 0008: Alex Proprioception — Flight Recorder, Autonomous Self-Diagnose Workflow, and Diagnostic UI Cards
 
-- **Status:** Draft v2 (Hardened via `gpt-6.3-astra` Adversarial Review — Ready for Owner Sign-Off)
+- **Status:** Implemented (8A `#137`, 8B `#140`, 8C `#142`, merged 14–15 Dec 2026). Still open: voice turns on the Studio path are not recorded (`#187`).
 - **Authors:** Alex Lead (pressure-tested by OpenAI `gpt-6.3-astra`)
 - **Applies to:** `automagik-si/alex` (`plugins/serve`, `apps/web`)
 - **Depends on:** RFC 0001 (Core & Plugins — `0 B` Core bloat), RFC 0002 (Dynamic Workflows as Tasks), RFC 0007 (Identity Repo, `/_alex/jobs`, `hc` Coding Agents & `TerminalPane`)

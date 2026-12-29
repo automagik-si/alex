@@ -1888,7 +1888,8 @@ fn redact_bearer_tokens(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if i + 7 <= bytes.len() && input[i..i + 7].eq_ignore_ascii_case("bearer ") {
+        // Compare bytes: `i + 7` can fall inside a non-ASCII letter, where slicing `input` panics.
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
             let boundary_ok = i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if boundary_ok {
@@ -2379,6 +2380,47 @@ mod tests {
                 "split `{denied}` MUST be denied"
             );
         }
+    }
+
+    /// Issue #195: `log` and `show` dropped the connection when the text held a non-ASCII letter.
+    #[test]
+    fn repo_log_and_show_survive_non_ascii_text() {
+        let dir = temp_test_dir("non-ascii");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        let body = "Olá — atenção.\nAuthorization: Bearer abcdef0123456789\nção Bearer é só uma palavra\n";
+        fs::write(dir.join("SOUL.md"), body).unwrap();
+        git(&["add", "SOUL.md"]);
+        git(&["commit", "-q", "-m", "Atualização da identidade 🙂"]);
+
+        let log = repo_log(&dir, None, None, 5).unwrap();
+        assert_eq!(log["commits"][0]["subject"], json!("Atualização da identidade 🙂"));
+
+        for path in [Some("SOUL.md"), None] {
+            let show = repo_show(&dir, "HEAD", path).unwrap();
+            let content = show["content"].as_str().unwrap();
+            assert!(content.contains("Olá — atenção."), "{content}");
+            assert!(content.contains("Authorization: Bearer [REDACTED]"), "{content}");
+            assert!(!content.contains("abcdef0123456789"), "{content}");
+        }
+
+        // The same redaction serves `diff` and trace payloads.
+        fs::write(dir.join("SOUL.md"), body.replace("Olá", "Até já")).unwrap();
+        let diff = repo_diff(&dir, None, None).unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("+Até já — atenção."), "{diff}");
+        let trace = json!({"text": "ação — Bearer abcdef0123456789"});
+        assert_eq!(redact_trace_value(&trace)["text"], json!("ação — Bearer [REDACTED]"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

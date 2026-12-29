@@ -1,6 +1,6 @@
 # RFC 0009: Human Supervision, Fractal Atendimento Cockpit & Inline Workflow Activity Pills
 
-- **Status:** Frozen for Implementation (Slice 3 — queued behind RFC 0008 PRs `#140`/`#142` and Voice v3 `#141`)
+- **Status:** Partly implemented: 9A (`#144`) and 9B (`#145`) merged 15 Dec 2026. Of 9C, a basic Practice start and "Ask Alex about this" exist; the live channel bridge, the SimWorld wiring and the outcome banner are open (`#188`).
 - **Repository:** `automagik-si/alex` (100% generic, tenant-free, `0 B` diff in `crates/alex-harness` and `crates/alex-agentd`, `0` new Cargo dependencies)
 - **Supersedes / Unifies:** Ad-hoc simulation screens, scattered background job badges, and single-thread-only home UI
 - **Depends On:** RFC 0004 (immutable policy/skill promotion), RFC 0007 (identity repo, single-origin auth, jobs, palettes), RFC 0008 (Flight Recorder, self-diagnose workflow, observe-only terminal)
