@@ -196,14 +196,82 @@ async fn write_tool_requires_bound_passkey_attestation_and_passes_full_creator_l
         String::from_utf8_lossy(&attested_load.stderr)
     );
 
-    // 5. Production runtime verifies both alex.lock SHA-256 and bound attestation!
+    // 5. The locked runtime loads it: the source still has the hash pinned in alex.lock.
     let reg = ToolRegistry::load(&dir, true).unwrap();
     assert!(reg.get("create_ticket").is_some());
 
-    // 6. Modifying 1 byte of the write tool breaks BOTH lockfile & attestation fail-closed!
+    // 6. Changing the source breaks the pin, so the locked runtime refuses it.
     let raw = fs::read_to_string(&tool_path).unwrap();
     fs::write(&tool_path, format!("{raw}\n// post-attest edit\n")).unwrap();
     assert!(ToolRegistry::load(&dir, true).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `allowPiiUnscrub: true` on its own, from draft to the locked runtime.
+#[cfg(unix)]
+#[tokio::test]
+async fn tool_that_may_return_personal_data_needs_approval_and_loads_locked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_tmp("creator-unscrub");
+    let dir_arg = dir.to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_alex-plugin-creator")).args(args).output().expect("run plugin creator")
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let draft = run(&["draft", "find_person", "--dir", &dir_arg, "--host", "people.example.com", "--allow-pii-unscrub"]);
+    assert!(draft.status.success(), "{}", text(&draft.stderr));
+    let tool = dir.join("tools/find_person.js");
+    let tool_arg = tool.to_str().unwrap();
+
+    // A stand-in for `alex-dataguard scrub --json` that finds a personal number in every output.
+    let guard = dir.join("dataguard.sh");
+    fs::write(&guard, "#!/bin/sh\necho '{\"redactions\":[{\"category\":\"cpf\"}]}'\n").unwrap();
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+    let guard_arg = guard.to_str().unwrap();
+
+    // The flag lets personal data through the check, and asks for approval instead.
+    let verify = run(&["verify", tool_arg, "--dataguard-bin", guard_arg, "--json"]);
+    assert!(verify.status.success(), "{} {}", text(&verify.stdout), text(&verify.stderr));
+    let report: Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(report["passkeyRequired"], json!(true));
+
+    // The same tool without the flag fails that check.
+    let source = fs::read_to_string(&tool).unwrap();
+    let strict = dir.join("strict/tools/find_person.js");
+    fs::create_dir_all(strict.parent().unwrap()).unwrap();
+    assert!(source.contains("allowPiiUnscrub: true"));
+    fs::write(&strict, source.replace("allowPiiUnscrub: true", "allowPiiUnscrub: false")).unwrap();
+    let refused = run(&["verify", strict.to_str().unwrap(), "--dataguard-bin", guard_arg, "--json"]);
+    assert!(!refused.status.success());
+    let all = text(&refused.stdout) + &text(&refused.stderr);
+    assert!(all.contains("sensitive PII categories"), "{all}");
+
+    let unapproved = run(&["load", tool_arg, "--dir", &dir_arg]);
+    assert!(!unapproved.status.success());
+    assert!(text(&unapproved.stderr).contains("requires --attestation"), "{}", text(&unapproved.stderr));
+
+    let attest = run(&["attest", tool_arg, "--tenant", "efgh4567", "--service", "people-core", "--json"]);
+    assert!(attest.status.success(), "{}", text(&attest.stderr));
+    let attest: Value = serde_json::from_slice(&attest.stdout).unwrap();
+    let record = ToolAttestationRecord {
+        payload: serde_json::from_value(attest["payload"].clone()).unwrap(),
+        args_digest: attest["argsDigest"].as_str().unwrap().to_string(),
+        passkey_receipt: Some("test-receipt".into()),
+    };
+    let record_file = dir.join("find_person.attest.json");
+    fs::write(&record_file, serde_json::to_string(&record).unwrap()).unwrap();
+    let load = run(&["load", tool_arg, "--dir", &dir_arg, "--attestation", record_file.to_str().unwrap()]);
+    assert!(load.status.success(), "{}", text(&load.stderr));
+
+    let lock = AlexLockfile::load(&dir.join(".alex/alex.lock")).unwrap();
+    let entry = &lock.tools["find_person"];
+    assert!(entry.allow_pii_unscrub && !entry.http_write);
+    assert_eq!(entry.attestation_digest.as_deref(), Some(record.args_digest.as_str()));
+    let runtime = ToolRegistry::load(&dir, true).unwrap();
+    assert!(runtime.get("find_person").unwrap().meta.allow_pii_unscrub);
 
     let _ = fs::remove_dir_all(&dir);
 }

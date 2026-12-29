@@ -22,12 +22,14 @@ tools/*.js
    - Zero `fs`, `process`, `require`, `eval`, or `fetch`.
    - Use `ctx.http({ method, url, headers, body })`, `ctx.secret("NAME")` (opaque host-side header handle only), and `ctx.fail("CODE", "message")`.
 2. **Offline Shadow Verify** (`alex-plugin-creator verify tools/<name>.js --tenant <8-base32> --service <slug>`):
-   - Runs all 5 offline gates with zero live network: static audit, inline `FixtureTransport` replay, 4-fault CORE-008 chaos injection + mutation kill, `alex-dataguard` canary scan, and canonical Arca `tool_attest` v1 payload check.
+   - Runs all 5 offline gates with zero live network: static audit, inline `FixtureTransport` replay, 4-fault CORE-008 chaos injection + mutation kill, a scan of the outputs for the canary secret (with `--dataguard-bin <path>` also for secrets and personal data), and canonical Arca `tool_attest` v1 payload check.
 3. **Passkey Attestation** (ONLY when `httpWrite: true` or `allowPiiUnscrub: true`):
-   - Emit exact canonical sorted-key JSON via `alex-plugin-creator attest` and record the Arca Passkey receipt at `.alex/attestations/<name>.tool_attest.json`.
+   - `alex-plugin-creator attest tools/<name>.js --tenant <8-base32> --service <slug> --json` prints `payload` and `argsDigest`. Get them approved in Arca and save both with the receipt, `passkeyReceipt`, as one JSON record.
    - Pure read-only tools (`httpWrite: false`, `allowPiiUnscrub: false`) require zero Passkey ceremony.
-4. **Lock & Hot-Load** (`alex-plugin-creator load tools/<name>.js`):
-   - Re-runs full 5-gate verification, pins `sha256:<64hex>` in `.alex/alex.lock`, and emits an append-only tail `<tool_disclosure>` block for `>=99%` Radix KV cache preservation.
+4. **Lock & Hot-Load** (`alex-plugin-creator load tools/<name>.js`, plus `--attestation <record>` for a tool from step 3):
+   - Re-runs the verification (give `--dataguard-bin` here too, or personal data is not scanned), pins `sha256:<64hex>` in `.alex/alex.lock`, and emits an append-only tail `<tool_disclosure>` block for `>=99%` Radix KV cache preservation.
+   - The record must match the tool's source and flags. `load` keeps a copy at `.alex/attestations/<name>.tool_attest.json` and its `argsDigest` in the lockfile.
+   - The runtime compares each source file with its pinned hash. It does not read the attestation again.
    - Customer runtime hot-swaps between turns via static dispatcher `tools_js_reload`.
 "#;
 
