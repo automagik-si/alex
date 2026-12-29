@@ -1,6 +1,6 @@
 # RFC 0002: Native Rust `plugins/workflow`, `.alex/workflows/`, & Benchmark-Gated Orchestration
 
-- **Status:** Partly implemented: `plugins/workflow` merged 8 Dec 2026 (`#36`) and ships as an official plugin. The converted workflows and tasks are still unpromoted candidates in `benchmarks/workflows/candidates/`; no A/B receipt is in this repository yet.
+- **Status:** Partly implemented: `plugins/workflow` merged 8 Dec 2026 (`#36`) and ships as an official plugin. The converted workflows and tasks are still unpromoted candidates in `benchmarks/workflows/candidates/`; no A/B receipt is in this repository yet. Of Proposals 2 to 5, only parts of Proposal 3 exist (`waitAny`, a model per task).
 - **Repository:** `automagik-si/alex` (`dev@b3b3444`)
 - **Builds On:** [RFC 0001: Alex Core & Monorepo Plugins Architecture](./0001-core-and-plugins.md)
 - **External Primary Sources Audited (Patterns Only — Zero Runtime Dependency):** `PrimeIntellect-ai/prime-agent@975d70dd` (MIT License), Genie 6-primitive dynamic workflow & skill catalog

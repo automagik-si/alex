@@ -7,7 +7,7 @@
 //! - Codex two-region `StreamController` + `AdaptiveChunkingPolicy` (smooth 30fps line glide + burst catch-up)
 //! - `.gitignore`-aware `ignore` + `nucleo` fuzzy `@file` picker, `pulldown-cmark` markdown, colored unified diffs
 //! - Borderless subtle-shaded composer, collapsible Qwen4 `reasoning_content` drawer (`Ctrl+T`),
-//!   interactive `/model` (all 12 Alex models) & `/thinking` pickers, width-aware telemetry footer,
+//!   interactive `/model` (the Alex tiers and live models) & `/thinking` pickers, width-aware telemetry footer,
 //!   and instant `Ctrl+C` / `Esc` mid-stream cancellation.
 
 pub mod color;
