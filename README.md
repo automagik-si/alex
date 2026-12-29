@@ -15,13 +15,20 @@ Linux (`x86_64`) and macOS (Apple Silicon):
 curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash
 ```
 
-Other ways, with the same script:
+Right after a release the macOS build can take a little longer to appear; the script then says that it is not ready yet.
+
+The same script takes options:
 
 ```bash
-... | bash -s -- --edge                      # newest commit on `dev`, already built
-... | bash -s -- --version v0.6.9            # one exact version
-... | bash -s -- --from-source --ref dev     # compile it yourself (needs Rust)
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge
 ```
+
+| Option | What you get |
+|---|---|
+| `--edge` | the newest commit on `dev`, already built |
+| `--version v0.6.9` | one exact version |
+| `--from-source --ref dev` | compiled on your computer (needs Rust) |
+| `--with-audio-devices` | compiled on your computer, with microphone support on Linux |
 
 Update later with `alex update`; `alex update --check` only looks.
 
@@ -61,12 +68,12 @@ costing money.
 | Plugin | What it adds |
 |---|---|
 | `mcp` | pair external tools and MCP servers |
-| `serve` | a server for apps, editors and the web interface (`alex daemon`, `alex app-server`) |
+| `serve` | a server for apps and editors (`alex daemon`, `alex app-server`); the web interface in `apps/web` is built separately |
 | `bridges` | run Codex or Claude Code on Alex's models (`alex codex`, `alex claude`) |
-| `sandbox` | limits what Alex can touch; portable boxes |
-| `voice` | live conversation by microphone |
+| `sandbox` | runs a command with limits on what it can touch (`alex sandbox run -- CMD`); portable boxes |
+| `voice` | live conversation; on Linux the microphone needs an install with `--with-audio-devices` |
 | `workflow` | repeatable multi-step workflows |
-| `dataguard` | keeps personal data and secrets out of prompts |
+| `dataguard` | keeps personal data and secrets out of prompts, once you enable it in a project |
 | `simworld` | practice worlds with simulated people |
 | `bench` | measure models and agents |
 
@@ -80,13 +87,14 @@ More plugins live in [`plugins/`](plugins) and are not released yet.
 
 ## Your data
 
-Alex keeps its files in `~/.alex/`; the saved key can be read only by you. Every request asks the provider not to store
-the conversation (`"store": false`). What a provider really keeps is up to that provider.
+Alex keeps its files in `~/.alex/`; the saved key can be read only by you. When Alex itself asks a model, it asks the
+provider not to store the conversation (`"store": false`). Voice and other plugins may talk to a provider in their own
+way. What a provider really keeps is up to that provider.
 
 ## Work on Alex
 
 ```bash
-./install.sh --symlink          # build this checkout and link it into ~/.local/bin
+./install.sh --symlink          # build this checkout; links alex into ~/.local/bin and the plugins into ~/.alex/plugins
 cargo test -p <crate>
 ```
 

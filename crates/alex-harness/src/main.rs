@@ -359,10 +359,10 @@ fn render_help(topics: &[&str]) -> String {
               sandbox   0ms OS guardrails + Arca-compatible portable microVM Living Boxes\n  \
               serve     daemon / app-server / Coworker & Fractal CX hosting\n  \
               bridges   Codex & Claude Code proxies\n  \
-              voice     live mic/speaker audio, AEC, Realtime + async `task` delegation\n  \
+              voice     live audio and Realtime (Linux microphone: install.sh --with-audio-devices)\n  \
               bench     unified Alex-Bench scientific runner\n  \
               workflow  repeatable multi-step workflows\n  \
-              dataguard keeps personal data and secrets out of prompts\n  \
+              dataguard keeps personal data and secrets out of prompts, once enabled in a project\n  \
               simworld  practice worlds with simulated people"
             .to_string(),
         ["serve"] | ["daemon"] | ["app-server"] => "\
