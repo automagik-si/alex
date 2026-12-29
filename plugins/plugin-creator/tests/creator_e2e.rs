@@ -211,7 +211,7 @@ async fn write_tool_requires_bound_passkey_attestation_and_passes_full_creator_l
 /// `allowPiiUnscrub: true` on its own, from draft to the locked runtime.
 #[cfg(unix)]
 #[tokio::test]
-async fn tool_that_may_return_personal_data_needs_approval_and_runs_locked() {
+async fn tool_that_may_return_personal_data_needs_approval_and_loads_locked() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = unique_tmp("creator-unscrub");

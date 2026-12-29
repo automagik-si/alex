@@ -2,7 +2,7 @@
 //! 1. Static contract & sandbox escape audit (zero JS execution)
 //! 2. Inline `FixtureTransport` example replay
 //! 3. 4-fault `CORE-008` chaos injection + mutation kill check
-//! 4. `alex-dataguard` / secret-echo canary scan
+//! 4. Secret-echo canary scan, plus an `alex-dataguard` scan when its binary is given
 //! 5. Canonical Arca `tool_attest` v1 payload & Passkey capability gate
 
 use std::collections::BTreeMap;
